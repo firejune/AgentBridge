@@ -386,7 +386,7 @@ def last_touched(path):
     return datetime.fromtimestamp(max(stamps), timezone.utc).isoformat(timespec='seconds') if stamps else None
 
 
-def assess(repo, entry, root, live, holders, pulls, base, blockers):
+def assess(repo, entry, root, live, holders, pulls, base, blockers, *, owner_exemption=None):
     path = Path(entry['path'])
     resolved = path.resolve() if path.exists() else path
     branch = entry['branch'].removeprefix('refs/heads/') if isinstance(entry.get('branch'), str) else None
@@ -433,7 +433,8 @@ def assess(repo, entry, root, live, holders, pulls, base, blockers):
     else:
         row['landed'] = False
     sid = owner.get('session') if owner else None
-    owner_live = [s for s in live if sid and s['id'] == sid]
+    exempt = owner_exemption if owner and (owner.get('provider'), sid) == owner_exemption else None
+    owner_live = [s for s in live if sid and s['id'] == sid and (s['provider'], s['id']) != exempt]
     if owner_live:
         s = owner_live[0]
         reasons.append(f'owner session {s["provider"]}:{sid} is ' + ('alive' if s['state'] == 'alive'
@@ -524,7 +525,8 @@ def remove_closed(cwd, provider, sid):
         pulls = gh_pulls(repo) if result['branch'] else {}
         if isinstance(pulls, str):
             blockers.append('PR lookup failed')
-        row = assess(repo, entry, root, live, holders, pulls, base_ref(repo), blockers)
+        row = assess(repo, entry, root, live, holders, pulls, base_ref(repo), blockers,
+                     owner_exemption=calling_session())
         if row['action'] != 'remove':
             return {**result, 'reason': '; '.join(row['reasons'])}
         outcome = remove(row, expected_entry=entry)

@@ -126,6 +126,46 @@ class WorktreeTests(unittest.TestCase):
                 if created:
                     self.assert_worktree_kept(created)
 
+    def test_close_exempts_live_owner_when_it_is_the_calling_session(self):
+        caller, runner = str(uuid.uuid4()), str(uuid.uuid4())
+        created = self.new(session=caller)
+        cwd = created['path']
+        self.mock_worktree_probes([
+            {'id': caller, 'provider': 'claude', 'cwd': str(self.repo), 'state': 'alive'},
+            {'id': runner, 'provider': 'codex', 'cwd': cwd, 'state': 'alive'},
+        ])
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': caller}):
+            code, result = self.close_runner(cwd, sid=runner)
+        self.assertEqual((code, result['closed'], result['route_removed'], result['worktree']['removed']),
+                         (0, True, True, True))
+        self.assertFalse(Path(cwd).exists())
+        self.assertEqual(run(self.repo, 'branch', '--list', created['branch']), '')
+
+    def test_close_keeps_worktree_owned_by_another_live_session(self):
+        owner, runner = str(uuid.uuid4()), str(uuid.uuid4())
+        created = self.new(session=owner)
+        cwd = created['path']
+        self.mock_worktree_probes([
+            {'id': owner, 'provider': 'claude', 'cwd': str(self.repo), 'state': 'alive'},
+            {'id': runner, 'provider': 'codex', 'cwd': cwd, 'state': 'alive'},
+        ])
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': str(uuid.uuid4())}):
+            code, result = self.close_runner(cwd, sid=runner)
+        self.assertEqual((code, result['closed'], result['route_removed'], result['worktree']['removed']),
+                         (1, True, True, False))
+        self.assertEqual(result['worktree']['reason'], f'owner session claude:{owner} is alive')
+        self.assert_worktree_kept(created)
+
+    def test_close_checks_calling_owners_session_cwd(self):
+        caller = str(uuid.uuid4())
+        created = self.new(session=caller)
+        cwd = created['path']
+        self.mock_worktree_probes([{'id': caller, 'provider': 'claude', 'cwd': cwd, 'state': 'alive'}])
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': caller}):
+            code, result = self.close_runner(cwd)
+        self.assertEqual((code, result['worktree']['reason']), (1, '1 live session cwd inside'))
+        self.assert_worktree_kept(created)
+
     def test_close_does_not_exempt_other_live_sessions_or_open_files(self):
         sid = str(uuid.uuid4())
         created = self.new(session=sid)

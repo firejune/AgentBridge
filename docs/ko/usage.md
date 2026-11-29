@@ -385,7 +385,7 @@ python3 "$bridge_cli" close NAME --project PROJECT --finish CLOSE_ID --expect-se
 
 일반 `close`는 세션을 중지하거나 분리하고 라우트를 제거한다. `--keep-route`로 라우트를 유지할 수 있다. `--archive`를 사용하면 정확한 세션을 보관한다.
 
-머지 후 러너의 워크트리 밖에서 `close NAME --project PROJECT --archive --remove-worktree --retro-file FILE`을 실행한다. 등록된 라우트가 필요하며 `--keep-route`나 `--handoff`와 함께 쓸 수 없다. 대기 중인 Codex 보관을 확인하는 `--finish`에도 붙일 수 있다. 종료와 라우트 제거, 요청한 보관을 확인한 뒤 원래 라우트의 작업 경로가 속한 연결 워크트리를 검사한다. 관리 대상 위치, 소유권, 변경 사항, 머지 여부, PR 상태, 실행 중인 세션, 열린 파일을 확인한다. 종료한 공급자와 세션 ID가 모두 일치하는 세션만 실행 여부 검사에서 제외한다. 결과에는 `worktree: {path, branch, removed, reason?}`가 포함된다. 제거를 거부하면 사유와 종료 코드 1을 반환한다. 종료가 확인되지 않으면 기존 종료 결과를 그대로 반환하고 워크트리를 유지한다.
+머지 후 러너의 워크트리 밖에서 `close NAME --project PROJECT --archive --remove-worktree --retro-file FILE`을 실행한다. 등록된 라우트가 필요하며 `--keep-route`나 `--handoff`와 함께 쓸 수 없다. 대기 중인 Codex 보관을 확인하는 `--finish`에도 붙일 수 있다. 종료와 라우트 제거, 요청한 보관을 확인한 뒤 원래 라우트의 작업 경로가 속한 연결 워크트리를 검사한다. 관리 대상 위치, 소유권, 변경 사항, 머지 여부, PR 상태, 실행 중인 세션, 열린 파일을 확인한다. 종료한 세션은 공급자와 세션 ID가 모두 일치할 때 실행 여부 검사에서 제외한다. 호출자의 공급자와 세션 ID가 소유자 기록과 일치하면 소유자 실행 여부 검사에서 호출자를 제외한다. 호출자의 작업 경로와 열린 파일은 계속 검사한다. 결과에는 `worktree: {path, branch, removed, reason?}`가 포함된다. 제거를 거부하면 사유와 종료 코드 1을 반환한다. 종료가 확인되지 않으면 기존 종료 결과를 그대로 반환하고 워크트리를 유지한다.
 
 `--remove-worktree`를 지정했을 때 Antigravity 턴이 실행 중이면 턴이 끝나거나 `--timeout`이 될 때까지 다시 확인한다. 보관 요청을 보내기 전에 실행 중임을 확인하고 거부한 경우에만 적용한다.
 
