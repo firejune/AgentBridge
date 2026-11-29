@@ -471,6 +471,129 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(report['summary']['removed'],0)
         self.assertEqual(report['summary']['keep'],0)
 
+    def wt_remove_cli(self, target, *extra):
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            code = bridge.main(['wt', 'remove', str(target), *extra])
+        return code, json.loads(out_buf.getvalue()), err_buf.getvalue()
+
+    def test_wt_remove_landed_clean_caller_owned_exits_zero(self):
+        caller = str(uuid.uuid4())
+        created = self.new(session=caller)
+        path = Path(created['path'])
+        self.commit(path)
+        self.land_squash(path)
+        self.mock_worktree_probes([{'id': caller, 'provider': 'claude', 'cwd': str(self.repo), 'state': 'alive'}])
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': caller}):
+            code, result, err = self.wt_remove_cli(path)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(result, {'path': str(path), 'branch': created['branch'], 'removed': True})
+        self.assertFalse(path.exists())
+        self.assertEqual(run(self.repo, 'branch', '--list', created['branch']), '')
+
+    def test_wt_remove_refuses_open_pr_dirty_and_unowned_with_stderr_line(self):
+        pr_wt = self.new(issue='pr')
+        self.mock_worktree_probes(pulls={
+            pr_wt['branch']: [{'number': 19, 'state': 'OPEN', 'url': 'u', 'headRefName': pr_wt['branch']}]
+        })
+        code, result, err = self.wt_remove_cli(pr_wt['path'])
+        self.assertEqual(code, 1)
+        self.assertEqual(result, {'path': pr_wt['path'], 'branch': pr_wt['branch'],
+                                  'removed': False, 'reason': 'PR #19 is open'})
+        self.assertEqual(err, f"refused: {pr_wt['path']}: PR #19 is open\n")
+        self.assertEqual(len(err.splitlines()), 1)
+        self.assert_worktree_kept(pr_wt)
+
+        self.mock_worktree_probes()
+        dirty = self.new(issue='dirty-rm')
+        (Path(dirty['path']) / 'untracked.txt').write_text('x\n')
+        code, result, err = self.wt_remove_cli(dirty['path'])
+        self.assertEqual(code, 1)
+        self.assertFalse(result['removed'])
+        self.assertIn('dirty: 1 modified or untracked files', result['reason'])
+        self.assertEqual(err, f"refused: {dirty['path']}: {result['reason']}\n")
+        self.assert_worktree_kept(dirty)
+
+        unowned = self.new(issue='unowned-rm')
+        wt.owner_path(unowned['path']).unlink()
+        code, result, err = self.wt_remove_cli(unowned['path'])
+        self.assertEqual(code, 1)
+        self.assertEqual(result, {'path': unowned['path'], 'branch': unowned['branch'], 'removed': False,
+                                  'reason': 'no OWNER.json; adopt it to make it removable'})
+        self.assertEqual(err, f"refused: {unowned['path']}: no OWNER.json; adopt it to make it removable\n")
+        self.assert_worktree_kept(unowned)
+
+    def test_wt_remove_refuses_main_checkout_and_paths_outside_root(self):
+        self.mock_worktree_probes()
+        code, result, err = self.wt_remove_cli(self.repo)
+        self.assertEqual(code, 1)
+        self.assertEqual((result['path'], result['removed'], result['reason']),
+                         (str(self.repo), False, 'main checkout'))
+        self.assertEqual(err, f'refused: {self.repo}: main checkout\n')
+        self.assertTrue(self.repo.is_dir())
+
+        outside = self.ws / 'outside-wt'
+        run(self.repo, 'worktree', 'add', '-q', '-b', 'outside/1', str(outside), 'origin/main')
+        wt.adopt(outside, 'codex', '1', session='dead-session')
+        code, result, err = self.wt_remove_cli(outside)
+        self.assertEqual(code, 1)
+        self.assertEqual((result['path'], result['removed'], result['reason']),
+                         (str(outside), False, 'outside the managed .worktrees root'))
+        self.assertEqual(err, f'refused: {outside}: outside the managed .worktrees root\n')
+        self.assertTrue(outside.is_dir())
+
+        plain = self.ws / 'plain-dir'
+        plain.mkdir()
+        code, result, err = self.wt_remove_cli(plain)
+        self.assertEqual((code, result['path'], result['removed'], result['reason']),
+                         (1, str(plain), False, 'path is not a worktree'))
+        self.assertEqual(err, f'refused: {plain}: path is not a worktree\n')
+
+    def test_wt_remove_name_form_resolves_same_worktree_as_path_form(self):
+        created = self.new(agent='claude', issue='42')
+        self.commit(created['path'])
+        self.mock_worktree_probes()
+        by_path = self.wt_remove_cli(created['path'])
+        by_flags = self.wt_remove_cli('proj/claude-42', '--workspace', str(self.ws), '--root', str(self.root))
+        with mock.patch.dict(os.environ, {wt.WORKSPACE_ENV: str(self.ws)}):
+            by_env = self.wt_remove_cli('proj/claude-42')
+        self.assertEqual(by_path[0], 1)
+        self.assertEqual(by_path, by_flags)
+        self.assertEqual(by_path, by_env)
+        self.assertEqual(by_flags[1]['path'], created['path'])
+
+        self.land_squash(created['path'])
+        with mock.patch.dict(os.environ, {wt.WORKSPACE_ENV: str(self.ws)}):
+            code, result, err = self.wt_remove_cli('proj/claude-42')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(result, {'path': created['path'], 'branch': created['branch'], 'removed': True})
+        self.assertFalse(Path(created['path']).exists())
+        self.assertEqual(run(self.repo, 'branch', '--list', created['branch']), '')
+
+    def test_wt_remove_keeps_other_live_owner_and_has_no_force_flag(self):
+        other = str(uuid.uuid4())
+        created = self.new(session=other)
+        self.mock_worktree_probes([{'id': other, 'provider': 'claude', 'cwd': str(self.repo), 'state': 'alive'}])
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': str(uuid.uuid4())}):
+            code, result, err = self.wt_remove_cli(created['path'])
+        self.assertEqual(code, 1)
+        self.assertEqual(result['reason'], f'owner session claude:{other} is alive')
+        self.assertEqual(err, f"refused: {created['path']}: owner session claude:{other} is alive\n")
+        self.assert_worktree_kept(created)
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            wt.main(['remove', created['path'], '--force'])
+        self.assertNotEqual(cm.exception.code, 0)
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf), \
+                mock.patch.object(wt, 'remove_closed', return_value={
+                    'path': created['path'], 'branch': created['branch'],
+                    'removed': False, 'reason': 'first line\nsecond line'}):
+            code = bridge.main(['--socket', '/tmp/unused.sock', 'wt', 'remove', created['path']])
+        self.assertEqual(code, 1)
+        self.assertEqual(err_buf.getvalue(), f"refused: {created['path']}: first line second line\n")
+
 
 if __name__ == '__main__':
     unittest.main()

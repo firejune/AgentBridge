@@ -1271,7 +1271,7 @@ def add_message_commands(sub):
     p.add_argument('id')
     p.add_argument('--state',choices=['pending','submitted','done'],required=True)
     p.add_argument('--note',required=True)
-    p = sub.add_parser('wt',add_help=False,help='Agent worktrees: new, list, sweep, adopt (bridge.py wt --help)')
+    p = sub.add_parser('wt',add_help=False,help='Agent worktrees: new, list, remove, sweep, adopt (bridge.py wt --help)')
     p.add_argument('wt_args',nargs=argparse.REMAINDER)
 
 
