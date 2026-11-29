@@ -243,6 +243,14 @@ python3 "$bridge_cli" wt sweep          # 머지 완료 및 소유 세션이 종
 python3 "$bridge_cli" wt sweep --apply  # 대상 워크트리 및 브랜치 실제 제거
 ```
 
+머지 후 러너의 워크트리 밖에서 아래 명령을 실행하면 세션 보관과 라우트 제거를 확인한 뒤 정리할 수 있는 워크트리와 브랜치를 제거한다.
+
+```bash
+python3 "$bridge_cli" close agy-worker --project my-app --archive --remove-worktree --retro-file /absolute/retro.txt
+```
+
+관리 대상 위치에 `OWNER.json`이 있고 머지됐으며 변경 사항과 사용 중인 세션·파일이 없어야 한다. 종료를 확인한 뒤 제거가 거부되면 `worktree.reason`과 종료 코드 1을 반환한다. Codex 보관이 대기 중이면 후속 `--finish`에 `--remove-worktree`를 붙인다.
+
 ### 5. 라우팅 영속화 및 선택적 `launchd` 서비스
 
 - **소유자 전용 메시지·라우팅 저장**. 재시작은 브로커의 종료 메시지 제거·보호 규칙에 따라 라우트와 메시지를 복원하며, 낮춘 한도를 넘는 보호 메시지는 유지하고 stderr와 `ping.correspondence_over_limit`에 표시한다. 필드·한도·손실 진단은 [저장 계약](../../skill/agent-bridge/references/usage.md#correspondence-storage-issue-94)을 따른다.

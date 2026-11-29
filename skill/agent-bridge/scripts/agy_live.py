@@ -1530,10 +1530,14 @@ def deliver(route, message_id, text, sender=None, project=None, timeout=10, dry_
 # and detaches without setting `archived: true` so the conversation stays in the
 # active conversation stack across both IDE and Desktop, matching Claude and Codex.
 # Passing `--archive` calls archive_agy() to hide the conversation from the sidebar.
+class CloseBusy(DeliveryError):
+    """The target turn is running and no close or archive was attempted."""
+
+
 def close_agy(sid, timeout=5):
     _, row = resolve_agy(sid, timeout=timeout, require_cwd=False)
     if row['status'] == 'running':
-        raise DeliveryError(f'Antigravity session {sid} is running; close it after the turn ends')
+        raise CloseBusy(f'Antigravity session {sid} is running; close it after the turn ends')
     return {
         'closed': True,
         'method': 'detach',
@@ -1548,7 +1552,7 @@ def close_agy(sid, timeout=5):
 def archive_agy(sid, timeout=5):
     server, row = resolve_agy(sid, timeout=timeout, require_cwd=False)
     if row['status'] == 'running':
-        raise DeliveryError(f'Antigravity session {sid} is running; archive it after the turn ends')
+        raise CloseBusy(f'Antigravity session {sid} is running; archive it after the turn ends')
     try:
         rpc_call(server['url'], server['csrf'], 'UpdateConversationAnnotations',
                  {'cascadeId': row['id'], 'annotations': {'archived': True}, 'mergeAnnotations': True},

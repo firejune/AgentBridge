@@ -14,6 +14,9 @@ import uuid
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import bridge
 import wt
+from support import RunningBroker
+from test_agy_live import CSRF, FakeAgyServer
+from test_close import run as close_cli
 
 GIT_ENV = {'GIT_AUTHOR_NAME':'t','GIT_AUTHOR_EMAIL':'t@example.invalid','GIT_COMMITTER_NAME':'t',
            'GIT_COMMITTER_EMAIL':'t@example.invalid','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_NOSYSTEM':'1'}
@@ -69,6 +72,156 @@ class WorktreeTests(unittest.TestCase):
 
     def row(self, report, path):
         return next(r for r in report['worktrees'] if r['path'] == str(path))
+
+    def close_runner(self, repo_cwd, *flags, sid=None, transport='codex'):
+        with RunningBroker() as server:
+            server.call('register', project='demo', name='worker', cwd=str(repo_cwd),
+                        transport=transport, session=sid or str(uuid.uuid4()))
+            return close_cli(['--socket', server.path, 'close', 'worker', '--project', 'demo',
+                              '--no-retro', 'fixture', '--remove-worktree', *flags])
+
+    def mock_worktree_probes(self, live=(), pulls=None):
+        for name, value in [('live_sessions', (live, {})), ('open_files', []), ('gh_pulls', pulls or {})]:
+            patch = mock.patch.object(wt, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def assert_worktree_kept(self, created):
+        self.assertTrue(Path(created['path']).is_dir())
+        self.assertEqual(run(self.repo, 'branch', '--list', created['branch']).strip(), '+ ' + created['branch'])
+
+    def test_close_removes_landed_tree_from_nested_route_cwd(self):
+        sid = str(uuid.uuid4())
+        created = self.new(session=sid)
+        path = Path(created['path'])
+        nested = path / 'subdir'
+        nested.mkdir()
+        self.commit(path, 'subdir/b.txt')
+        self.land_squash(path, 'subdir/b.txt')
+        self.mock_worktree_probes([{'id': sid, 'provider': 'claude', 'cwd': str(nested), 'state': 'alive'}])
+        with mock.patch.object(bridge.sessions, 'close_claude', return_value={'closed': True, 'session': sid}):
+            code, result = self.close_runner(nested, sid=sid, transport='claude-peer')
+        self.assertEqual((code, result['closed'], result['route_removed']), (0, True, True))
+        self.assertEqual(result['worktree'], {'removed': True, 'path': str(path), 'branch': created['branch']})
+        self.assertFalse(path.exists())
+        self.assertNotIn(str(path), run(self.repo, 'worktree', 'list', '--porcelain'))
+        self.assertEqual(run(self.repo, 'branch', '--list', created['branch']), '')
+
+    def test_close_keeps_dirty_unlanded_and_unowned_trees_and_main(self):
+        self.mock_worktree_probes()
+        dirty = self.new(issue='dirty')
+        (Path(dirty['path']) / 'dirty.txt').touch()
+        unlanded = self.new(issue='unlanded')
+        self.commit(unlanded['path'])
+        unowned = self.new(issue='unowned')
+        wt.owner_path(unowned['path']).unlink()
+        cases = [(dirty['path'], 'dirty', dirty), (unlanded['path'], 'not landed', unlanded),
+                 (unowned['path'], 'no OWNER.json', unowned), (self.repo, 'main checkout', None)]
+        for cwd, reason, created in cases:
+            with self.subTest(reason=reason):
+                code, result = self.close_runner(cwd)
+                self.assertEqual((code, result['closed'], result['route_removed']), (1, True, True))
+                self.assertFalse(result['worktree']['removed'])
+                self.assertIn(reason, result['worktree']['reason'])
+                if created:
+                    self.assert_worktree_kept(created)
+
+    def test_close_does_not_exempt_other_live_sessions_or_open_files(self):
+        sid = str(uuid.uuid4())
+        created = self.new(session=sid)
+        cwd = created['path']
+        self.mock_worktree_probes([{'id': sid, 'provider': 'claude', 'cwd': cwd, 'state': 'alive'}])
+        wt.open_files.return_value = [(42, 'worker', cwd)]
+        code, result = self.close_runner(cwd, sid=sid)
+        self.assertEqual(code, 1)
+        self.assertIn('live session cwd inside', result['worktree']['reason'])
+        self.assertIn('processes have files or cwd inside', result['worktree']['reason'])
+        self.assert_worktree_kept(created)
+
+    def test_agy_archive_waits_only_for_busy_turn_and_then_removes(self):
+        created = self.new()
+        sid = str(uuid.uuid4())
+        self.mock_worktree_probes()
+        with FakeAgyServer(created['path'], sid) as fake, mock.patch.dict(os.environ, {
+                'AGENT_BRIDGE_AGY_URL': fake.url, 'AGENT_BRIDGE_AGY_CSRF': CSRF}), \
+                mock.patch.object(bridge, 'time', wraps=bridge.time) as clock:
+            clock.sleep.side_effect = lambda _: fake.trajectories[sid].update(status='CASCADE_RUN_STATUS_IDLE')
+            code, result = self.close_runner(created['path'], '--archive', sid=sid, transport='agy')
+        self.assertEqual((code, result['archived'], result['route_removed'], result['worktree']['removed']),
+                         (0, True, True, True))
+        clock.sleep.assert_called_once()
+        self.assertEqual(sum(method.endswith('/UpdateConversationAnnotations') for method, _, _ in fake.requests), 1)
+        self.assertFalse(Path(created['path']).exists())
+
+    def test_agy_busy_timeout_preserves_route_worktree_and_branch(self):
+        created = self.new()
+        sid = str(uuid.uuid4())
+        with RunningBroker() as server, FakeAgyServer(created['path'], sid) as fake, \
+                mock.patch.dict(os.environ, {'AGENT_BRIDGE_AGY_URL': fake.url, 'AGENT_BRIDGE_AGY_CSRF': CSRF}), \
+                mock.patch.object(bridge, 'time', wraps=bridge.time) as clock:
+            clock.monotonic.side_effect = [10, 10.1, 11]
+            server.call('register', project='demo', name='worker', cwd=created['path'], transport='agy', session=sid)
+            code, result = close_cli(['--socket', server.path, 'close', 'worker', '--project', 'demo',
+                                      '--no-retro', 'fixture', '--archive', '--remove-worktree', '--timeout', '1'])
+            self.assertEqual(len(server.call('routes', project='demo')), 1)
+        self.assertEqual(code, 1)
+        self.assertIn('is running; archive it after the turn ends', result['error'])
+        self.assertNotIn('worktree', result)
+        self.assertFalse(any(method.endswith('/UpdateConversationAnnotations') for method, _, _ in fake.requests))
+        self.assert_worktree_kept(created)
+
+    def test_close_pending_archive_keeps_worktree_then_finish_removes_it(self):
+        created = self.new()
+        sid, close_id = str(uuid.uuid4()), str(uuid.uuid4())
+        route = {'name': 'worker', 'project': 'demo', 'transport': 'codex',
+                 'session': sid, 'cwd': created['path'], 'closing': close_id}
+        pending = {'closed': False, 'route_removed': False, 'status': 'awaiting_native_archive', 'close_id': close_id}
+        flags = ['close', 'worker', '--project', 'demo', '--remove-worktree']
+        self.mock_worktree_probes()
+        with mock.patch.object(bridge, 'registered_route', return_value={**route, 'closing_native_scope': 'fixture'}), \
+                mock.patch.object(bridge, 'prepare_archive_handoff', return_value=pending):
+            code, result = close_cli([*flags, '--archive'])
+        self.assertEqual((code, result), (1, {**pending, 'archive_incomplete': True}))
+        self.assert_worktree_kept(created)
+        with mock.patch.object(bridge.broker, 'request', return_value={**route, 'route_removed': True}) as request:
+            code, result = close_cli([*flags, '--finish', close_id, '--expect-session', sid])
+        self.assertEqual(request.call_args.args[1]['op'], 'close-finish')
+        self.assertEqual((code, result['closed'], result['archived'], result['route_removed'],
+                          result['worktree']['removed']), (0, True, True, True, True))
+        self.assertFalse(Path(created['path']).exists())
+        self.assertEqual(run(self.repo, 'branch', '--list', created['branch']), '')
+
+    def test_close_leaves_incomplete_results_unchanged(self):
+        results = [
+            {'closed': False, 'route_removed': True},
+            {'closed': True, 'route_removed': False},
+            {'closed': True, 'route_removed': True, 'archived': False},
+            {'closed': True, 'route_removed': True, 'archived': True, 'cleanup_error': 'incomplete'},
+        ]
+        created = self.new()
+        route = {'transport': 'codex', 'cwd': created['path']}
+        command = ['close', 'worker', '--project', 'demo', '--archive', '--remove-worktree']
+        with mock.patch.object(bridge, 'registered_route', return_value=route), \
+                mock.patch.object(wt, 'remove_closed') as remove:
+            for result in results:
+                with self.subTest(result=result), mock.patch.object(
+                        bridge, 'close_registered_participant', return_value=result.copy()):
+                    self.assertEqual(close_cli(command), (1, result))
+        remove.assert_not_called()
+        self.assert_worktree_kept(created)
+
+    def test_close_rejects_incompatible_remove_worktree_flags_before_broker_calls(self):
+        with mock.patch.object(bridge.broker, 'request') as request:
+            for flags in [
+                ['worker', '--project', 'demo', '--keep-route'],
+                ['worker', '--project', 'demo', '--handoff'],
+                ['--archive', '--provider', 'agy', '--session', str(uuid.uuid4())],
+            ]:
+                with self.subTest(flags=flags):
+                    code, result = close_cli(['close', '--remove-worktree', *flags])
+                    self.assertEqual(code, 1)
+                    self.assertIn('--remove-worktree', result['error'])
+        request.assert_not_called()
 
     def test_new_writes_owner_outside_the_tree_and_refuses_existing_path(self):
         created = self.new(session='s-1')

@@ -150,6 +150,8 @@ python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.
 - 📬 **Always report results back on the channel the task came in on** via `bridge.py reply`, including when blocked. Issue or PR comments do not replace the bridge reply.
 - `ack` and `progress` report receipt and status, not final answers. Exit code 2 from `ask` or `wait` means the wait timed out — run `wait REQUEST_ID` again rather than resending.
 - Close sessions you own or have the owner or HQ’s authorization to close. Plain `close` stops the exact Claude CLI process, detaches an idle Antigravity conversation or detaches the Codex route. Pass `--archive` to archive the session.
+- After landing, run `bridge.py close NAME --project PROJECT --archive --remove-worktree --retro-file FILE` from outside the runner's worktree. Once archive and route removal are verified, the command removes the eligible worktree and branch. If removal is refused, it exits 1 with `worktree.reason`. If Codex archival is pending, add `--remove-worktree` to `--finish`.
+- With `--remove-worktree`, Antigravity's pre-archive busy refusal waits for the turn to end within `--timeout`. If the turn stays busy, the command reports the refusal and keeps the route and worktree.
 - When Claude or Antigravity refuses a close because the session is still running, plain `close` and `close --archive` exit nonzero with an `error` field and keep the route, so `close ... && <cleanup>` skips cleanup on that refusal.
 - On a Claude Desktop session, `close --archive` writes `isArchived: true` to the session metadata and re-reads it for 5 s, because the running app rewrites that file from its own copy. If the flag is gone or unreadable, the result says `archived: false` and `status: archive_unconfirmed`, exits nonzero and keeps the route. Archive that session in the app.
 - After archive is confirmed, the broker removes eligible retained correspondence for the exact session, including aliases, and expires inbox snapshots affected by removal. Provider transcripts remain available. Ordinary close preserves correspondence. Direct archive with `--keep-route` still cleans correspondence.
@@ -214,7 +216,7 @@ python3 "$bridge_cli" usage --report-claude -   # stdin: the plan your get_usage
 
 - Write code only in a worktree under `<workspace>/.worktrees/<repo>/<agent>-<issue>`; keep the main checkout on `main`.
 - Create with `bridge.py wt new REPO AGENT ISSUE [--slug SLUG]` (or `--detach REF` for a read-only pin).
-- Inspect with `bridge.py wt list --text` and preview cleanup with `bridge.py wt sweep` (run `--apply` only when the owner asks). Remove your own worktree right after merge with `git worktree remove PATH` and `git branch -D BRANCH`.
+- Inspect with `bridge.py wt list --text` and preview cleanup with `bridge.py wt sweep` (run `--apply` only when the owner asks). Use `close --archive --remove-worktree` for a landed runner with a registered route.
 
 ## Remote MCP Facade
 

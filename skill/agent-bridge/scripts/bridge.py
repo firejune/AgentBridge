@@ -46,8 +46,8 @@ import retros
 import receipts
 
 
-def registered_route(args):
-    route = next((r for r in broker.request(args.socket, {'op':'routes','project':args.project})
+def registered_route(args, *, timeout=10):
+    route = next((r for r in broker.request(args.socket, {'op':'routes','project':args.project}, timeout=timeout)
                   if r['name'] == args.name), None)
     if route is None:
         raise ValueError(f'No participant {args.name!r} is registered in project {args.project!r}')
@@ -617,7 +617,11 @@ def close_participant(args):
         raise ValueError('Timeout must be between 0 and 600 seconds')
     if args.saved_state:
         raise ValueError(broker.SAVED_STATE_REMOVED)
+    if args.remove_worktree and (args.keep_route or args.handoff):
+        raise ValueError('--remove-worktree cannot be combined with --keep-route or --handoff')
     if args.name is None:
+        if args.remove_worktree:
+            raise ValueError('--remove-worktree requires a registered route NAME --project P')
         if args.project or not args.provider or not args.session:
             raise ValueError('Use close NAME --project P or close --archive --provider agy --session UUID')
         if args.finish or args.handoff or args.keep_route or args.expect_session:
@@ -652,14 +656,48 @@ def close_participant(args):
                    'session': str(uuid.UUID(args.expect_session)), 'timeout': args.timeout}
         closed = broker.request(args.socket, request, timeout=args.timeout + QUEUED_WAKE_TIMEOUT + 5)
         if 'archive_path' in closed:
-            return self_archive_result(args, address, closed)
+            return close_worktree(args, self_archive_result(args, address, closed), closed)
         result = {**address, 'transport': 'codex', 'method': 'archive', 'archived': True, 'resumable': True,
                   'status': 'closed' if closed['route_removed'] else 'archive_verified',
                   'closed': True, 'session': closed['session'], 'close_id': closed['closing']}
         result.update({key: closed[key] for key in ('route_removed', 'correspondence_cleanup',
                        'cleanup_error', 'route_error', 'operator_receipt', 'operator_error') if key in closed})
-        return result
+        return close_worktree(args, result, closed)
     route = registered_route(args)
+    return close_worktree(args, close_registered_participant(args, address, route), route)
+
+
+def close_worktree(args, result, route):
+    if (args.remove_worktree and result.get('closed') is True and result.get('route_removed') is True
+            and (not (args.archive or args.finish) or result.get('archived') is True)
+            and not close_incomplete(result)):
+        provider = {'claude-peer': 'claude'}.get(route['transport'], route['transport'])
+        result['worktree'] = wt.remove_closed(route['cwd'], provider, route.get('session'))
+    return result
+
+
+def close_with_idle_wait(args, route, **options):
+    timeout = args.timeout
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return close_session(route, timeout, **options)
+        except agy_live.CloseBusy:
+            remaining = deadline - time.monotonic()
+            if not args.remove_worktree or remaining <= 0:
+                raise
+            time.sleep(min(0.25, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            if registered_route(args, timeout=remaining) != route:
+                raise ValueError('Endpoint changed while waiting for the turn to end')
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise
+
+
+def close_registered_participant(args, address, route):
     if args.expect_session and str(uuid.UUID(args.expect_session)) != route['session']:
         raise ValueError('Endpoint does not match --expect-session')
     archive = args.archive
@@ -709,7 +747,7 @@ def close_participant(args):
     preflight = prefer_native if archive and not args.keep_route else None
     try:
         result = {**address, 'transport': route['transport'],
-                  **close_session(route, args.timeout, archive=archive, directory=directory, prefer_native=preflight)}
+                  **close_with_idle_wait(args, route, archive=archive, directory=directory, prefer_native=preflight)}
     except codex_queue.QueueOwnerUnavailable as error:
         return queue_archive_refusal({**address, 'transport': 'codex', 'session': route['session']}, error)
     if preflight and route['transport'] == 'codex' and any(
@@ -797,7 +835,7 @@ def close_participant(args):
         request = {'op': 'unregister', **address}
         if archive:
             request.update(op='unregister-archived', expected_route=route, archived=True)
-        elif route['transport'] == 'codex':
+        elif route['transport'] == 'codex' or args.remove_worktree:
             request.update(op='unregister-if-current', expected_route=route)
         broker.request(args.socket, request)
         result['route_removed'] = True
@@ -1069,6 +1107,8 @@ def add_session_commands(sub):
     p.add_argument('--saved-state',action='store_true',
                    help='Removed (#212): Agent Bridge never writes Codex state; the flag only reports that')
     p.add_argument('--keep-route',action='store_true',help='Close the session but keep the route registered')
+    p.add_argument('--remove-worktree', action='store_true',
+                   help='After verified close and route removal, remove the eligible linked worktree and branch')
     p.add_argument('--timeout',type=float,default=10)
     g = p.add_mutually_exclusive_group()
     g.add_argument('--retro-file')
@@ -1415,10 +1455,15 @@ def archive_sweep_command(args):
     return int(not result['complete'])
 
 
+def close_incomplete(result):
+    return any(result.get(key) for key in ('cleanup_error', 'operator_error', 'archive_incomplete'))
+
+
 def close_command(args):
     result = close_participant(args)
     output(result)
-    return int(bool(result.get('cleanup_error') or result.get('operator_error') or result.get('archive_incomplete')))
+    return int(close_incomplete(result) or
+               (args.remove_worktree and not result.get('worktree', {}).get('removed')))
 
 
 def close_operator_command(args):

@@ -483,7 +483,60 @@ def survey(workspace=None, root=None, repo_filter=None, base=None, providers=PRO
             'errors': errors, 'providers': list(providers)}
 
 
-def remove(row):
+def remove_closed(cwd, provider, sid):
+    """Assess and remove just the linked worktree containing a closed route's cwd."""
+    result = {'path': cwd, 'branch': None, 'removed': False}
+    try:
+        if not cwd or not Path(cwd).is_dir():
+            raise WorktreeError('route cwd is missing or is not a worktree')
+        top = git(cwd, 'rev-parse', '--show-toplevel', check=False)
+        if top.returncode:
+            raise WorktreeError('route cwd is not a worktree')
+        path = Path(top.stdout.rstrip('\n')).resolve()
+        result['path'] = str(path)
+        repo = main_checkout(path)
+        entry = next((row for row in worktrees(repo) if Path(row['path']).resolve() == path), None)
+        if entry is None or not inside(cwd, path):
+            raise WorktreeError('route cwd is not in a registered Git worktree')
+        branch = entry.get('branch')
+        if isinstance(branch, str):
+            result['branch'] = branch.removeprefix('refs/heads/')
+        if path == repo:
+            raise WorktreeError('main checkout')
+        if any(inside(path, folder.resolve()) for folder in harness_dirs(repo)):
+            raise WorktreeError('harness-owned location; left to its harness')
+        root = root_default(workspace_default(path))
+        if not inside(path, root) or path == root:
+            raise WorktreeError('outside the managed .worktrees root')
+        if read_owner(path) is None:
+            raise WorktreeError(f'no {OWNER_FILE}; adopt it to make it removable')
+        if inside(Path.cwd(), path):
+            raise WorktreeError('close command cwd is inside the worktree')
+        live, errors = live_sessions()
+        if sid:
+            live = [session for session in live if (session['provider'], session['id']) != (provider, sid)]
+        blockers = [f'{name} session discovery failed' for name in errors]
+        try:
+            holders = open_files(skip={os.getpid()})
+        except (WorktreeError, OSError, subprocess.SubprocessError):
+            holders = []
+            blockers.append('open-file check (lsof) failed')
+        pulls = gh_pulls(repo) if result['branch'] else {}
+        if isinstance(pulls, str):
+            blockers.append('PR lookup failed')
+        row = assess(repo, entry, root, live, holders, pulls, base_ref(repo), blockers)
+        if row['action'] != 'remove':
+            return {**result, 'reason': '; '.join(row['reasons'])}
+        outcome = remove(row, expected_entry=entry)
+        result['removed'] = outcome['removed']
+        if 'reason' in outcome:
+            result['reason'] = outcome['reason']
+        return result
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        return {**result, 'reason': str(error)}
+
+
+def remove(row, *, expected_entry=None):
     """Remove one assessed worktree after re-checking that it is clean and unused."""
     path = Path(row['path'])
     if dirty_count(path) != 0:
@@ -491,9 +544,19 @@ def remove(row):
     if any(inside(name, path.resolve()) for _, _, name in open_files(skip={os.getpid()})):
         return {'removed': False, 'reason': 'a process opened it'}
     repo = main_checkout(path)
+    if expected_entry is not None and (expected_entry not in worktrees(repo) or read_owner(path) != row['owner']):
+        return {'removed': False, 'reason': 'worktree registration, HEAD or owner changed'}
     git(repo, 'worktree', 'remove', str(path))  # No --force: git refuses a dirty tree too.
     if row['branch']:
-        git(repo, 'branch', '-D', row['branch'])  # -D: a squash-merged branch is never "merged".
+        try:
+            branch = row['branch']
+            if expected_entry is not None and out(repo, 'rev-parse', f'refs/heads/{branch}') != expected_entry['HEAD']:
+                raise WorktreeError('branch tip changed')
+            git(repo, 'branch', '-D', '--', branch)  # -D: a squash-merged branch is never "merged".
+        except (WorktreeError, OSError, subprocess.SubprocessError) as error:
+            if expected_entry is None:
+                raise
+            return {'removed': False, 'reason': f'worktree removed; branch deletion failed: {error}'}
     return {'removed': True, 'branch_deleted': row['branch']}
 
 
