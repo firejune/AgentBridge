@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agent worktrees: one root, one way in (new, adopt) and one way out (sweep by live use).
+"""Agent worktrees: one root, one way in (new, adopt) and one way out (remove, sweep by live use).
 
 Git state cannot tell whether a worktree is in use, so sweep removes a worktree
 only when it is clean, its work has landed on the base branch, its owner
@@ -484,21 +484,40 @@ def survey(workspace=None, root=None, repo_filter=None, base=None, providers=PRO
             'errors': errors, 'providers': list(providers)}
 
 
-def remove_closed(cwd, provider, sid):
-    """Assess and remove just the linked worktree containing a closed route's cwd."""
+def resolve_target(spec, workspace=None, root=None):
+    explicit_root = (Path(root).expanduser().resolve() if root
+                     else (root_default(Path(workspace).expanduser().resolve()) if workspace else None))
+    if not spec:
+        return spec, explicit_root
+    candidate = Path(spec).expanduser()
+    if candidate.is_absolute() or spec in ('.', '..') or spec.startswith(('./', '../')):
+        return str(candidate.resolve()), explicit_root
+    lookup_root = explicit_root or root_default(workspace_default())
+    parts = candidate.parts
+    if len(parts) == 2 and all(p not in ('', '.', '..') for p in parts):
+        under_root = lookup_root / candidate
+        if under_root.exists() or not candidate.exists():
+            return str(under_root.resolve()), explicit_root
+    return str(candidate.resolve()), explicit_root
+
+
+def remove_closed(cwd, provider=None, sid=None, *, root=None):
+    """Assess and remove just one linked worktree (for a closed route or `wt remove`)."""
     result = {'path': cwd, 'branch': None, 'removed': False}
+    subject = 'route cwd' if (provider or sid) else 'path'
+    caller_cwd = 'close command cwd' if (provider or sid) else 'command cwd'
     try:
         if not cwd or not Path(cwd).is_dir():
-            raise WorktreeError('route cwd is missing or is not a worktree')
+            raise WorktreeError(f'{subject} is missing or is not a worktree')
         top = git(cwd, 'rev-parse', '--show-toplevel', check=False)
         if top.returncode:
-            raise WorktreeError('route cwd is not a worktree')
+            raise WorktreeError(f'{subject} is not a worktree')
         path = Path(top.stdout.rstrip('\n')).resolve()
         result['path'] = str(path)
         repo = main_checkout(path)
         entry = next((row for row in worktrees(repo) if Path(row['path']).resolve() == path), None)
         if entry is None or not inside(cwd, path):
-            raise WorktreeError('route cwd is not in a registered Git worktree')
+            raise WorktreeError(f'{subject} is not in a registered Git worktree')
         branch = entry.get('branch')
         if isinstance(branch, str):
             result['branch'] = branch.removeprefix('refs/heads/')
@@ -506,13 +525,13 @@ def remove_closed(cwd, provider, sid):
             raise WorktreeError('main checkout')
         if any(inside(path, folder.resolve()) for folder in harness_dirs(repo)):
             raise WorktreeError('harness-owned location; left to its harness')
-        root = root_default(workspace_default(path))
-        if not inside(path, root) or path == root:
+        managed_root = Path(root).expanduser().resolve() if root else root_default(workspace_default(path))
+        if not inside(path, managed_root) or path == managed_root:
             raise WorktreeError('outside the managed .worktrees root')
         if read_owner(path) is None:
             raise WorktreeError(f'no {OWNER_FILE}; adopt it to make it removable')
         if inside(Path.cwd(), path):
-            raise WorktreeError('close command cwd is inside the worktree')
+            raise WorktreeError(f'{caller_cwd} is inside the worktree')
         live, errors = live_sessions()
         if sid:
             live = [session for session in live if (session['provider'], session['id']) != (provider, sid)]
@@ -525,7 +544,7 @@ def remove_closed(cwd, provider, sid):
         pulls = gh_pulls(repo) if result['branch'] else {}
         if isinstance(pulls, str):
             blockers.append('PR lookup failed')
-        row = assess(repo, entry, root, live, holders, pulls, base_ref(repo), blockers,
+        row = assess(repo, entry, managed_root, live, holders, pulls, base_ref(repo), blockers,
                      owner_exemption=calling_session())
         if row['action'] != 'remove':
             return {**result, 'reason': '; '.join(row['reasons'])}
@@ -628,6 +647,9 @@ def main(argv=None, prog='wt'):
     p.add_argument('--session')
     p.add_argument('--provider', choices=PROVIDERS)
     p.add_argument('--force', action='store_true', help='Replace an existing owner record')
+    p = sub.add_parser('remove', parents=[places],
+                       help='Remove one clean, landed, unused worktree and its branch')
+    p.add_argument('path', help='Worktree path or <repo>/<agent>-<issue> under the root')
     for cmd in ('list', 'sweep'):
         p = sub.add_parser(cmd, parents=[places], help='List worktrees with owner, PR, state and live use' if cmd == 'list'
                            else 'Dry run of what would be removed; --apply removes')
@@ -645,6 +667,19 @@ def main(argv=None, prog='wt'):
                          args.provider, args.workspace, args.root)
         elif args.cmd == 'adopt':
             result = adopt(args.path, args.agent, args.issue, args.purpose, args.session, args.provider, args.force)
+        elif args.cmd == 'remove':
+            try:
+                target, explicit_root = resolve_target(args.path, args.workspace, args.root)
+            except (ValueError, OSError) as error:
+                result = {'path': args.path, 'branch': None, 'removed': False, 'reason': str(error)}
+            else:
+                result = remove_closed(target, None, None, root=explicit_root)
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+            if not result['removed']:
+                reason = ' '.join(str(result.get('reason') or 'refused').splitlines())
+                print(f'refused: {result["path"]}: {reason}', file=sys.stderr, flush=True)
+                return 1
+            return 0
         else:
             providers = tuple(p for p in args.providers.split(',') if p)
             unknown = set(providers) - set(PROVIDERS)

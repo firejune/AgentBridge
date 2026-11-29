@@ -239,6 +239,7 @@ Claude는 transcript의 중복 없는 응답을 합산하고 sub-agent는 따로
 ```bash
 python3 "$bridge_cli" wt new . agy-worker 42 --slug fix-bug --provider agy --session UUID
 python3 "$bridge_cli" wt list --text
+python3 "$bridge_cli" wt remove my-app/agy-worker-42  # 늦은 머지 뒤 닫힌 러너 워크트리 한 개 제거
 python3 "$bridge_cli" wt sweep          # 머지 완료 및 소유 세션이 종료된 워크트리 정리 대상 확인 (dry-run)
 python3 "$bridge_cli" wt sweep --apply  # 대상 워크트리 및 브랜치 실제 제거
 ```
@@ -249,7 +250,7 @@ python3 "$bridge_cli" wt sweep --apply  # 대상 워크트리 및 브랜치 실�
 python3 "$bridge_cli" close agy-worker --project my-app --archive --remove-worktree --retro-file /absolute/retro.txt
 ```
 
-관리 대상 위치에 `OWNER.json`이 있고 머지됐으며 변경 사항과 사용 중인 세션·파일이 없어야 한다. 종료를 확인한 뒤 제거가 거부되면 `worktree.reason`과 종료 코드 1을 반환한다. Codex 보관이 대기 중이면 후속 `--finish`에 `--remove-worktree`를 붙인다.
+관리 대상 위치에 `OWNER.json`이 있고 머지됐으며 변경 사항과 사용 중인 세션·파일이 없어야 한다. 종료를 확인한 뒤 제거가 거부되면 `worktree.reason`과 종료 코드 1을 반환한다. 세션을 먼저 닫은 뒤 PR이 늦게 머지됐다면 `wt remove PATH`(워크트리 경로 또는 `<repo>/<agent>-<issue>`)로 정리하며, 거부되면 종료 코드 1과 함께 stderr에 `refused: <path>: <reason>` 한 줄을 출력한다. Codex 보관이 대기 중이면 후속 `--finish`에 `--remove-worktree`를 붙인다.
 
 ### 5. 라우팅 영속화 및 선택적 `launchd` 서비스
 
