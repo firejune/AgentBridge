@@ -371,6 +371,43 @@ def content_landed(path, base):
     return same, (f'{len(changed)} changed paths equal {base}' if same else f'changed paths differ from {base}')
 
 
+def rebase_twin_landed(path, base, pr):
+    """True when a merged PR's head has the same non-empty branch-diff patch-id against base as HEAD."""
+    oid, number = pr.get('head'), pr.get('number')
+    if not isinstance(oid, str) or not oid or oid.startswith('-'):
+        return False
+    try:
+        if git(path, 'cat-file', '-e', f'{oid}^{{commit}}', check=False).returncode != 0:
+            if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+                return False
+            if git(path, 'fetch', '--no-tags', 'origin', f'refs/pull/{number}/head', check=False).returncode != 0:
+                return False
+            if git(path, 'cat-file', '-e', f'{oid}^{{commit}}', check=False).returncode != 0:
+                return False
+
+        def branch_patch_id(rev):
+            fork = git(path, 'merge-base', base, rev, check=False)
+            fork_oid = fork.stdout.strip()
+            if fork.returncode or not fork_oid:
+                return None
+            diff = subprocess.run(['git', '-C', str(path), 'diff', '--no-renames', fork_oid, rev, '--'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
+            if diff.returncode or not diff.stdout:
+                return None
+            # --verbatim keeps whitespace: a whitespace-only follow-up must not pass as the merged patch.
+            patched = subprocess.run(['git', 'patch-id', '--verbatim'], input=diff.stdout,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            if patched.returncode:
+                return None
+            parts = patched.stdout.decode('ascii', 'replace').split()
+            return parts[0] if parts else None
+
+        head_id = branch_patch_id('HEAD')
+        return bool(head_id and head_id == branch_patch_id(oid))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def dirty_count(path):
     status = git(path, 'status', '--porcelain', '--untracked-files=all', check=False)
     return None if status.returncode else len([l for l in status.stdout.splitlines() if l])
@@ -422,8 +459,10 @@ def assess(repo, entry, root, live, holders, pulls, base, blockers, *, owner_exe
     merged_here = row['pr']['state'] == 'merged' and row['pr'].get('head') == entry.get('HEAD')
     if merged_here:
         row['landed'], row['landed_by'] = True, f'PR #{row["pr"]["number"]} merged at this HEAD'
+    elif row['pr']['state'] == 'merged' and base and rebase_twin_landed(path, base, row['pr']):
+        row['landed'], row['landed_by'] = True, f'PR #{row["pr"]["number"]} merged a rebase of this HEAD (same patch-id)'
     elif row['pr']['state'] in ('none', 'unknown', 'merged'):
-        # A merged PR that does not cover HEAD (commits after the merge) falls back to the content test.
+        # A merged PR whose head is neither HEAD nor a rebase twin falls back to the content test.
         if base:
             row['landed'], row['landed_by'] = content_landed(path, base)
         else:

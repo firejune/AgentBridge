@@ -312,6 +312,72 @@ class WorktreeTests(unittest.TestCase):
         row = self.row(self.sweep(),path)
         self.assertEqual((row['action'],row['landed_by']),('remove','PR #3 merged at this HEAD'))
 
+    def rebased_twin_setup(self, pr_number=12):
+        path = Path(self.new()['path'])
+        self.commit(path, 'b.txt', 'feature\n')
+        self.commit(path, 'shared.md', 'shared edit\n')
+        run(path, 'push', '-q', 'origin', 'claude/7-x')
+        self.land_squash(path, 'main-advance.txt', 'advance base\n')
+        outside = Path(self.temp.name).resolve() / 'outside'
+        run(self.ws, 'clone', '-q', str(self.origin), str(outside))
+        run(outside, 'checkout', '-q', '-b', 'rebased', 'origin/claude/7-x')
+        run(outside, 'rebase', '-q', 'origin/main')
+        rebased_head = run(outside, 'rev-parse', 'HEAD')
+        run(outside, 'push', '-q', 'origin', f'{rebased_head}:refs/pull/{pr_number}/head')
+        self.land_squash(path, 'b.txt', 'feature\n')
+        self.land_squash(path, 'shared.md', 'edited later on main\n')
+        self.pulls = {'claude/7-x': [{'number': pr_number, 'state': 'MERGED', 'url': 'u',
+                                      'headRefName': 'claude/7-x', 'headRefOid': rebased_head}]}
+        return path, rebased_head
+
+    def test_merged_pr_rebase_twin_is_landed_even_when_main_edited_shared_path(self):
+        path, rebased_head = self.rebased_twin_setup(pr_number=12)
+        self.assertNotEqual(rebased_head, run(path, 'rev-parse', 'HEAD'))
+        self.assertNotEqual(wt.git(path, 'cat-file', '-e', f'{rebased_head}^{{commit}}', check=False).returncode, 0)
+        self.assertEqual(wt.content_landed(path, 'origin/main'), (False, 'changed paths differ from origin/main'))
+        row = self.row(self.sweep(), path)
+        self.assertEqual((row['landed'], row['action'], row['landed_by']),
+                         (True, 'remove', 'PR #12 merged a rebase of this HEAD (same patch-id)'))
+        applied = self.sweep(apply=True)
+        self.assertTrue(self.row(applied, path)['result']['removed'])
+        self.assertFalse(path.exists())
+        self.assertEqual(run(self.repo, 'branch', '--list', 'claude/7-x'), '')
+
+    def test_merged_pr_rebase_twin_keeps_worktree_with_extra_local_commit(self):
+        path, _ = self.rebased_twin_setup(pr_number=13)
+        self.commit(path, 'extra.txt', 'unmerged follow-up\n')
+        row = self.row(self.sweep(apply=True), path)
+        self.assertEqual((row['landed'], row['action']), (False, 'keep'))
+        self.assertIn('not landed: changed paths differ from origin/main', row['reasons'])
+        self.assertTrue(path.exists())
+
+    def test_merged_pr_rebase_twin_keeps_worktree_with_whitespace_only_follow_up(self):
+        path, _ = self.rebased_twin_setup(pr_number=14)
+        self.commit(path, 'b.txt', 'feat ure\n')
+        row = self.row(self.sweep(apply=True), path)
+        self.assertEqual((row['landed'], row['action']), (False, 'keep'))
+        self.assertTrue(path.exists())
+
+    def test_merged_pr_missing_head_object_and_failed_fetch_falls_back_to_content_test(self):
+        path = Path(self.new()['path'])
+        self.commit(path, 'b.txt', 'feature\n')
+        missing_oid = 'deadbeef' * 5
+        self.pulls = {'claude/7-x': [{'number': 15, 'state': 'MERGED', 'url': 'u',
+                                      'headRefName': 'claude/7-x', 'headRefOid': missing_oid}]}
+        row = self.row(self.sweep(apply=True), path)
+        self.assertEqual((row['landed'], row['action'], row['landed_by']),
+                         (False, 'keep', 'changed paths differ from origin/main'))
+        self.assertTrue(path.exists())
+
+        self.land_squash(path, 'b.txt', 'feature\n')
+        row = self.row(self.sweep(), path)
+        self.assertEqual((row['landed'], row['action'], row['landed_by']),
+                         (True, 'remove', '1 changed paths equal origin/main'))
+
+        empty = Path(self.new(issue='empty')['path'])
+        init_oid = run(self.repo, 'rev-parse', 'HEAD~1')
+        self.assertFalse(wt.rebase_twin_landed(empty, 'origin/main', {'number': 16, 'head': init_oid}))
+
     def test_keeps_commits_made_after_the_pr_merged(self):
         path = Path(self.new()['path'])
         self.commit(path)
