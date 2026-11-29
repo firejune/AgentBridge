@@ -252,6 +252,14 @@ python3 "$bridge_cli" wt sweep          # Dry-run cleanup of merged worktrees wh
 python3 "$bridge_cli" wt sweep --apply  # Remove eligible worktrees and branches
 ```
 
+After landing, run this from outside the runner's worktree to archive the session, remove its route, and remove the eligible worktree and branch:
+
+```bash
+python3 "$bridge_cli" close agy-worker --project my-app --archive --remove-worktree --retro-file /absolute/retro.txt
+```
+
+The worktree must be clean, landed, unused, and have an `OWNER.json` record in the managed worktree root. If close succeeds but removal is refused, the command exits 1 and reports `worktree.reason`. For a pending Codex archive, add `--remove-worktree` to the follow-up `--finish` command.
+
 ### 5. Broker Persistence & Optional `launchd` Supervision
 
 - **Private durable correspondence and routing**. Restart restores owner-private routing and mail with the broker’s terminal-eviction guards, retaining protected mail above a lowered limit and reporting that excess through stderr and `ping.correspondence_over_limit`. See [correspondence storage](skill/agent-bridge/references/usage.md#correspondence-storage-issue-94) for fields, limits and loss diagnostics.
