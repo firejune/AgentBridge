@@ -394,7 +394,8 @@ def rebase_twin_landed(path, base, pr):
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
             if diff.returncode or not diff.stdout:
                 return None
-            patched = subprocess.run(['git', 'patch-id', '--stable'], input=diff.stdout,
+            # --verbatim keeps whitespace: a whitespace-only follow-up must not pass as the merged patch.
+            patched = subprocess.run(['git', 'patch-id', '--verbatim'], input=diff.stdout,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
             if patched.returncode:
                 return None

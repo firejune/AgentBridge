@@ -351,6 +351,13 @@ class WorktreeTests(unittest.TestCase):
         self.assertIn('not landed: changed paths differ from origin/main', row['reasons'])
         self.assertTrue(path.exists())
 
+    def test_merged_pr_rebase_twin_keeps_worktree_with_whitespace_only_follow_up(self):
+        path, _ = self.rebased_twin_setup(pr_number=14)
+        self.commit(path, 'b.txt', 'feat ure\n')
+        row = self.row(self.sweep(apply=True), path)
+        self.assertEqual((row['landed'], row['action']), (False, 'keep'))
+        self.assertTrue(path.exists())
+
     def test_merged_pr_missing_head_object_and_failed_fetch_falls_back_to_content_test(self):
         path = Path(self.new()['path'])
         self.commit(path, 'b.txt', 'feature\n')
