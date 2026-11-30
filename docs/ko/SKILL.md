@@ -163,11 +163,11 @@ python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.
   - `unfinished correspondence`: 오류에 종료를 막는 메시지 ID가 표시된다. 해당 메시지를 읽고 처리한다. `received` 상태의 단방향 메시지와 회신은 종료 검사에서 완료로 본다. 발신자를 종료할 때는 라이브 `claude-peer` 또는 `agy` 세션에 직접 전송한 `submitted` 회신도 완료로 본다.
   - `running_process_cwd`: Desktop의 `node_repl` 도우미가 아닌 프로세스가 작업 폴더를 CWD로 쓰고 있다. `lsof`로 찾고, 멈추기 전에 그 주인에게 묻는다.
   - Desktop이 미보관 하위 스레드를 점유해 부모 보관을 막으면, 부모의 종료 결과 `note`에 그 이유가 표시되고 부모 라우트는 유지된다.
-  - 큐를 쓸 수 없다(`not_archived`): `lsof -t -- ~/.codex/queue_1.sqlite`를 확인한다. 소유자가 둘 이상이면 보통 어떤 스레드가 CUA로 자기 `codex app-server`를 띄운 것이다(#210). 그 프로세스는 주인의 승인을 받은 뒤에만 멈춘다.
+  - 큐를 쓸 수 없다(`not_archived`): `lsof -t -- ~/.codex/queue_1.sqlite`를 확인한다. 소유자가 둘 이상이면 보통 어떤 스레드가 CUA로 자기 `codex app-server`를 띄운 것이다(#210). 브라우저 도구가 종료될 때까지 기다린다. 그 프로세스는 주인의 승인을 받은 뒤에만 멈춘다.
   - 보관 비트는 켜져 있는데 rollout이 아직 `sessions/`에 있는 스레드는 지금은 Agent Bridge로 닫을 수 없다. 큐가 보관된 스레드로 보고 거절한다. 그대로 두고 보고한다.
 
   `--handoff`와 등록된 담당자는 그것을 설정한 소유자에게 계속 열려 있다. [세션 닫기](usage.md#세션-닫기) 참고.
-- Codex 러너는 CUA(`cua.getState`, `cua.getApp`)를 쓰지 않고, 실제 `~/.codex`에 대고 `codex app-server`나 Codex CLI를 띄우지 않는다. 둘 다 Desktop 큐에 두 번째 소유자를 만들어 모든 Codex 전달을 멈춘다(#210). 테스트에는 임시 `CODEX_HOME`을 쓴다.
+- Codex 러너는 CUA(`cua.getState`, `cua.getApp`)를 쓰지 않고, 실제 `~/.codex`에 대고 `codex app-server`나 Codex CLI를 띄우지 않는다. 둘 다 Desktop 큐에 두 번째 소유자를 만들어 모든 Codex 전달을 멈춘다(#210). 테스트에는 임시 `CODEX_HOME`을 쓴다. 러너의 브라우저 도구(Desktop의 `exec-server` 아래에서 실행되는 `node_repl --require-browser-access`)도 같은 두 번째 app-server를 띄운다. 도구가 실행되는 동안 Codex 스레드 전달이 거절되며, 도구가 종료되면 거절이 해제된다.
 - Codex 직접 종료(`close --archive`)는 등록 라우트와 실행 중인 프로세스의 작업 경로를 확인하고 하위 스레드부터 보관한다. 네이티브 보관(보관 비트와 `archived_sessions` 아래의 정확한 rollout)을 확인한 뒤에만 라우트를 제거한다. Agent Bridge는 Codex 상태에 쓰지 않으며, 직접 네이티브 보관에서 Desktop이 스레드를 쥐고 있으면 `not_archived`(`desktop_holds_thread`)로 알리고 라우트를 유지한다. `archive-sweep --cwd-prefix /absolute/workspace`로 후보와 거부 사유를 확인하고 비공개 JSON 검토 후 `archive-sweep --apply --manifest FILE`로 적용한다. 되돌리기는 하위 스레드에도 영향을 줄 수 있다. [Codex 일괄 보관](usage.md#codex-일괄-보관).
 
 - 저장된 메타데이터에서 정확한 수신 Codex 대화의 보관이 확인되면 CLI는 Desktop에 연결하기 전에 `state: "failed"`와 `reason: "archived"`를 반환한다. 종료 코드는 1이다.
