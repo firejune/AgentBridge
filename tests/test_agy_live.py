@@ -337,6 +337,90 @@ class AgyLiveTests(unittest.TestCase):
             out = json.loads(res.stdout)
             self.assertEqual(server.call('show', id=out['message']['id'])['state'], 'uncertain')
 
+    def test_archived_session_refuses_delivery_and_dry_run_until_unarchived(self):
+        import agy_live
+
+        with FakeAgyServer(self.root, self.sid) as fake, RunningBroker() as server:
+            env = self.env(fake)
+            self.cli(server.path, env, 'register', 'agy-agent', '--project', 'demo',
+                     '--transport', 'agy', '--session', self.sid, '--discover')
+            server.call('register', project='demo', name='codex-agent', cwd=str(self.root))
+            inbound = server.call('send', project='demo', sender='agy-agent', recipient='codex-agent',
+                                  key='k-inbound', body='Question from agy')
+
+            fake.trajectories[self.sid]['summary'] = ''
+            fake.trajectories[self.sid]['status'] = 'CASCADE_RUN_STATUS_IDLE'
+            fake.trajectories[self.sid]['annotations'] = {
+                'archived': True,
+                'archivalStatusTimestamp': '2026-11-30T00:00:00Z',
+            }
+            fake.requests.clear()
+
+            route = {'session': self.sid, 'cwd': str(self.root), 'name': 'agy-agent', 'project': 'demo'}
+            with mock.patch.dict(os.environ, env):
+                _, resolved = agy_live.resolve_agy(self.sid)
+                self.assertIs(resolved['archived'], True)
+
+                for dry_run in (False, True):
+                    with self.subTest(dry_run=dry_run):
+                        with self.assertRaises(agy_live.DeliveryError) as ctx:
+                            agy_live.deliver(route, 'msg-archived', 'Body line', sender='codex-agent',
+                                             project='demo', dry_run=dry_run)
+                        self.assertFalse(ctx.exception.uncertain)
+                        self.assertEqual(
+                            str(ctx.exception),
+                            f'Antigravity session {self.sid} is archived; unarchive it or open a new session',
+                        )
+
+            mutations = [
+                path for path, _, _ in fake.requests
+                if path.endswith(('/SendAgentMessage', '/SendUserCascadeMessage', '/UpdateConversationAnnotations'))
+            ]
+            self.assertEqual(mutations, [])
+
+            for cmd_args in (
+                ('send', '--project', 'demo', '--from', 'codex-agent', '--to', 'agy-agent', '--key', 'k-arch-send', '--file', '-'),
+                ('reply', inbound['id'], '--key', 'k-arch-reply', '--file', '-'),
+            ):
+                res = self.cli(server.path, env, *cmd_args, stdin='# Should Not Auto-Title\nBody')
+                self.assertEqual(res.returncode, 1, res.stdout)
+                out = json.loads(res.stdout)
+                self.assertIs(out['push_failed'], True)
+                self.assertIn(f'Antigravity session {self.sid} is archived', out['error'])
+                shown = server.call('show', id=out['message']['id'])
+                self.assertEqual(shown['state'], 'pending')
+                self.assertEqual(shown['events'][-1]['event'], 'push_failed')
+
+                dry = self.cli(server.path, env, 'deliver', out['message']['id'], '--dry-run')
+                self.assertEqual(dry.returncode, 1, dry.stdout)
+                self.assertIn(f'Antigravity session {self.sid} is archived', json.loads(dry.stdout)['error'])
+                self.assertEqual(server.call('show', id=out['message']['id'])['state'], 'pending')
+
+            mutations_after_cli = [
+                path for path, _, _ in fake.requests
+                if path.endswith(('/SendAgentMessage', '/SendUserCascadeMessage', '/UpdateConversationAnnotations'))
+            ]
+            self.assertEqual(mutations_after_cli, [])
+            self.assertEqual(fake.trajectories[self.sid]['summary'], '')
+
+            # Unarchiving the same conversation allows both dry-run and real delivery to succeed.
+            fake.trajectories[self.sid]['annotations'] = {'archived': False}
+            with mock.patch.dict(os.environ, env):
+                _, unarchived_row = agy_live.resolve_agy(self.sid)
+                self.assertIs(unarchived_row['archived'], False)
+
+            pending_id = out['message']['id']
+            dry_ok = self.cli(server.path, env, 'deliver', pending_id, '--dry-run')
+            self.assertEqual(dry_ok.returncode, 0, dry_ok.stdout)
+            self.assertIs(json.loads(dry_ok.stdout)['sent'], False)
+
+            delivered = self.cli(server.path, env, 'deliver', pending_id)
+            self.assertEqual(delivered.returncode, 0, delivered.stdout)
+            self.assertEqual(server.call('show', id=pending_id)['state'], 'submitted')
+            send_calls = [body for path, _, body in fake.requests if path.endswith('/SendAgentMessage')]
+            self.assertEqual(len(send_calls), 1)
+            self.assertEqual(send_calls[0]['recipient'], self.sid)
+
     def test_open_and_register_new_create_desktop_session_with_default_agent_spec(self):
         with FakeAgyServer(self.root, self.sid) as fake, RunningBroker() as server:
             config_dir = self.root / 'gemini-config'

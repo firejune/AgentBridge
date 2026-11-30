@@ -1134,6 +1134,7 @@ def resolve_agy(sid, timeout=5, *, require_cwd=True):
             app_dir=server.get('app_dir', 'antigravity'),
             host=server.get('host'),
         )
+        row['archived'] = _is_archived(summary_item)
         if require_cwd and not row['cwd']:
             last_error = DeliveryError(f'Antigravity session {sid} has no workspace directory')
             continue
@@ -1475,6 +1476,8 @@ def deliver(route, message_id, text, sender=None, project=None, timeout=10, dry_
     try:
         sid = str(uuid.UUID(route['session']))
         server, target = resolve_agy(sid, timeout=timeout)
+        if target.get('archived') is True:
+            raise DeliveryError(f'Antigravity session {sid} is archived; unarchive it or open a new session')
         if route.get('cwd') and Path(target['cwd']).resolve() != Path(route['cwd']).expanduser().resolve():
             raise DeliveryError('Resolved Antigravity session cwd differs from the registered route')
         frame = build_frame(route, sender, project, text)
