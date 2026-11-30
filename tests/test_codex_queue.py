@@ -87,12 +87,37 @@ class QueueOwnerTests(unittest.TestCase):
             codex_queue.desktop_queue_owner('queue', read, explain=True)
         detail = str(raised.exception)
         self.assertIn('pid 4242 (Desktop app-server, parent pid 77, elapsed 02:03:04)', detail)
-        self.assertIn('pid 4243 (bundled node_repl app-server (CUA), parent pid 78, elapsed 01:05)', detail)
+        self.assertIn('pid 4243 (bundled node_repl browser/CUA stdio app-server, parent pid 78, elapsed 01:05)',
+                      detail)
         self.assertIn('pid 4244 (unverified, parent pid 79, elapsed 01:06)', detail)
         self.assertEqual(detail.count('pid 4243'), 1)
-        self.assertIn("Stop it only with the owner's approval.", detail)
+        self.assertIn('The browser/CUA conflict is transient and clears when that tool’s server exits.', detail)
+        self.assertTrue(detail.endswith('Wait for it to exit, then retry a refused message with: '
+                                        'bridge.py deliver MESSAGE_ID'))
+        self.assertNotIn('Stop', detail)
         for private in (str(codex_queue.CLI), str(codex_queue.NODE_REPL), 'PRIVATE_ARGUMENT'):
             self.assertNotIn(private, detail)
+
+        message_id = str(uuid.uuid4())
+        with self.assertRaises(codex_queue.QueueOwnerUnavailable) as delivery:
+            codex_queue.desktop_queue_owner('queue', read, explain=True, message_id=message_id)
+        self.assertEqual(str(delivery.exception), detail.replace('MESSAGE_ID', message_id))
+
+    def test_two_non_browser_holders_keep_the_original_refusal(self):
+        def read(argv):
+            if argv[0].endswith('lsof'):
+                return '4243\n4242\n'
+            if argv[-1].endswith('command='):
+                return (f'4242 {UID} 77 02:04 {SERVER}\n'
+                        f'4243 {UID} 78 01:05 {CUA_SERVER}\n')
+            return (f'77 {UID} {HELPER}\n78 {UID} /tmp/node_repl\n'
+                    f'4242 {UID} {codex_queue.CLI}\n4243 {UID} {codex_queue.CLI}\n')
+
+        with self.assertRaises(codex_queue.QueueOwnerUnavailable) as raised:
+            codex_queue.desktop_queue_owner('queue', read, explain=True)
+        self.assertEqual(str(raised.exception), 'No unique local Desktop queue owner. Queue holders: '
+                         'pid 4242 (Desktop app-server, parent pid 77, elapsed 02:04), '
+                         'pid 4243 (bundled app-server, parent pid 78, elapsed 01:05).')
 
     def test_refusal_retains_pids_when_processes_exit_and_handles_zero_holders(self):
         def disappeared(argv):

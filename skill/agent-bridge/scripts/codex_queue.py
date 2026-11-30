@@ -93,7 +93,7 @@ def app_server_args(command):
     return args[1:] if args[:1] == ['app-server'] else None
 
 
-def queue_holder_detail(pids, read):
+def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID'):
     if not pids:
         return 'No process holds the queue store.'
     holders = {}
@@ -121,20 +121,19 @@ def queue_holder_detail(pids, read):
                 role = 'Desktop app-server'
             elif executables.get(parent) == str(NODE_REPL) and args in (
                     ['--listen', 'stdio://'], ['--listen=stdio://']):
-                role = 'bundled node_repl app-server (CUA)'
+                role = 'bundled node_repl browser/CUA stdio app-server'
                 cua = True
         age = elapsed if re.fullmatch(r'(?:[0-9]{1,10}-)?(?:[0-9]{2}:)?[0-9]{2}:[0-9]{2}',
                                      elapsed) else 'unknown'
         details.append(f'pid {pid} ({role}, parent pid {parent}, elapsed {age})')
     detail = 'Queue holders: ' + ', '.join(details) + '.'
     if cua and len(pids) > 1:
-        detail += (' A bundled node_repl app-server (CUA) is a known cause of this conflict. '
-                   'Stopping that server restores delivery once the Desktop app-server is the only holder. '
-                   'Stop it only with the owner\'s approval.')
+        detail += (' The browser/CUA conflict is transient and clears when that tool’s server exits. '
+                   f'Wait for it to exit, then retry a refused message with: bridge.py deliver {message_id}')
     return detail
 
 
-def desktop_queue_owner(queue, read=checked_output, *, explain=False):
+def desktop_queue_owner(queue, read=checked_output, *, explain=False, message_id='MESSAGE_ID'):
     # Multiple owners could load the same persistent UUID. Refuse competing
     # processes instead of allowing an enqueue to choose the runtime.
     try:
@@ -165,7 +164,7 @@ def desktop_queue_owner(queue, read=checked_output, *, explain=False):
             if owner is not None:
                 return owner
     if explain:
-        raise QueueOwnerUnavailable(queue_holder_detail(sorted(pids, key=int), read))
+        raise QueueOwnerUnavailable(queue_holder_detail(sorted(pids, key=int), read, message_id=message_id))
     return None
 
 
@@ -227,7 +226,7 @@ def missing_workspace(cwd):
         detail=f"route cwd {cwd} no longer exists; the Codex thread's saved cwd must exist for queue delivery")
 
 
-def check_route(route):
+def check_route(route, *, message_id='MESSAGE_ID'):
     if route.get('executable') not in (None, 'codex', str(CLI)):
         raise QueueUnavailable('Codex Desktop queue requires the default route executable.')
     with queue_check('Codex Desktop queue requires the default Desktop configuration.'):
@@ -247,7 +246,7 @@ def check_route(route):
         raise missing_workspace(Path(route['cwd']))
     with queue_check('Codex Desktop queue store is unavailable or is not owned and protected.'):
         codex_preview.require_owned_store(queue)
-    if desktop_queue_owner(queue, checked_output, explain=True) is None:
+    if desktop_queue_owner(queue, checked_output, explain=True, message_id=message_id) is None:
         raise QueueOwnerUnavailable('The queue holder could not be verified.')
 
 
@@ -265,9 +264,9 @@ def check_saved_route(route, state):
     return saved, archived
 
 
-def check_available(route):
+def check_available(route, *, message_id='MESSAGE_ID'):
     with queue_check(UNAVAILABLE):
-        check_route(route)
+        check_route(route, message_id=message_id)
 
 
 def enqueue_self_archive(route, timeout):
@@ -287,7 +286,7 @@ def deliver(route, thread, message_id, timeout, dry_run, *, close_handoff=False,
             raise ValueError('invalid exact identity')
     except (ValueError, KeyError, TypeError):
         raise QueueUnavailable('Codex Desktop queue could not verify the exact delivery identity.') from None
-    check_available(route)
+    check_available(route, message_id='MESSAGE_ID' if close_handoff else mid)
     receipt = dict(session=thread, transport='codex', delivery_mode='queue',
                    delivery_path=DELIVERY_PATH, input_role='notification')
     if dry_run:
