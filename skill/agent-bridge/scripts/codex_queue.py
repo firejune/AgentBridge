@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import uuid
 
 import codex_preview
@@ -55,6 +56,15 @@ class QueueOwnerUnavailable(QueueUnavailable):
         super().__init__(self.SUMMARY, detail=f'{self.SUMMARY} {detail}')
 
 
+class OwnerProbeTimeout(subprocess.SubprocessError):
+    def __init__(self, stage, budget, elapsed):
+        if stage == 'lsof':
+            stage += ' (whole-host scan: lsof -t -- FILE)'
+        super().__init__(
+            f'queue owner check timed out: {stage} (budget {budget:.2f} s, elapsed {elapsed:.2f} s)'
+        )
+
+
 class QueueWorkspaceMismatch(QueueUnavailable):
     def __init__(self):
         super().__init__('Codex Desktop queue saved workspace differs from the route cwd.')
@@ -66,6 +76,14 @@ PROBE_TIMEOUT = 10
 
 def checked_output(args, timeout=PROBE_TIMEOUT):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout).stdout
+
+
+def read_owner_probe(read, stage, argv):
+    started = time.monotonic()
+    try:
+        return read(argv)
+    except subprocess.TimeoutExpired as error:
+        raise OwnerProbeTimeout(stage, error.timeout, time.monotonic() - started) from None
 
 
 def desktop_helper(path):
@@ -137,7 +155,12 @@ def desktop_queue_owner(queue, read=checked_output, *, explain=False, message_id
     # Multiple owners could load the same persistent UUID. Refuse competing
     # processes instead of allowing an enqueue to choose the runtime.
     try:
-        pids = set(read(['/usr/sbin/lsof', '-t', '--', str(queue)]).split())
+        argv = ['/usr/sbin/lsof', '-t', '--', str(queue)]
+        pids = set(read_owner_probe(read, 'lsof', argv).split())
+    except OwnerProbeTimeout as error:
+        if not explain:
+            raise
+        raise QueueOwnerUnavailable(f'The queue holder list could not be read. {error}') from None
     except subprocess.CalledProcessError as error:
         # lsof returns 1 with empty output when no process holds an existing file.
         if not explain:
@@ -153,10 +176,15 @@ def desktop_queue_owner(queue, read=checked_output, *, explain=False, message_id
         if explain:
             raise QueueOwnerUnavailable('The queue holder list could not be verified.')
         return None
+    timeout_detail = ''
     if len(pids) == 1:
         pid = next(iter(pids))
         try:
             owner = desktop_process_owner(pid, read)
+        except OwnerProbeTimeout as error:
+            if not explain:
+                raise
+            timeout_detail = f'{error}. '
         except (OSError, subprocess.SubprocessError, ValueError):
             if not explain:
                 raise
@@ -164,19 +192,20 @@ def desktop_queue_owner(queue, read=checked_output, *, explain=False, message_id
             if owner is not None:
                 return owner
     if explain:
-        raise QueueOwnerUnavailable(queue_holder_detail(sorted(pids, key=int), read, message_id=message_id))
+        detail = queue_holder_detail(sorted(pids, key=int), read, message_id=message_id)
+        raise QueueOwnerUnavailable(timeout_detail + detail)
     return None
 
 
 def desktop_process_owner(pid, read):
-    process = read(['/bin/ps', '-ww', '-p', pid, '-o', 'uid=,ppid=,command='])
+    process = read_owner_probe(read, 'holder ps', ['/bin/ps', '-ww', '-p', pid, '-o', 'uid=,ppid=,command='])
     uid, parent, command = process.strip().split(None, 2)
     args = shlex.split(command)
     if (uid != str(os.getuid()) or not re.fullmatch(r'[0-9]+', parent)
             or not args or args[0] != str(CLI) or 'app-server' not in args
             or any(arg == '--listen' or arg.startswith('--listen=') for arg in args)):
         return None
-    parent_line = read(['/bin/ps', '-ww', '-p', parent, '-o', 'uid=,comm='])
+    parent_line = read_owner_probe(read, 'parent ps', ['/bin/ps', '-ww', '-p', parent, '-o', 'uid=,comm='])
     parent_uid, owner = parent_line.strip().split(None, 1)
     if parent_uid == str(os.getuid()) and desktop_helper(owner):
         return pid, parent, owner
@@ -235,8 +264,12 @@ def check_route(route, *, message_id='MESSAGE_ID'):
         verify_signature()
     # Cross-check where the signed CLI itself would locate the store, including
     # configuration and requirements. Verify the saved target in that same store.
-    with queue_check('Codex Desktop queue could not verify the native state store configuration.'):
-        configured_state = codex_preview.state_path(str(CLI))
+    config_failure = 'Codex Desktop queue could not verify the native state store configuration.'
+    with queue_check(config_failure):
+        try:
+            configured_state = codex_preview.state_path(str(CLI))
+        except codex_preview.SavedConfigTimeout as error:
+            raise QueueUnavailable(config_failure, detail=f'{config_failure} {error}') from None
     if configured_state != state:
         raise QueueUnavailable('Codex Desktop queue requires the default native state store.')
     saved, archived = check_saved_route(route, state)

@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -52,6 +53,7 @@ class CodexDeliveryHealthTests(unittest.TestCase):
         self.stores = patch.object(codex_queue, 'default_stores',
                                    return_value=(Path('/private/state'), Path('/private/queue'))).start()
         self.owned = patch.object(codex_preview, 'require_owned_store').start()
+        self.real_owner = codex_queue.desktop_queue_owner
         self.owner = patch.object(codex_queue, 'desktop_queue_owner', return_value=('1', '2', 'app')).start()
         self.addCleanup(patch.stopall)
         self.unavailable = codex_live.EndpointUnavailable
@@ -84,7 +86,6 @@ class CodexDeliveryHealthTests(unittest.TestCase):
             ('owner', None, 'no single Desktop queue owner'),
             ('owner', subprocess.CalledProcessError(1, ['/usr/sbin/lsof']), 'no single Desktop queue owner'),
             ('owner', ValueError('not enough values'), 'no single Desktop queue owner'),
-            ('owner', subprocess.TimeoutExpired(['/bin/ps'], 1), 'queue owner check timed out'),
         )
         for where, effect, reason in cases:
             with self.subTest(where=where, reason=reason):
@@ -129,8 +130,43 @@ class CodexDeliveryHealthTests(unittest.TestCase):
         with patch.object(bridge.time, 'monotonic', side_effect=[0, 99, 99, 99]), \
                 patch.object(codex_queue, 'checked_output') as checked:
             self.assertEqual(bridge.codex_delivery_health(),
-                             {'path': 'unavailable', 'reason': 'queue owner check timed out'})
+                             {'path': 'unavailable',
+                              'reason': 'queue owner check timed out: budget exhausted before start '
+                                        '(budget 0.00 s, elapsed 0.00 s)'})
         checked.assert_not_called()
+
+    def test_owner_timeout_reports_the_stage_without_process_details(self):
+        self.absent()
+        self.owner.side_effect = self.real_owner
+        prefix = 'queue owner check timed out'
+        for index, stage in enumerate(('lsof (whole-host scan: lsof -t -- FILE)', 'holder ps', 'parent ps')):
+            with self.subTest(stage=stage):
+                replies = iter(('4242\n', f'{os.getuid()} 1777 {codex_queue.CLI} app-server\n'))
+                budgets = []
+                now = 0
+
+                def monotonic():
+                    nonlocal now
+                    now += 0.1
+                    return now
+
+                def checked(argv, timeout):
+                    nonlocal now
+                    budgets.append(timeout)
+                    if len(budgets) == index + 1:
+                        now += 0.5
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    return next(replies)
+
+                with (patch.object(bridge.time, 'monotonic', side_effect=monotonic),
+                      patch.object(codex_queue, 'checked_output', side_effect=checked)):
+                    health = bridge.codex_delivery_health()
+                reason = health['reason']
+                self.assertEqual(health['path'], 'unavailable')
+                self.assertTrue(reason.startswith(prefix))
+                self.assertEqual(reason, f'{prefix}: {stage} (budget {budgets[-1]:.2f} s, elapsed 0.70 s)')
+                for private in ('/private/queue', '/bin/ps', '4242', '1777', str(codex_queue.CLI)):
+                    self.assertNotIn(private, reason)
 
     def test_an_unexpected_error_in_any_helper_never_raises(self):
         self.client.side_effect = RuntimeError('/private/ipc.sock')

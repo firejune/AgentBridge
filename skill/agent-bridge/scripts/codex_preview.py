@@ -21,18 +21,28 @@ LOCK_TIMEOUT = .1
 STATE_FILE = 'state_5.sqlite'
 
 
+class SavedConfigTimeout(ValueError):
+    def __init__(self, elapsed):
+        super().__init__(f'saved-config app-server read timed out (budget {CONFIG_TIMEOUT:.2f} s, elapsed {elapsed:.2f} s)')
+
+
 def state_path(executable=None):
     """Use the same installed CLI/config/environment as saved session discovery."""
-    deadline = time.monotonic() + CONFIG_TIMEOUT
-    with sessions.CodexClient(executable=executable or 'codex', mode='saved',
-                              timeout=CONFIG_TIMEOUT, experimental=True) as client:
-        def read(method, params):
-            client.timeout = max(.001, deadline - time.monotonic())
-            if time.monotonic() >= deadline:
-                raise ValueError('configuration deadline exceeded')
-            return client.call(method, params)
-        config = read('config/read', {'includeLayers': False}).get('config')
-        requirements = read('configRequirements/read', {}).get('requirements')
+    started = time.monotonic()
+    deadline = started + CONFIG_TIMEOUT
+    try:
+        with sessions.CodexClient(executable=executable or 'codex', mode='saved',
+                                  timeout=CONFIG_TIMEOUT, experimental=True) as client:
+            def read(method, params):
+                client.timeout = max(.001, deadline - time.monotonic())
+                now = time.monotonic()
+                if now >= deadline:
+                    raise SavedConfigTimeout(now - started)
+                return client.call(method, params)
+            config = read('config/read', {'includeLayers': False}).get('config')
+            requirements = read('configRequirements/read', {}).get('requirements')
+    except (sessions.CodexRpcTimeout, TimeoutExpired):
+        raise SavedConfigTimeout(time.monotonic() - started) from None
     if not isinstance(config, dict) or (requirements is not None and not isinstance(requirements, dict)):
         raise ValueError('unsupported configuration response')
     required = (requirements or {}).get('sqliteHome')

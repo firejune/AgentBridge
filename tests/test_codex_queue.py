@@ -348,6 +348,8 @@ class DefaultDesktopFixture(unittest.TestCase):
         self.state = Path.home() / '.codex' / codex_preview.STATE_FILE
         self.queue = Path.home() / '.codex' / 'queue_1.sqlite'
         self.signed, self.owned = [], []
+        self.real_state_path = codex_preview.state_path
+        self.real_owner = codex_queue.desktop_queue_owner
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
@@ -458,6 +460,64 @@ class QueueRouteTests(DefaultDesktopFixture):
             self.assertEqual(code, 0)
             self.assertEqual([route['name'] for route in routes if 'cwd_warning' in route], ['missing'])
             self.assertIn(str(removed), next(route['cwd_warning'] for route in routes if route['name'] == 'missing'))
+
+    def test_queue_timeouts_reach_send_error_and_stored_note(self):
+        endpoint = codex_live.EndpointUnavailable
+        primary = {
+            str(self.queue): 'lsof (whole-host scan: lsof -t -- FILE)',
+            'uid=,ppid=,command=': 'holder ps',
+            'uid=,comm=': 'parent ps',
+        }
+        saved_config = 'saved-config app-server read'
+        config_timeouts = (
+            subprocess.TimeoutExpired(['private diagnostic'], codex_preview.CONFIG_TIMEOUT),
+            codex_preview.sessions.CodexRpcTimeout('private diagnostic'),
+        )
+        cases = [(stage, None) for stage in primary.values()]
+        cases.extend((saved_config, timeout) for timeout in config_timeouts)
+        with (RunningBroker() as server,
+              patch.object(bridge.broker, 'DEFAULT_SOCKET', Path(server.path)),
+              patch.object(codex_live, 'exact_saved_workspace', return_value=(None, None)),
+              patch.object(codex_live.Client, 'connect', side_effect=endpoint(endpoint.DEFAULT, endpoint.REFUSED)),
+              patch.object(codex_queue, 'desktop_queue_owner', self.real_owner),
+              patch.object(codex_queue, 'verify_signature'),
+              patch.object(codex_queue, 'enqueue') as enqueue):
+            server.call('register', project='p', name='sender', transport='realtime', cwd=str(self.cwd))
+            server.call('register', project='p', name='desktop', **self.route)
+            for key, (stage, config_timeout) in enumerate(cases):
+                with self.subTest(stage=stage):
+                    calls = []
+
+                    def checked(argv, timeout=codex_queue.PROBE_TIMEOUT):
+                        calls.append(argv[-1])
+                        if primary.get(argv[-1]) == stage:
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        if argv[-1] not in primary:
+                            return ''
+                        return processes()(argv)
+
+                    with (patch.object(codex_queue, 'checked_output', side_effect=checked),
+                          patch.object(codex_preview, 'state_path',
+                                       self.real_state_path if stage == saved_config else codex_preview.state_path),
+                          patch.object(codex_preview.sessions, 'CodexClient') as client):
+                        client.return_value.__enter__.return_value.call.side_effect = config_timeout
+                        code, failure = self.cli(server, 'send', '--project', 'p', '--from', 'sender',
+                                                 '--to', 'desktop', '--key', f'timeout-{key}', '--file', '-')
+                    self.assertEqual(code, 1)
+                    error = failure['error']
+                    if stage == saved_config:
+                        self.assertIn(f'{saved_config} timed out (budget 2.00 s, elapsed ', error)
+                        self.assertNotIn('queue owner check timed out', error)
+                        self.assertEqual(calls, [])
+                    else:
+                        self.assertIn(f'queue owner check timed out: {stage} (budget 10.00 s, elapsed ', error)
+                        if stage != primary[str(self.queue)]:
+                            self.assertEqual(calls[-1], 'pid=,uid=,ppid=,etime=,command=')
+                    self.assertRegex(error, r'elapsed \d+\.\d{2} s\)')
+                    self.assertNotIn('private diagnostic', error)
+                    stored = server.call('show', id=failure['message']['id'])
+                    self.assertEqual((stored['state'], stored['note']), ('pending', error))
+            enqueue.assert_not_called()
 
     def test_existing_workspace_submits_the_same_notice_bytes(self):
         endpoint = codex_live.EndpointUnavailable
