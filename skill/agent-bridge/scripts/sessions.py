@@ -22,6 +22,10 @@ class DiscoveryError(ValueError):
     pass
 
 
+class CodexRpcTimeout(DiscoveryError):
+    pass
+
+
 class CodexRpcError(DiscoveryError):
     def __init__(self, method, error):
         super().__init__(f'Codex {method}: {error}')
@@ -144,7 +148,7 @@ class CodexClient:
                 return obj['result']
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not self.selector.select(remaining):
-                raise DiscoveryError(f'Codex {method} timed out')
+                raise CodexRpcTimeout(f'Codex {method} timed out')
             chunk = os.read(self.process.stdout.fileno(),65536)
             if not chunk:
                 self.errors.seek(0)

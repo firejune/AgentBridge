@@ -1651,13 +1651,13 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
         def read(argv):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise subprocess.TimeoutExpired(argv, 0)
+                raise codex_queue.OwnerProbeTimeout('budget exhausted before start', 0, 0)
             return codex_queue.checked_output(argv, timeout=remaining)
 
         try:
             owner = codex_queue.desktop_queue_owner(queue, read)
-        except subprocess.TimeoutExpired:
-            return {'path': 'unavailable', 'reason': 'queue owner check timed out'}
+        except codex_queue.OwnerProbeTimeout as error:
+            return {'path': 'unavailable', 'reason': str(error)}
         except (OSError, subprocess.SubprocessError, ValueError):
             owner = None
         if owner is None:  # Also a second app-server (another tool's `codex app-server`) holding the store.
