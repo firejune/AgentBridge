@@ -556,7 +556,11 @@ class WakePreflightTests(DefaultDesktopFixture):
             plistlib.dump({'CFBundleShortVersionString': version, 'CFBundleVersion': build}, output)
 
     def test_verified_build_signatures_and_stores_return_the_owner(self):
-        for build in (('26.1117.41037', '29803'), ('26.1120.50957', '30866')):
+        for build in (
+            ('26.1117.41037', '29803'),
+            ('26.1120.50957', '30866'),
+            ('26.1123.92249', '32874'),
+        ):
             with self.subTest(build=build):
                 self.write_build(*build)
                 self.signed.clear()
@@ -570,7 +574,8 @@ class WakePreflightTests(DefaultDesktopFixture):
     def test_an_unverified_app_build_is_named_before_any_signature_check(self):
         self.write_build('99.0.1', '1')
         self.assertEqual(self.refusal(), 'This Codex Desktop build has not been verified for queue wake '
-                         '(observed 99.0.1/1; accepted 26.1117.41037/29803, 26.1120.50957/30866)')
+                         '(observed 99.0.1/1; accepted 26.1117.41037/29803, '
+                         '26.1120.50957/30866, 26.1123.92249/32874)')
         self.assertEqual(self.signed, [])
 
     def test_unusable_bundle_fields_cannot_disclose_paths(self):
