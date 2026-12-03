@@ -27,6 +27,12 @@ except ImportError:
     jsonschema = None
 
 
+def tick_observation(engine, operation_id):
+    # These fixtures step the worker manually. Make the targeted read due without sleeping.
+    engine.observe_at[operation_id] = 0
+    engine.tick()
+
+
 class FakeBackend:
     def __init__(self):
         self.current = 'instance1'; self.creates=0; self.posts=0; self.pushes=0
@@ -103,7 +109,7 @@ class PhaseTest(unittest.TestCase):
         op=self.engine.operation(a['operation_id'],'owner-a')
         self.backend.replies[op['backend_id']]=[{'id':'r1','reply_to':op['backend_id'],'created':1,'body':'durable'}]
         def fail(mid,parent):raise OSError('temporary outage')
-        self.backend.retire_reply=fail;self.engine.tick()
+        self.backend.retire_reply=fail;tick_observation(self.engine, op['operation_id'])
         saved=self.engine.operation(op['operation_id'],'owner-a')
         self.assertEqual(saved['status'],'succeeded')
         self.assertEqual(saved['pending_reply_cleanup'],['r1'])
@@ -131,7 +137,7 @@ class PhaseTest(unittest.TestCase):
             'message':'x','idempotency_key':'different-owner-key'},principal='other')['error']['code'],'NOT_AUTHORIZED')
         op=self.engine.operation(accepted['operation_id'],'owner-a')
         self.backend.replies[op['backend_id']]=[{'id':'reply','reply_to':op['backend_id'],'created':1,'body':'response'}]
-        self.engine.tick()
+        tick_observation(self.engine, op['operation_id'])
         self.assertEqual(self.engine.get({'operation_id':op['operation_id']},'owner-a')['result']['text'],'response')
 
     def test_pinned_revocation_and_retarget_cannot_dispatch(self):
@@ -372,7 +378,7 @@ class PhaseTest(unittest.TestCase):
             self.backend.replies[op['backend_id']]=[
                 {'id':'wrong','reply_to':ops[(i+1)%3]['backend_id'],'created':0,'body':'wrong answer'},
                 {'id':'reply%d'%i,'reply_to':op['backend_id'],'created':1,'body':'answer %d'%i}]
-            self.engine.tick()
+            tick_observation(self.engine, op['operation_id'])
             self.assertEqual(self.engine.get({'operation_id':op['operation_id']},'owner-a')['result']['text'],'answer %d'%i)
         self.assertEqual((self.backend.posts,self.backend.pushes),(3,3))
 
@@ -556,7 +562,7 @@ class PhaseTest(unittest.TestCase):
     def test_answered_without_retained_reply_releases_target_and_late_watch_settles(self):
         sid, oid, mid = self.observing()
         self.backend.messages[mid]['state'] = 'answered'
-        self.engine.tick()
+        tick_observation(self.engine, oid)
         op = self.call('bridge_operation_get', operation_id=oid)['data']
         self.assertEqual((op['status'], op['failure']['code'], op['failure']['message']),
                          ('failed', 'BACKEND_UNAVAILABLE', phase.REPLY_NOT_RETAINED_MESSAGE))
@@ -574,7 +580,7 @@ class PhaseTest(unittest.TestCase):
     def test_exact_missing_delivered_message_releases_target_without_replay(self):
         sid, oid, mid = self.observing()
         with patch.object(self.backend, 'observe', side_effect=ValueError(phase.UNKNOWN_MESSAGE)):
-            self.engine.tick()
+            tick_observation(self.engine, oid)
             self.engine.tick()
         operation = self.call('bridge_operation_get', operation_id=oid)['data']
         self.assertEqual((operation['status'], operation['failure']['code'], operation['failure']['message']),
@@ -588,7 +594,7 @@ class PhaseTest(unittest.TestCase):
             with self.subTest(changed=type(changed).__name__):
                 sid, oid, mid = self.observing('missing_epoch_%02d' % index)
                 with patch.object(self.backend, 'instance', side_effect=[self.backend.current, changed]), patch.object(self.backend, 'observe', side_effect=ValueError(phase.UNKNOWN_MESSAGE)):
-                    self.engine.tick()
+                    tick_observation(self.engine, oid)
                 operation = self.call('bridge_operation_get', operation_id=oid)['data']
                 self.assertEqual((operation['status'], operation['failure']['code']), ('unknown', 'DELIVERY_UNKNOWN'))
                 self.assertFalse(self.engine.blocked([self.engine.operation(oid, 'owner-a')],
@@ -600,7 +606,7 @@ class PhaseTest(unittest.TestCase):
         sid, oid, mid = self.observing()
         self.engine.observe_retry_limit = 1
         with patch.object(self.backend, 'observe', return_value=({'id': 'wrong-parent', 'state': 'answered'}, [])):
-            self.engine.tick()
+            tick_observation(self.engine, oid)
         operation = self.call('bridge_operation_get', operation_id=oid)['data']
         self.assertEqual((operation['status'], operation['failure']['code']), ('unknown', 'DELIVERY_UNKNOWN'))
         self.assertEqual((self.backend.posts, self.backend.pushes), (1, 1))
@@ -612,7 +618,7 @@ class PhaseTest(unittest.TestCase):
         self.engine.update(op, stage='posted', backend_message_state='pending')
         self.engine.observe_retry_limit = 1
         with patch.object(self.backend, 'observe', side_effect=ValueError(phase.UNKNOWN_MESSAGE)):
-            self.engine.tick()
+            tick_observation(self.engine, oid)
         operation = self.call('bridge_operation_get', operation_id=oid)['data']
         self.assertEqual((operation['status'], operation['failure']['code']), ('unknown', 'DELIVERY_UNKNOWN'))
         self.assertEqual(self.send(sid, key='still_ambiguous_001')['error']['code'], 'SESSION_BUSY')
@@ -636,7 +642,7 @@ class PhaseTest(unittest.TestCase):
         sid, oid, mid = self.observing()
         self.backend.messages[mid]['state'] = 'answered'
         with patch.object(self.engine, 'events') as events:
-            self.engine.tick()
+            tick_observation(self.engine, oid)
             self.assertEqual(self.engine.operation(oid, 'owner-a')['status'], 'failed')
             events.result_ready.assert_not_called()
             self.reply(mid, 'retained late result')
@@ -655,7 +661,7 @@ class PhaseTest(unittest.TestCase):
         oid=accepted['operation_id']; op=self.engine.operation(oid,'owner-a')
         self.assertEqual(op['message'],'  exact 한글  ')
         self.assertEqual(self.call('bridge_operation_get',operation_id=oid)['data']['status'],'running')
-        self.backend.messages[op['backend_id']]['state']='answered'; self.engine.tick()
+        self.backend.messages[op['backend_id']]['state']='answered'; tick_observation(self.engine, oid)
         self.assertEqual(self.engine.operation(oid,'owner-a')['status'],'failed')
         self.backend.replies[op['backend_id']]=[{'id':'b','created':'2','reply_to':op['backend_id'],'body':'🌈끝'},{'id':'a','created':'1','reply_to':op['backend_id'],'body':'한글'}]
         self.engine.tick(); first=self.call('bridge_operation_get',operation_id=oid,max_chars=3)['data']['result']
@@ -762,7 +768,7 @@ class PhaseTest(unittest.TestCase):
                     self.engine.tick()
                     mid = self.engine.operation(oid, 'owner-a')['backend_id']
                     self.backend.messages[mid].update(state='failed', reason=phase.delivery.ARCHIVED_REASON)
-                    self.engine.tick()
+                    tick_observation(self.engine, oid)
                 self.restart()
                 result = self.call('bridge_operation_get', operation_id=oid)['data']
                 self.assertEqual((result['status'], result['backend_message_state']), ('failed', 'failed'))
@@ -779,7 +785,7 @@ class PhaseTest(unittest.TestCase):
         sid=self.create()['agent_session_id']; oid=self.send(sid)['data']['operation_id']; self.engine.tick()
         self.restart(); self.assertEqual(self.engine.operation(oid,'owner-a')['status'],'running')
         self.assertEqual(self.backend.pushes,1)
-        self.backend.current='restarted'; self.engine.tick()
+        self.backend.current='restarted'; tick_observation(self.engine, oid)
         self.assertEqual(self.engine.operation(oid,'owner-a')['status'],'unknown')
         self.assertTrue(self.send(sid,key='new_message_00001')['ok'])
     def test_posted_restart_is_unknown_not_pushed(self):
@@ -801,7 +807,7 @@ class PhaseTest(unittest.TestCase):
         self.assertEqual(self.backend.pushes,1)
     def test_evicted_message_unknown(self):
         sid=self.create()['agent_session_id']; oid=self.send(sid)['data']['operation_id']; self.engine.tick()
-        self.engine.observe_retry_base=0; self.backend.messages.clear(); self.engine.tick()
+        self.engine.observe_retry_base=0; self.backend.messages.clear(); tick_observation(self.engine, oid)
         self.assertEqual(self.engine.operation(oid,'owner-a')['status'],'running')
         for _ in range(phase.OBSERVE_RETRY_LIMIT-1): self.engine.tick()
         self.assertEqual(self.engine.operation(oid,'owner-a')['status'],'unknown')
@@ -825,9 +831,63 @@ class PhaseTest(unittest.TestCase):
     def reply(self,mid,body='the answer',rid='r1'):
         self.backend.replies.setdefault(mid,[]).append({'id':rid,'reply_to':mid,'created':1,'body':body})
 
+    def test_idle_tick_decodes_only_results_that_need_expiration(self):
+        if not self.engine.sqlite_json:
+            self.skipTest('SQLite JSON functions are unavailable')
+        retained = self.create('retain_result_0001')['operation_id']
+        due = self.create('expire_result_0001')['operation_id']
+        expired = self.create('expired_result_001')['operation_id']
+        due_epoch = time.time() - phase.RETENTION - 1
+        self.engine.update(self.engine.operation(due, 'owner-a'), finished_epoch=due_epoch)
+        self.engine.update(self.engine.operation(expired, 'owner-a'), finished_epoch=due_epoch, expired=True)
+
+        with patch.object(phase.json, 'loads', wraps=json.loads) as decode:
+            self.engine.tick()
+
+        self.assertEqual([json.loads(call.args[0])['operation_id'] for call in decode.call_args_list], [due])
+        rows = self.engine.rows()
+        self.assertEqual([op['operation_id'] for op in rows], [retained, due, expired])
+        self.assertEqual([op.get('expired', False) for op in rows], [False, True, True])
+
+    def test_unchanged_observation_backs_off_without_writes_then_state_change_settles(self):
+        with patch.object(phase.time, 'monotonic', return_value=0.0) as clock:
+            _, oid, mid = self.observing()
+            self.assertEqual(self.engine.observe_at[oid], 0.5)
+            before = self.engine.operation(oid, 'owner-a')
+            changes = self.engine.db.total_changes
+            with patch.object(self.backend, 'observe', wraps=self.backend.observe) as observe:
+                for current, interval in ((0.5, 1), (1.5, 2), (3.5, 4), (7.5, 5), (12.5, 5)):
+                    observe.reset_mock()
+                    clock.return_value = current - 0.01
+                    self.engine.tick()
+                    observe.assert_not_called()
+                    clock.return_value = current
+                    self.engine.tick()
+                    observe.assert_called_once_with(mid)
+                    self.assertEqual(self.engine.observe_at[oid], current + interval)
+                self.assertEqual(self.engine.db.total_changes, changes)
+                self.assertEqual(self.engine.operation(oid, 'owner-a'), before)
+
+            self.backend.messages[mid]['state'] = 'in_progress'
+            clock.return_value = 17.5
+            self.engine.tick()
+            self.assertEqual(self.engine.db.total_changes, changes + 1)
+            self.assertEqual(self.engine.operation(oid, 'owner-a')['backend_message_state'], 'in_progress')
+            self.assertEqual(self.engine.observe_at[oid], 18.0)
+
+            self.backend.messages[mid]['state'] = 'answered'
+            self.reply(mid)
+            clock.return_value = 18.0
+            self.engine.tick()
+            saved = self.engine.operation(oid, 'owner-a')
+            self.assertEqual((saved['status'], saved['backend_message_state'], saved['text']),
+                             ('succeeded', 'answered', 'the answer'))
+            self.assertNotIn(oid, self.engine.observe_at)
+            self.assertNotIn(oid, self.engine.observe_intervals)
+
     def test_one_failed_observe_keeps_running_then_reply_succeeds(self):
         sid,oid,mid=self.observing(); self.engine.observe_retry_base=0
-        self.flaky(1); self.engine.tick()
+        self.flaky(1); tick_observation(self.engine, oid)
         op=self.engine.operation(oid,'owner-a')
         self.assertEqual((op['status'],op['failure'],op['observe_errors']),('running',None,1))
         self.assertEqual((op['error']['type'],op['error']['message']),('TimeoutError','timed out'))
@@ -842,7 +902,7 @@ class PhaseTest(unittest.TestCase):
 
     def test_failed_observe_waits_before_the_next_read(self):
         sid,oid,mid=self.observing(); calls=self.flaky(1)
-        self.engine.tick(); self.engine.tick(); self.engine.tick()
+        tick_observation(self.engine, oid); self.engine.tick(); self.engine.tick()
         self.assertEqual(len(calls),1)
         self.engine.observe_at[oid]=0; self.engine.tick()
         self.assertEqual(len(calls),2)
@@ -851,13 +911,13 @@ class PhaseTest(unittest.TestCase):
         for state,status,code in (('failed','failed','BACKEND_UNAVAILABLE'),('uncertain','unknown','DELIVERY_UNKNOWN')):
             with self.subTest(state=state):
                 sid,oid,mid=self.observing('terminal_'+state+'_00001')
-                self.backend.messages[mid]['state']=state; self.engine.tick()
+                self.backend.messages[mid]['state']=state; tick_observation(self.engine, oid)
                 got=self.call('bridge_operation_get',operation_id=oid)['data']
                 self.assertEqual((got['status'],got['failure']['code'],got['result']),(status,code,None))
                 self.assertNotIn('error',self.engine.operation(oid,'owner-a'))
 
     def test_instance_change_still_fails_and_ends_the_watch(self):
-        sid,oid,mid=self.observing(); self.backend.current='restarted'; self.engine.tick()
+        sid,oid,mid=self.observing(); self.backend.current='restarted'; tick_observation(self.engine, oid)
         self.assertEqual(self.engine.operation(oid,'owner-a')['status'],'unknown')
         self.reply(mid); self.engine.tick()
         op=self.engine.operation(oid,'owner-a')
@@ -868,7 +928,7 @@ class PhaseTest(unittest.TestCase):
     def test_consecutive_observe_errors_are_bounded_and_recorded(self):
         sid,oid,mid=self.observing(); self.engine.observe_retry_base=0
         calls=self.flaky(99,ValueError('timed out'))
-        for _ in range(phase.OBSERVE_RETRY_LIMIT-1): self.engine.tick()
+        for _ in range(phase.OBSERVE_RETRY_LIMIT-1): tick_observation(self.engine, oid)
         self.assertEqual(self.engine.operation(oid,'owner-a')['status'],'running')
         self.engine.tick(); op=self.engine.operation(oid,'owner-a')
         self.assertEqual((op['status'],op['failure']['code'],op['observe_errors']),('unknown','DELIVERY_UNKNOWN',phase.OBSERVE_RETRY_LIMIT))
@@ -883,9 +943,9 @@ class PhaseTest(unittest.TestCase):
             with self.subTest(closed=state):
                 sid,oid,mid=self.observing('late_reply_'+state+'_0001')
                 if state=='unknown':
-                    self.engine.observe_retry_limit=1; self.flaky(1); self.engine.tick()
+                    self.engine.observe_retry_limit=1; self.flaky(1); tick_observation(self.engine, oid)
                 else:
-                    self.backend.messages[mid]['state']='failed'; self.engine.tick()
+                    self.backend.messages[mid]['state']='failed'; tick_observation(self.engine, oid)
                 closed=self.engine.operation(oid,'owner-a')
                 self.assertEqual(closed['status'],state); code=closed['failure']['code']
                 if state=='unknown':
@@ -907,7 +967,7 @@ class PhaseTest(unittest.TestCase):
                     self.assertTrue(self.send(sid,key='unblocked_message_1')['ok'])
 
     def test_late_settle_restarts_retention_from_the_success(self):
-        sid,oid,mid=self.observing(); self.backend.messages[mid]['state']='failed'; self.engine.tick()
+        sid,oid,mid=self.observing(); self.backend.messages[mid]['state']='failed'; tick_observation(self.engine, oid)
         op=self.engine.operation(oid,'owner-a'); self.assertEqual(op['status'],'failed')
         self.engine.update(op,finished_epoch=time.time()-phase.RETENTION+60)
         self.reply(mid,'late answer'); self.engine.watch_at.clear(); self.engine.tick()
@@ -918,7 +978,7 @@ class PhaseTest(unittest.TestCase):
         self.assertEqual(self.call('bridge_operation_get',operation_id=oid)['data']['result']['text'],'late answer')
 
     def test_reply_watch_never_changes_a_closed_operation_on_error(self):
-        sid,oid,mid=self.observing(); self.backend.messages[mid]['state']='failed'; self.engine.tick()
+        sid,oid,mid=self.observing(); self.backend.messages[mid]['state']='failed'; tick_observation(self.engine, oid)
         before=self.engine.operation(oid,'owner-a')
         self.flaky(1,OSError('down')); self.engine.watch_at.clear(); self.engine.tick()
         self.backend.replies[mid]=[{'id':'bad','reply_to':mid,'body':'no created field'}]
@@ -1359,7 +1419,7 @@ assert 'bridge' not in sys.modules
                         engine.tick();pushing.assert_called_once()
                     op=engine.operation(sent['operation_id'],'test-owner');self.assertEqual(op['status'],'running')
                     running.call('reply',id=op['backend_id'],body='actual correlated reply',key='reply-key')
-                    engine.tick();result=engine.get({'operation_id':op['operation_id']},'test-owner')
+                    tick_observation(engine, op['operation_id']);result=engine.get({'operation_id':op['operation_id']},'test-owner')
                     self.assertEqual(result['result']['text'],'actual correlated reply')
                     self.assertEqual(result['status'],'succeeded')
                     # Issue #134 against a real broker: the read fails once, the operation closes,
@@ -1499,7 +1559,7 @@ assert 'bridge' not in sys.modules
                     op = engine.operation(sent['operation_id'], 'test-owner')
                     self.assertEqual(op['status'], 'running')
                     running.call('reply', id=op['backend_id'], body='agy reply ok', key='agy-reply-1')
-                    engine.tick()
+                    tick_observation(engine, op['operation_id'])
                     res = engine.get({'operation_id': op['operation_id']}, 'test-owner')
                     self.assertEqual(res['status'], 'succeeded')
                     self.assertEqual(res['result']['text'], 'agy reply ok')
@@ -1533,7 +1593,7 @@ class ReviewRegressionTest(unittest.TestCase):
                         op=e.operation(a['operation_id'],'same-owner')
                         self.assertEqual(op['status'],'running')
                         r=running.call('reply',id=op['backend_id'],body='answer',key='reply-'+str(n))
-                        e.tick()
+                        tick_observation(e, op['operation_id'])
                         self.assertEqual(e.operation(a['operation_id'],'same-owner')['status'],'succeeded')
                         if ledgers==1:self.assertEqual(running.call('show',id=r['id'])['state'],'done')
             finally:

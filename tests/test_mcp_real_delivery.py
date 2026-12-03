@@ -611,6 +611,7 @@ class RealMcpDeliveryTests(unittest.TestCase):
             self.assertEqual(self.running.call('show', id=claude_mid)['state'], 'answered')
             self.assertEqual(self.running.call('show', id=claude_reply['id'])['state'], 'pending')
 
+            self.engine.observe_at[sent_claude['operation_id']] = 0
             self.engine.tick()
             claude_result = self.data('bridge_operation_get', operation_id=sent_claude['operation_id'])
             self.assertEqual((claude_result['status'], claude_result['result']['text']),
@@ -649,6 +650,7 @@ class RealMcpDeliveryTests(unittest.TestCase):
 
             codex_reply = self.running.call('reply', id=codex_mid,
                                             body='Correlated answer from Codex', key='codex-reply-01')
+            self.engine.observe_at[sent_codex['operation_id']] = 0
             self.engine.tick()
             codex_result = self.data('bridge_operation_get', operation_id=sent_codex['operation_id'])
             self.assertEqual((codex_result['status'], codex_result['result']['text']),
