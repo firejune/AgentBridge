@@ -62,6 +62,8 @@ RETENTION = 720 * 3600  # Detailed records >=168h, full keys >=720h; tombstones 
 MAX_RESULT = 1024 * 1024
 OBSERVE_RETRY_LIMIT = 6    # Consecutive read errors before a known message becomes unknown (issue #134).
 OBSERVE_RETRY_BASE = 1.0   # Seconds before the next read; doubles per consecutive error.
+OBSERVE_INTERVAL = 0.5    # Successful reads back off independently of read errors.
+OBSERVE_INTERVAL_MAX = 5.0
 REPLY_WATCH_FAST = 5.0     # Seconds between reads of a closed operation's known message.
 REPLY_WATCH_SLOW = 60.0    # The same once the operation closed more than REPLY_WATCH_WINDOW ago.
 REPLY_WATCH_WINDOW = 600.0
@@ -680,6 +682,13 @@ class Engine:
           CREATE TABLE IF NOT EXISTS owned_sessions (id TEXT PRIMARY KEY, principal TEXT NOT NULL, doc TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         ''')
+        try:
+            self.db.execute("SELECT json_extract('{}', '$.status')").fetchone()
+            self.sqlite_json = True
+        except sqlite3.OperationalError as error:
+            if str(error) != 'no such function: json_extract':
+                raise
+            self.sqlite_json = False  # JSON support was optional in SQLite before 3.38.
         binding = digest([config['principal'],config['tunnel_id']])
         self.db.execute('INSERT OR IGNORE INTO metadata VALUES (?,?)',('owner_binding',binding))
         if self.db.execute('SELECT value FROM metadata WHERE key=?',('owner_binding',)).fetchone()[0] != binding:
@@ -696,6 +705,7 @@ class Engine:
         self.observe_retry_limit, self.observe_retry_base = OBSERVE_RETRY_LIMIT, OBSERVE_RETRY_BASE
         self.reply_watch_fast, self.reply_watch_slow = REPLY_WATCH_FAST, REPLY_WATCH_SLOW
         self.observe_at, self.watch_at = {}, {}  # Volatile schedules; a restart only reads sooner.
+        self.observe_intervals = {}
         self.queue_refusals = {}  # Volatile queue diagnostics for operation responses.
         self.events = None
         self.recover()
@@ -742,6 +752,29 @@ class Engine:
     def rows(self):
         with self.lock:
             return [json.loads(r[0]) for r in self.db.execute('SELECT doc FROM operations ORDER BY rowid')]
+
+    def tick_rows(self, cutoff):
+        if not self.sqlite_json:
+            return self.rows()
+        # Keep filtering in SQLite so retained results never reach Python's
+        # decoder unless they need cleanup or expiration. No ledger migration.
+        with self.lock:
+            return [json.loads(doc) for doc, in self.db.execute("""
+                SELECT doc FROM operations WHERE
+                    json_extract(doc, '$.status') IN ('accepted', 'running')
+                    OR (json_extract(doc, '$.status') = 'succeeded'
+                        AND json_array_length(doc, '$.pending_reply_cleanup') > 0)
+                    OR (json_extract(doc, '$.status') IN ('succeeded', 'failed')
+                        AND NOT COALESCE(json_extract(doc, '$.expired'), 0)
+                        AND json_extract(doc, '$.finished_epoch') <= ?)
+                    OR (json_extract(doc, '$.status') IN ('unknown', 'failed')
+                        AND json_extract(doc, '$.kind') = 'message_send'
+                        AND COALESCE(json_extract(doc, '$.backend_id'), '') <> ''
+                        AND COALESCE(json_extract(doc, '$.instance'), '') <> ''
+                        AND NOT COALESCE(json_extract(doc, '$.expired'), 0)
+                        AND COALESCE(json_extract(doc, '$.reply_watch_closed'), '') = '')
+                ORDER BY rowid
+            """, (cutoff,))]
 
     def destination(self, session):
         transport = (self.backend.session_transport(session) if hasattr(self.backend, 'session_transport')
@@ -1029,7 +1062,8 @@ class Engine:
             self.wake.clear()
 
     def tick(self):
-        for op in self.rows():
+        cutoff = time.time() - RETENTION
+        for op in self.tick_rows(cutoff):
             if self.stop.is_set():
                 return
             try:
@@ -1040,7 +1074,7 @@ class Engine:
                         self.observe(op)
                 elif op['status']=='succeeded' and op.get('pending_reply_cleanup'):
                     self.cleanup_replies(op)
-                elif op['status'] in ('succeeded','failed') and not op.get('expired') and time.time()-op.get('finished_epoch',time.time()) >= RETENTION:
+                elif op['status'] in ('succeeded','failed') and not op.get('expired') and op.get('finished_epoch',float('inf')) <= cutoff:
                     self.update(op,expired=True,message=None,result=None,text=None)
                 elif op['status'] in ('unknown','failed') and self.reply_watch_due(op):
                     self.watch_reply(op)
@@ -1206,6 +1240,7 @@ class Engine:
         return self.get({'operation_id':oid},self.principal)
 
     def observe(self, op, notify_events=True):
+        oid = op['operation_id']
         try:
             same = False
             try:
@@ -1238,8 +1273,9 @@ class Engine:
             if not same:
                 self.fail(op)
                 return
-            self.observe_at.pop(op['operation_id'],None)
-            self.update(op,backend_message_state=state,observe_errors=0)
+            changed = op.get('backend_message_state') != state or op.get('observe_errors', 0) != 0
+            if changed:
+                self.update(op,backend_message_state=state,observe_errors=0)
             if self.settle(op,replies,parent=message,notify_events=notify_events):
                 return
             if state == 'answered':
@@ -1252,8 +1288,17 @@ class Engine:
                           message=delivery.codex_prewrite_detail(message))
             elif state=='uncertain' or (op.get('recovered') and state in ('pending','dispatching')):
                 self.fail(op)
+            else:
+                interval = OBSERVE_INTERVAL if changed else min(
+                    OBSERVE_INTERVAL_MAX, 2 * self.observe_intervals.get(oid, OBSERVE_INTERVAL / 2))
+                self.observe_intervals[oid] = interval
+                self.observe_at[oid] = time.monotonic() + interval
         except Exception as error:
             self.fail(op,error=describe(error))
+        finally:
+            if op['status'] != 'running':
+                self.observe_at.pop(oid, None)
+                self.observe_intervals.pop(oid, None)
 
     def observe_error(self, op, error):
         # The message is known and nothing is re-sent, so reading again is safe. Bounded:
