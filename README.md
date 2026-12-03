@@ -280,6 +280,8 @@ Local agents (Claude Code, Codex, Antigravity) invoke `bridge.py` directly via t
 
 Remote clients with `bridge:read` can use `bridge_models_list` for an allowed workspace and pass a returned model ID to `bridge_session_create` for Codex or Antigravity. Omit `model` to use the existing default behavior. Claude does not offer model selection. [Session model selection](skill/agent-bridge/references/remote-mcp.md#session-model-selection).
 
+With the facade stopped, local operators can reconcile an unknown message post using `--recover-message-send`. [Message recovery procedure](skill/agent-bridge/references/remote-mcp.md#recover-an-unknown-message-send).
+
 Use `bridge_message_reply({message_id, message, idempotency_key})` to answer independent inbox mail when the connection has `bridge:message:send`. The signed inbox ID selects the original sender’s frozen return route. Reply and ACK are separate actions.
 
 Independently keyed MCP requests can queue for the same authorized session while it is busy or awaiting replies. Submission order is preserved per exact UUID and transport. Each operation retains its own result. An ambiguous write quarantines only that destination and can return `SESSION_BUSY`. Unknown operations are never resent and count toward the 64 active/unknown operation limit.

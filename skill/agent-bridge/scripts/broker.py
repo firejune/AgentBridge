@@ -1056,6 +1056,10 @@ class State:
         return result
 
     async def action_async(self, args, *, admit=None):
+        if args['op'] == 'lookup-message-key':
+            # A miss must include any send already queued for durable commit.
+            async with self.mutation_lock:
+                return self.apply_action(args)
         if args['op'] in READ_ONLY_OPS:
             return self.apply_action(args)
         if args['op'] in TIMED_CLAIM_OPS:
@@ -1371,6 +1375,16 @@ class State:
                 return {**result, 'warning': (f"no watcher attached to {route['project']}/{route['name']}; "
                                               'the recipient will not be woken until one subscribes')}
             return result
+        if op == 'lookup-message-key':
+            key = args['key']
+            if not isinstance(key, str) or not key.strip() or len(key) > 256:
+                raise ValueError('Provide an idempotency key of at most 256 characters')
+            entry = self.keys.get(key)
+            message = None
+            if entry is not None:
+                row = self.get(entry[1])
+                message = {field: row[field] for field in ('id', 'route', 'body', 'state')}
+            return {'instance': self.instance, 'message': message}
         if op == 'show':
             message = public_message(self.get(args['id']))
             if message['state'] == 'pending':

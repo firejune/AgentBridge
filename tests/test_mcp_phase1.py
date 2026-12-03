@@ -717,6 +717,45 @@ class PhaseTest(unittest.TestCase):
         self.restart(); self.backend.register_error=False
         result=self.engine.recover_registration(op['operation_id'])
         self.assertEqual(result['status'],'succeeded'); self.assertEqual(self.backend.creates,1)
+
+    def test_message_send_recovery_refuses_wrong_stage_kind_status_and_known_id(self):
+        creation = self.create()
+        sid = creation['agent_session_id']
+        oid = self.send(sid)['data']['operation_id']
+        op = self.engine.operation(oid, 'owner-a')
+        with patch.object(self.backend, 'lookup_message_key', create=True) as lookup:
+            with self.assertRaises(phase.Fault):
+                self.engine.recover_message_send(creation['operation_id'])
+            for status, stage, mid in (('unknown', 'push_intent', None),
+                                       ('running', 'post_intent', None),
+                                       ('unknown', 'post_intent', 'known')):
+                with self.subTest(status=status, stage=stage, mid=mid):
+                    self.engine.update(op, status=status, stage=stage, backend_id=mid)
+                    before = self.engine.operation(oid, 'owner-a')
+                    with self.assertRaisesRegex(phase.Fault, 'Expected an unknown message send'):
+                        self.engine.recover_message_send(oid)
+                    self.assertEqual(self.engine.operation(oid, 'owner-a'), before)
+            lookup.assert_not_called()
+
+    def test_message_send_recovery_refuses_mismatched_route_and_body(self):
+        sid = self.create()['agent_session_id']
+        oid = self.send(sid)['data']['operation_id']
+        op = self.engine.operation(oid, 'owner-a')
+        self.engine.update(op, status='unknown', stage='post_intent', post_cwd=str(self.root))
+        route = {'session': op['destination']['uuid'], 'transport': op['destination']['transport'],
+                 'cwd': str(self.root)}
+        for wrong in ({'body': 'different'}, *({'route': dict(route, **{field: 'wrong'})} for field in route)):
+            with self.subTest(wrong=wrong):
+                message = dict({'id': 'known', 'route': route, 'state': 'answered', 'body': op['message']}, **wrong)
+                with patch.object(self.backend, 'lookup_message_key', create=True,
+                                  return_value={'instance': self.backend.current, 'message': message}):
+                    with self.assertRaisesRegex(phase.Fault, 'does not match'):
+                        self.engine.recover_message_send(oid)
+                self.assertEqual(self.engine.operation(oid, 'owner-a'), op)
+        with patch.object(self.backend, 'lookup_message_key', create=True, side_effect=TimeoutError):
+            with self.assertRaisesRegex(phase.Fault, 'Could not look up'):
+                self.engine.recover_message_send(oid)
+        self.assertEqual(self.engine.operation(oid, 'owner-a'), op)
     def test_closing_route_refuses_post_without_unknown_or_push(self):
         self.assertEqual(phase.CLOSING_ROUTE_ERROR, broker.CLOSING_ROUTE_ERROR)
         sid = self.create()['agent_session_id']
@@ -1249,6 +1288,76 @@ def sessions_ide():
 
 
 class BrokerIntegrationTest(unittest.TestCase):
+    def test_message_send_recovery_local_cli_and_broker(self):
+        with RunningBroker() as running:
+            root = Path(running.temp.name).resolve()
+            cwd, project, uuid_ = str(root), 'demo', str(uuid.uuid4())
+            config = {
+                'principal': 'test-owner', 'tunnel_id': 'recovery-test', 'writes_enabled': True,
+                'scopes': list(set(phase.SCOPES.values())), 'state_dir': str(root/'mcp'),
+                'workspaces': {'test': {'cwd': cwd, 'root': cwd, 'project': project, 'agent_type': 'codex'}},
+                'pinned_sessions': {'worker': {'uuid': uuid_, 'cwd': cwd, 'project': project,
+                                               'route': 'worker', 'authorized_at': phase.stamp(),
+                                               'agent_type': 'codex'}},
+            }
+            cfg = root/'config.json'
+            cfg.write_text(json.dumps(config))
+            cfg.chmod(0o600)
+            backend = phase.Backend(running.path)
+            engine = phase.Engine(config, backend, start=False)
+            self.addCleanup(lambda: engine and engine.close())
+            sid, session = next(iter(phase.pinned_sessions(config).items()))
+            running.call('register', project=project, name='worker', cwd=cwd, transport='codex', session=uuid_)
+            running.call('register', project=project, name=session['sender'], cwd=cwd, transport='realtime')
+
+            def send(key):
+                with patch.object(engine, 'require_send_availability'):
+                    return engine.call('bridge_message_send', {'agent_session_id': sid, 'message': 'original',
+                                                               'idempotency_key': key})
+
+            def recover_cli(oid):
+                return subprocess.run([sys.executable, mcp_server.__file__, '--socket', running.path,
+                                       '--phase1-config', str(cfg), '--recover-message-send', oid],
+                                      capture_output=True, text=True, timeout=10)
+
+            for found in (True, False):
+                with self.subTest(found=found):
+                    accepted = send(f'operation_key_{int(found):02d}')
+                    self.assertTrue(accepted['ok'], accepted)
+                    oid = accepted['data']['operation_id']
+                    op = engine.operation(oid, config['principal'])
+                    # Existing ledger shape from before post_cwd was captured.
+                    engine.fail(op, stage='post_intent', instance=running.instance)
+                    self.assertEqual(send('next_operation_key')['error']['code'], 'SESSION_BUSY')
+                    if found:
+                        parent = running.call('send', project=project, sender=session['sender'], recipient='worker',
+                                              body=op['message'], key=op['downstream_key'], mcp_operation_send=True)
+                        answer = running.call('reply', id=parent['id'], key='reply-key', body='retained answer')
+                        # A restarted broker can still prove the retained key-to-message binding.
+                        running.restart()
+                    blocked = recover_cli(oid)
+                    self.assertEqual(blocked.returncode, 1, blocked.stderr)
+                    self.assertIn('Stop the corresponding facade', blocked.stderr)
+                    self.assertEqual(engine.operation(oid, config['principal']), op)
+                    engine.close()
+                    engine = None
+                    result = recover_cli(oid)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)['data']['status'], 'running' if found else 'failed')
+                    if found:
+                        self.assertEqual(running.call('show', id=answer['id'])['state'], 'pending')
+                    else:
+                        self.assertIsNone(backend.lookup_message_key(op['downstream_key'])['message'])
+                    engine = phase.Engine(config, backend, start=False)
+                    saved = engine.get({'operation_id': oid}, config['principal'])
+                    if found:
+                        self.assertEqual(saved['result']['text'], 'retained answer')
+                        self.assertEqual(running.call('show', id=answer['id'])['state'], 'done')
+                        self.assertEqual(len(running.call('conversation', id=parent['id'])), 2)
+                    else:
+                        self.assertEqual(saved['status'], 'failed')
+                        self.assertTrue(send('next_operation_key')['ok'])
+
     def test_facade_import_does_not_load_cli(self):
         scripts = str(Path(mcp_server.__file__).resolve().parent)
         code = """

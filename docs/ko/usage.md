@@ -480,6 +480,8 @@ Claude 데스크톱은 세션을 스스로 닫는다(앱 `main.log`에서 관찰
 
 비공개 MCP에서 `bridge:read` 권한으로 `bridge_models_list`를 호출하면 승인된 워크스페이스와 에이전트 종류에 맞는 모델 ID가 나온다. Codex와 Antigravity는 반환된 ID를 `bridge_session_create`의 `model`에 지정할 수 있다. 생략하면 기존 기본값을 사용한다. 같은 생성 멱등성 키로 모델을 바꾸면 충돌한다. [세션 모델 선택 계약](../../skill/agent-bridge/references/remote-mcp.md#session-model-selection).
 
+파사드를 중지한 뒤 로컬 운영자는 `--recover-message-send`로 결과가 불명확한 메시지 전송을 복구할 수 있다. [메시지 복구 절차](../../skill/agent-bridge/references/remote-mcp.md#recover-an-unknown-message-send).
+
 ## 비공개 MCP 독립 inbox
 
 브로커에 메시지를 기록하기 전에 라우트 또는 세션 충돌이 확인되면 `BACKEND_UNAVAILABLE`과 고정된 `ROUTE_CHANGED:` 메시지를 반환한다. 최초 접수에서 발견하면 작업을 만들지 않고 도구 오류를 반환하며, 접수 후 발견하면 해당 작업을 `failed`로 끝내 점유를 해제한다. 파사드는 라우트를 자동으로 바꾸거나 메시지를 다시 보내지 않는다. 브로커 send를 시도한 뒤 발견한 라우트 불일치는 `unknown`으로 남긴다.
