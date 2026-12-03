@@ -315,7 +315,8 @@ class LoadedMachineBudgetTests(unittest.TestCase):
         remaining = codex_wake_open.budget(30)
         seen = []
 
-        def owner(queue, read):
+        def owner(queue, read, *, explain, recheck_read):
+            self.assertTrue(explain)
             read(['probe'])
             return ('pid', 'user', 'path')
 
@@ -332,14 +333,10 @@ class LoadedMachineBudgetTests(unittest.TestCase):
     def test_owner_probe_timeout_names_its_check(self):
         import subprocess
 
-        def owner(queue, read):
-            return read(['probe'])
-
         with patch.object(codex_wake_open.codex_preview, 'require_owned_store'), \
-                patch.object(codex_wake_open.codex_queue, 'desktop_queue_owner', side_effect=owner), \
                 patch.object(codex_wake_open.codex_queue, 'checked_output',
                              side_effect=subprocess.TimeoutExpired('probe', 1)):
-            with self.assertRaisesRegex(codex_wake_open.WakeError, 'queue owner check timed out after'):
+            with self.assertRaisesRegex(codex_wake_open.WakeError, 'queue owner check timed out: lsof'):
                 codex_wake_open._owner(Path('/queue'), codex_wake_open.budget(30))
 
     def test_post_creation_wake_budget_covers_two_loaded_codesigns(self):

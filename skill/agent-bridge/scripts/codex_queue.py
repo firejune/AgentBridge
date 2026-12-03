@@ -72,6 +72,8 @@ class QueueWorkspaceMismatch(QueueUnavailable):
 
 # Read-only probes (ps, lsof, codesign). Two seconds was not enough on a loaded machine (#239).
 PROBE_TIMEOUT = 10
+HOLDER_RECHECK_SECONDS = 10
+HOLDER_RECHECK_INTERVAL = 0.2
 
 
 def checked_output(args, timeout=PROBE_TIMEOUT):
@@ -151,12 +153,37 @@ def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID'):
     return detail
 
 
-def desktop_queue_owner(queue, read=checked_output, *, explain=False, message_id='MESSAGE_ID'):
+def _queue_holder_pids(queue, read, recheck_read):
+    argv = ['/usr/sbin/lsof', '-t', '--', str(queue)]
+    pids = set(read_owner_probe(read, 'lsof', argv).split())
+    if recheck_read is None:
+        return pids
+    deadline = time.monotonic() + HOLDER_RECHECK_SECONDS
+    while len(pids) > 1 and all(re.fullmatch(r'[1-9][0-9]{0,9}', pid) for pid in pids):
+        remaining = deadline - time.monotonic()
+        if remaining <= HOLDER_RECHECK_INTERVAL:
+            break
+        time.sleep(HOLDER_RECHECK_INTERVAL)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            observed = recheck_read(argv, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            # Use the last observed conflict for the refusal diagnostics.
+            break
+        if time.monotonic() >= deadline:
+            break
+        pids = set(observed.split())
+    return pids
+
+
+def desktop_queue_owner(queue, read=checked_output, *, explain=False, message_id='MESSAGE_ID',
+                        recheck_read=None):
     # Multiple owners could load the same persistent UUID. Refuse competing
     # processes instead of allowing an enqueue to choose the runtime.
     try:
-        argv = ['/usr/sbin/lsof', '-t', '--', str(queue)]
-        pids = set(read_owner_probe(read, 'lsof', argv).split())
+        pids = _queue_holder_pids(queue, read, recheck_read)
     except OwnerProbeTimeout as error:
         if not explain:
             raise
@@ -279,7 +306,8 @@ def check_route(route, *, message_id='MESSAGE_ID'):
         raise missing_workspace(Path(route['cwd']))
     with queue_check('Codex Desktop queue store is unavailable or is not owned and protected.'):
         codex_preview.require_owned_store(queue)
-    if desktop_queue_owner(queue, checked_output, explain=True, message_id=message_id) is None:
+    if desktop_queue_owner(queue, checked_output, explain=True, message_id=message_id,
+                           recheck_read=checked_output) is None:
         raise QueueOwnerUnavailable('The queue holder could not be verified.')
 
 
