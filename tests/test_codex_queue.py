@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/agent-bridge/scripts'))
@@ -129,6 +129,18 @@ class QueueOwnerTests(unittest.TestCase):
             codex_queue.desktop_queue_owner('queue', disappeared, explain=True)
         with self.assertRaisesRegex(codex_queue.QueueOwnerUnavailable, 'No process holds the queue store'):
             codex_queue.desktop_queue_owner('queue', processes(''), explain=True)
+
+    def test_rescan_times_out_with_the_last_observed_conflict(self):
+        def time_out(argv, timeout):
+            self.assertEqual(argv, ['/usr/sbin/lsof', '-t', '--', 'queue'])
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, codex_queue.HOLDER_RECHECK_SECONDS)
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with (patch.object(codex_queue.time, 'sleep'),
+              self.assertRaisesRegex(codex_queue.QueueOwnerUnavailable, r'Queue holders: pid 4242 .*pid 4243 ')):
+            codex_queue.desktop_queue_owner('queue', processes('4242\n4243\n'), explain=True,
+                                           recheck_read=time_out)
 
 
 class QueueNoticeTests(unittest.TestCase):
@@ -398,6 +410,35 @@ class QueueRouteTests(DefaultDesktopFixture):
         with self.assertRaises(ThreadArchived):
             codex_queue.check_available(self.route)
 
+    def test_delivery_waits_for_the_extra_holder_to_release_the_queue(self):
+        snapshots = iter(('4242\n4243\n', '4242\n4243\n', '4242\n'))
+        verified = []
+        armed = Mock()
+        signature_check = codex_queue.checked_output
+
+        def read(argv, timeout=codex_queue.PROBE_TIMEOUT):
+            if argv[0] == '/usr/bin/codesign':
+                return signature_check(argv, timeout)
+            enqueue.assert_not_called()
+            armed.assert_not_called()
+            if argv[0] == '/usr/sbin/lsof':
+                return next(snapshots)
+            verified.append(argv[3])
+            return processes()(argv)
+
+        thread = self.route['session']
+        message = str(uuid.uuid4())
+        with (patch.object(codex_queue, 'desktop_queue_owner', self.real_owner),
+              patch.object(codex_queue, 'checked_output', read),
+              patch.object(codex_queue.time, 'sleep') as pause,
+              patch.object(codex_queue, 'enqueue', return_value='receipt') as enqueue):
+            receipt = codex_queue.deliver(self.route, thread, message, 10, False, before_queue=armed)
+        self.assertEqual(receipt['queued_id'], 'receipt')
+        self.assertEqual(verified, ['4242', '77'])
+        self.assertEqual(pause.call_count, 2)
+        armed.assert_called_once_with()
+        enqueue.assert_called_once_with(thread, codex_queue.notice(message), 10)
+
     def cli(self, server, *args):
         with redirect_stdout(io.StringIO()) as stdout, patch('sys.stdin', io.StringIO('private body')):
             code = bridge.main(['--socket', server.path, *args])
@@ -620,7 +661,13 @@ class WakePreflightTests(DefaultDesktopFixture):
                 with (patch.object(codex_wake_open.time, 'monotonic', return_value=0),
                       patch.object(codex_queue, 'checked_output', expire),
                       patch.object(codex_queue, 'desktop_queue_owner', side_effect=self.real_owner)):
-                    self.assertEqual(self.refusal(timeout=10), f'Codex Desktop {label} timed out after 10.00 s')
+                    error = self.refusal(timeout=10)
+                    if label == 'queue owner check':
+                        self.assertIn('queue owner check timed out: lsof (whole-host scan: lsof -t -- FILE) '
+                                      '(budget 10.00 s, elapsed ', error)
+                        self.assertNotIn(str(self.queue), error)
+                    else:
+                        self.assertEqual(error, f'Codex Desktop {label} timed out after 10.00 s')
 
     def test_overrides_bad_signatures_other_stores_and_missing_owners_share_the_context_refusal(self):
         refusals = []
@@ -632,9 +679,39 @@ class WakePreflightTests(DefaultDesktopFixture):
             refusals.append(self.refusal())
         with patch.object(codex_preview, 'state_path', lambda executable, timeout=None: self.cwd / 'elsewhere.sqlite'):
             refusals.append(self.refusal())
-        with patch.object(codex_queue, 'desktop_queue_owner', lambda queue, read=None: None):
+        with patch.object(codex_queue, 'desktop_queue_owner', return_value=None):
             refusals.append(self.refusal())
         self.assertEqual(set(refusals), {codex_wake_open.CONTEXT_ERROR})
+
+    def test_open_preflight_refuses_a_persistent_conflict_with_both_holders(self):
+        now = 0
+        signature_check = codex_queue.checked_output
+        scans = []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def read(argv, timeout):
+            if argv[0] == '/usr/bin/codesign':
+                return signature_check(argv, timeout)
+            if argv[0] == '/usr/sbin/lsof':
+                scans.append(now)
+                return '4242\n4243\n'
+            return ''
+
+        with (patch.object(codex_queue, 'checked_output', read),
+              patch.object(codex_queue, 'desktop_queue_owner', self.real_owner),
+              patch.object(codex_queue.time, 'monotonic', lambda: now),
+              patch.object(codex_queue.time, 'sleep', sleep),
+              patch.object(codex_queue, 'enqueue') as enqueue):
+            error = self.refusal()
+        self.assertIn(codex_wake_open.CONTEXT_ERROR, error)
+        self.assertIn('Queue holders: pid 4242 ', error)
+        self.assertIn('pid 4243 ', error)
+        self.assertGreater(scans[-1], scans[0])
+        self.assertLessEqual(now, codex_queue.HOLDER_RECHECK_SECONDS)
+        enqueue.assert_not_called()
 
     def test_config_read_budget_is_bounded_by_the_preflight_deadline(self):
         budgets = []

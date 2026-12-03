@@ -82,10 +82,17 @@ def _preflight_probe(label, call, remaining, *args):
 def _owner(queue, remaining):
     codex_preview.require_owned_store(queue)
 
-    def read(argv):
-        return _preflight_probe('queue owner check', codex_queue.checked_output, remaining, argv)
+    def read(argv, timeout=None):
+        try:
+            left = remaining()
+        except WakeError:
+            raise subprocess.TimeoutExpired(argv, 0) from None
+        return codex_queue.checked_output(argv, timeout=left if timeout is None else min(timeout, left))
 
-    owner = codex_queue.desktop_queue_owner(queue, read)
+    try:
+        owner = codex_queue.desktop_queue_owner(queue, read, explain=True, recheck_read=read)
+    except codex_queue.QueueOwnerUnavailable as error:
+        raise WakeError(f'{CONTEXT_ERROR}. {error}') from None
     if owner is None:
         raise WakeError(CONTEXT_ERROR)
     return owner
