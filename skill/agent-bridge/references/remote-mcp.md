@@ -245,6 +245,29 @@ session or sends a message. It verifies identity/workspace and refuses conflicti
 routes. If the UUID was never obtained, inspect manually; there is no automatic
 create retry. An interrupted worker preserves its ledger and known partial IDs.
 
+### Recover an unknown message send
+
+Stop the corresponding facade so it releases its exclusive ledger lock. Keep the
+local broker running with support for the key lookup, then run this command on the
+broker host with the same socket and configuration as the stopped facade:
+
+```sh
+python3 mcp_server.py --socket /APPROVED/BROKER.sock \
+  --phase1-config /APPROVED/private.json --recover-message-send op_KNOWN_OPERATION
+```
+
+This local command accepts only an `unknown` `message_send` at `post_intent` with
+no broker message ID. The broker looks up the recorded idempotency key after
+preceding writes finish. If a retained message's session UUID, transport,
+working directory and body match, the command records its ID. Restart the facade
+to observe that message and collect any retained or later reply. A message that
+is still pending or has uncertain delivery can remain quarantined.
+
+A missing key closes the operation as `failed` and releases its quarantine.
+This establishes that the broker has no retained record for the key. The command
+refuses a mismatched or body-expired record, a failed broker lookup, or a busy
+ledger. It never posts, pushes or resends a message.
+
 ## Verification
 
 `python3 -m unittest discover -s tests -v` includes opt-in and default-off transport,

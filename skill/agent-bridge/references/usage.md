@@ -484,6 +484,8 @@ While a wake runs, the message is held in `dispatching`. A second `claude-peer` 
 
 On the private MCP facade, `bridge_models_list` uses `bridge:read` to list model IDs for an approved workspace and provider. Pass a listed ID as `model` to `bridge_session_create` for Codex or Antigravity, or omit it to use the existing default behavior. Changing the model under the same creation key conflicts. [Session model selection](remote-mcp.md#session-model-selection).
 
+With the facade stopped, local operators can reconcile an unknown message post using `--recover-message-send`. [Message recovery procedure](remote-mcp.md#recover-an-unknown-message-send).
+
 ## Private MCP Independent Inbox
 
 A confirmed route/session conflict before broker posting returns `BACKEND_UNAVAILABLE` with a fixed `ROUTE_CHANGED:` message. Initial acceptance returns a tool error without creating an operation; a conflict detected after acceptance ends that operation as `failed`, releasing its slot. The facade never changes the route or resends. A route mismatch discovered after the broker send was attempted remains `unknown`.

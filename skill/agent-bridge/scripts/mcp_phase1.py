@@ -629,6 +629,9 @@ class Backend:
         replies = self.rpc('wait', id=mid, timeout=0.01)['replies']
         return m, [r for r in replies if r.get('reply_to') == mid and isinstance(r.get('body'),str) and r['body'].strip()]
 
+    def lookup_message_key(self, key):
+        return self.rpc('lookup-message-key', key=key)
+
     def retire_reply(self, mid, parent):
         try:
             reply = self.rpc('show', id=mid)
@@ -646,7 +649,7 @@ class Backend:
 
 
 class Engine:
-    def __init__(self, config, backend, start=True):
+    def __init__(self, config, backend, start=True, *, resume=True):
         validate_workspaces(config['workspaces'])
         pinned_sessions(config)
         if type(config.get('events_enabled', False)) is not bool or (config.get('events_enabled') and not config.get('inbox_enabled')):
@@ -670,9 +673,12 @@ class Engine:
         self.lock_fd = private_file(self.root/'worker.lock')
         try:
             fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self.lock_fd)
+            raise ValueError('A worker already owns this ledger. Stop the corresponding facade before recovery.') from None
         except OSError:
             os.close(self.lock_fd)
-            raise ValueError('A worker already owns this ledger') from None
+            raise
         os.close(private_file(self.root/'ledger.sqlite3'))
         self.lock = threading.RLock()
         self.db = sqlite3.connect(self.root/'ledger.sqlite3', check_same_thread=False, isolation_level=None)
@@ -710,8 +716,9 @@ class Engine:
         self.observe_intervals = {}
         self.queue_refusals = {}  # Volatile queue diagnostics for operation responses.
         self.events = None
-        self.recover()
-        if config.get('events_enabled', False):
+        if resume:
+            self.recover()
+        if resume and config.get('events_enabled', False):
             if not config.get('inbox_enabled', False):
                 raise ValueError('events_enabled requires inbox_enabled')
             from mcp_events import EventService
@@ -1156,7 +1163,9 @@ class Engine:
             finally:
                 os.close(fd)
         else:
-            self.update(op,status='running',stage='post_intent',instance=instance,destination=destination)
+            cwd = str(Path(session.get('cwd') or session['workspace']['cwd']).resolve())
+            self.update(op,status='running',stage='post_intent',instance=instance,destination=destination,
+                        post_cwd=cwd)
             try:
                 message = self.backend.post(op,session)
             except RouteBindingRefusal:
@@ -1240,6 +1249,44 @@ class Engine:
         self.backend.register(session)
         self.registered(op,session)
         return self.get({'operation_id':oid},self.principal)
+
+    def recover_message_send(self, oid):
+        op = self.operation(oid, self.principal)
+        if (op['kind'] != 'message_send' or op['status'] != 'unknown'
+                or op['stage'] != 'post_intent' or op.get('backend_id') is not None):
+            raise Fault('INVALID_ARGUMENT', 'Expected an unknown message send at post_intent without a broker ID.')
+        try:
+            lookup = self.backend.lookup_message_key(op.get('downstream_key', op['key_hash']))
+            instance, message = lookup['instance'], lookup['message']
+            if (not isinstance(instance, str) or not instance
+                    or (message is not None and not isinstance(message, dict))):
+                raise ValueError('Invalid broker lookup result')
+        except (OSError, ValueError, TypeError, KeyError):
+            raise Fault('BACKEND_UNAVAILABLE', 'Could not look up the message on the local broker.') from None
+        if message is None:
+            self.fail(op, 'BACKEND_UNAVAILABLE', unknown=False,
+                      message='No retained broker message for this send key.')
+        else:
+            destination = op.get('destination') or {}
+            cwd = op.get('post_cwd')
+            if cwd is None:  # Older intents store the destination identity but not the path.
+                session = self.session(op['agent_session_id'], self.principal)
+                self.allowed(session)
+                if session['uuid'] != destination.get('uuid'):
+                    raise Fault('INVALID_ARGUMENT', 'The original destination cannot be verified.')
+                cwd = str(Path(session.get('cwd') or session['workspace']['cwd']).resolve())
+            route = message.get('route')
+            mid, state = message.get('id'), message.get('state')
+            if (not isinstance(route, dict) or not destination.get('uuid') or not destination.get('transport')
+                    or (route.get('session'), route.get('transport'), route.get('cwd'))
+                    != (destination['uuid'], destination['transport'], cwd)
+                    or message.get('body') != op['message'] or not isinstance(mid, str) or not mid
+                    or not isinstance(state, str) or state not in STATES):
+                raise Fault('INVALID_ARGUMENT', 'The broker message does not match the recorded destination and body.')
+            # Resume through startup observation after the operator restarts the facade.
+            self.update(op, status='running', stage='observing', instance=instance, backend_id=mid,
+                        backend_message_state=state, failure=None, recovered=True, observe_errors=0)
+        return self.get({'operation_id': oid}, self.principal)
 
     def observe(self, op, notify_events=True):
         oid = op['operation_id']

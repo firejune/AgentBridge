@@ -143,9 +143,13 @@ class CheckpointSocketTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(route_write.done())
                     self.assertNotIn('delta', [route['name'] for route in await self.call('routes', project='demo')])
                     self.assertEqual(self.saved_messages(), [])
+                    lookup = self.queue('lookup-message-key', key=first['key'])
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(asyncio.shield(lookup), .05)
                 replay = self.queue('send', **first)
                 release.set()
                 accepted, duplicate, registered = await asyncio.gather(queued, replay, route_write)
+                self.assertEqual((await lookup)['message']['id'], duplicate['id'])
             self.assertEqual(registered['name'], 'delta')
             event = json.loads(await asyncio.wait_for(watcher.readline(), 5))
             self.assertEqual(event['message']['id'], duplicate['id'])

@@ -474,15 +474,32 @@ def main(argv=None):
                         help='Extra exact Origin accepted over HTTP (loopback origins are always accepted)')
     parser.add_argument('--phase1-config', metavar='FILE',
                         help='Explicit approved private-tunnel principal/workspace config; stdio only')
-    parser.add_argument('--recover-registration', metavar='OPERATION_ID',
-                        help='Explicit local repair of known created UUID; never creates or sends')
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument('--recover-registration', metavar='OPERATION_ID',
+                          help='Explicit local repair of known created UUID; never creates or sends')
+    recovery.add_argument('--recover-message-send', metavar='OPERATION_ID',
+                          help='Recover an unknown post from the local broker; requires the facade stopped')
     args = parser.parse_args(argv)
     if args.recover_registration and not args.phase1_config:
         parser.error('--recover-registration requires the approved Phase 1 configuration')
+    if args.recover_message_send is not None and not args.phase1_config:
+        parser.error('--recover-message-send requires the approved Phase 1 configuration')
     if args.phase1_config and args.http is not None:
         parser.error('Phase 1 is private-tunnel stdio only; unauthenticated HTTP cannot enable writes')
     if args.http is None:
         engine = None
+        if args.recover_message_send is not None:
+            from mcp_phase1 import Backend, Engine, Fault, load_config
+            try:
+                engine = Engine(load_config(args.phase1_config), Backend(args.socket), start=False, resume=False)
+                print(json.dumps({'ok': True, 'data': engine.recover_message_send(args.recover_message_send)}))
+                return 0
+            except (Fault, ValueError, OSError) as error:
+                print(json.dumps({'ok': False, 'error': str(error)}), file=sys.stderr)
+                return 1
+            finally:
+                if engine:
+                    engine.close()
         if args.phase1_config:
             from mcp_phase1 import Backend, Engine, load_config
             engine = Engine(load_config(args.phase1_config), Backend(args.socket), start=not args.recover_registration)
