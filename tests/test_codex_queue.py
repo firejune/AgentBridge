@@ -364,7 +364,7 @@ class DefaultDesktopFixture(unittest.TestCase):
         for target, name, value in (
                 (sys, 'platform', 'darwin'),
                 (codex_queue, 'checked_output', checked),
-                (codex_preview, 'state_path', lambda executable: self.state),
+                (codex_preview, 'state_path', lambda executable, timeout=None: self.state),
                 (codex_preview, 'require_owned_store', self.owned.append),
                 (codex_queue, 'desktop_queue_owner', lambda queue, read=None, **kwargs: ('4242', '77', HELPER))):
             patcher = patch.object(target, name, value)
@@ -506,7 +506,7 @@ class QueueRouteTests(DefaultDesktopFixture):
                     self.assertEqual(code, 1)
                     error = failure['error']
                     if stage == saved_config:
-                        self.assertIn(f'{saved_config} timed out (budget 2.00 s, elapsed ', error)
+                        self.assertIn(f'{saved_config} timed out (budget {codex_preview.CONFIG_TIMEOUT:.2f} s, elapsed ', error)
                         self.assertNotIn('queue owner check timed out', error)
                         self.assertEqual(calls, [])
                     else:
@@ -630,12 +630,25 @@ class WakePreflightTests(DefaultDesktopFixture):
         self.assertEqual((self.signed, self.owned), ([], []))
         with patch.object(codex_queue, 'checked_output', side_effect=subprocess.CalledProcessError(1, 'codesign')):
             refusals.append(self.refusal())
-        with patch.object(codex_preview, 'state_path', lambda executable: self.cwd / 'elsewhere.sqlite'):
+        with patch.object(codex_preview, 'state_path', lambda executable, timeout=None: self.cwd / 'elsewhere.sqlite'):
             refusals.append(self.refusal())
         with patch.object(codex_queue, 'desktop_queue_owner', lambda queue, read=None: None):
             refusals.append(self.refusal())
-        refusals.append(self.refusal(timeout=codex_preview.CONFIG_TIMEOUT / 2))
         self.assertEqual(set(refusals), {codex_wake_open.CONTEXT_ERROR})
+
+    def test_config_read_budget_is_bounded_by_the_preflight_deadline(self):
+        budgets = []
+
+        def state_path(executable, timeout=None):
+            budgets.append(timeout)
+            return self.state
+
+        with patch.object(codex_preview, 'state_path', state_path):
+            codex_wake_open.prepare(30)
+            codex_wake_open.prepare(codex_preview.CONFIG_TIMEOUT / 2)
+        self.assertEqual(budgets[0], codex_preview.CONFIG_TIMEOUT)
+        self.assertLess(budgets[1], codex_preview.CONFIG_TIMEOUT / 2 + 1e-9)
+        self.assertGreater(budgets[1], 0)
 
     def refusal(self, timeout=30):
         with self.assertRaises(codex_wake_open.WakeError) as raised:
