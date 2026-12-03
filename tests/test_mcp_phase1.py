@@ -84,6 +84,14 @@ class PhaseTest(unittest.TestCase):
     def restart(self):
         self.engine.close(); self.engine=phase.Engine(self.config,self.backend,start=False)
 
+    def test_broker_send_has_its_own_timeout(self):
+        backend = phase.Backend('/unused')
+        with patch.object(broker, 'request') as request:
+            backend.rpc('send', key='message-key')
+            request.assert_called_once_with('/unused', {'op': 'send', 'key': 'message-key'}, timeout=15)
+            request.reset_mock()
+            backend.rpc('ping')
+            request.assert_called_once_with('/unused', {'op': 'ping'}, timeout=3)
 
     def test_ledger_namespace_restart_and_legacy_key_compatibility(self):
         ns=self.engine.ledger_namespace
