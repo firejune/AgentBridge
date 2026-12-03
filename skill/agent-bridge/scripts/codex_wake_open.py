@@ -123,7 +123,8 @@ def prepare(timeout=10):
         _preflight_probe('CLI signature check', codex_queue.verify_signature, remaining,
                          codex_queue.CLI_BUNDLE, codex_queue.SIGNATURE)
         # The existing public config reader has a bounded independent budget.
-        if remaining() < codex_preview.CONFIG_TIMEOUT or codex_preview.state_path(str(codex_queue.CLI)) != state:
+        # The config read gets its own budget, bounded by what is left of the preflight deadline.
+        if codex_preview.state_path(str(codex_queue.CLI), min(remaining(), codex_preview.CONFIG_TIMEOUT)) != state:
             raise WakeError(CONTEXT_ERROR)
         codex_preview.require_owned_store(state)
         owner = _owner(queue, remaining)

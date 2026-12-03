@@ -16,33 +16,35 @@ import uuid
 
 import sessions
 
-CONFIG_TIMEOUT = 2
+# The saved-config read starts a CLI app-server. Two seconds was not enough on a loaded
+# machine (#255); this matches the read-only probe budget from #239.
+CONFIG_TIMEOUT = 10
 LOCK_TIMEOUT = .1
 STATE_FILE = 'state_5.sqlite'
 
 
 class SavedConfigTimeout(ValueError):
-    def __init__(self, elapsed):
-        super().__init__(f'saved-config app-server read timed out (budget {CONFIG_TIMEOUT:.2f} s, elapsed {elapsed:.2f} s)')
+    def __init__(self, elapsed, budget=CONFIG_TIMEOUT):
+        super().__init__(f'saved-config app-server read timed out (budget {budget:.2f} s, elapsed {elapsed:.2f} s)')
 
 
-def state_path(executable=None):
+def state_path(executable=None, timeout=CONFIG_TIMEOUT):
     """Use the same installed CLI/config/environment as saved session discovery."""
     started = time.monotonic()
-    deadline = started + CONFIG_TIMEOUT
+    deadline = started + timeout
     try:
         with sessions.CodexClient(executable=executable or 'codex', mode='saved',
-                                  timeout=CONFIG_TIMEOUT, experimental=True) as client:
+                                  timeout=timeout, experimental=True) as client:
             def read(method, params):
                 client.timeout = max(.001, deadline - time.monotonic())
                 now = time.monotonic()
                 if now >= deadline:
-                    raise SavedConfigTimeout(now - started)
+                    raise SavedConfigTimeout(now - started, timeout)
                 return client.call(method, params)
             config = read('config/read', {'includeLayers': False}).get('config')
             requirements = read('configRequirements/read', {}).get('requirements')
     except (sessions.CodexRpcTimeout, TimeoutExpired):
-        raise SavedConfigTimeout(time.monotonic() - started) from None
+        raise SavedConfigTimeout(time.monotonic() - started, timeout) from None
     if not isinstance(config, dict) or (requirements is not None and not isinstance(requirements, dict)):
         raise ValueError('unsupported configuration response')
     required = (requirements or {}).get('sqliteHome')
