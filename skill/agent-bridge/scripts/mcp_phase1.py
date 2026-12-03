@@ -43,6 +43,7 @@ AGENT_TRANSPORTS = {'claude': 'claude-peer', 'agy': 'agy', 'codex': 'codex'}
 TRANSPORT_AGENTS = {'claude-peer': 'claude', 'agy': 'agy', 'codex': 'codex'}
 ACTIVE = ('accepted', 'running', 'unknown')
 MAX_ADOPTED_PROJECTS = 8   # inbox_route_prefixes keys (issue #186).
+POST_TIMEOUT = 15  # Give broker send time to complete under host scheduling delays.
 MAX_ADOPTED_PREFIXES = 8   # Prefixes per inbox_route_prefixes project.
 # Exact broker wire refusals only. The production E31 embedded broker predates
 # TTL mode, so the facade must not depend on newer broker module constants.
@@ -278,7 +279,8 @@ class Backend:
         self.path = path
 
     def rpc(self, op, **args):
-        return broker.request(self.path, {'op':op, **args}, timeout=3)
+        timeout = POST_TIMEOUT if op == 'send' else 3
+        return broker.request(self.path, {'op':op, **args}, timeout=timeout)
 
     def instance(self):
         value = self.rpc('ping')['instance']
