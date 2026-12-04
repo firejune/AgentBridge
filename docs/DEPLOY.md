@@ -117,13 +117,23 @@ status 1 and prints the rollback command.
 - Pins, plist and profile all name the target commit.
 - `ping` through the new pin answers; `build` equals `cli_build`; there is no warning.
 - `correspondence_lost` is false.
-- Every endpoint saved in `routes.json` before the restart is still there, none was added, and the channel count is unchanged. One exception is a warning, not a failure: the broker does not restore a route whose workspace folder no longer exists, so such a route missing after the restart is reported as a count (`routes_dropped_workspace_missing`).
+- Endpoint identities and the channel count are checked across the restart. The receipt
+  reports dropped endpoints with missing workspaces as `routes_dropped_workspace_missing`.
+  A previously registered Codex route can survive a missing workspace when Codex metadata
+  confirms the exact session UUID and canonical workspace path. Missing, incomplete, or
+  mismatched metadata causes an unreserved route to be dropped in this case.
 - No `pending` or `uncertain` message disappeared from `correspondence.json`.
 - The facade's `/readyz` answers (through `facade-runtime/health.url`).
 
 `result.json` in the snapshot folder records these with the commit ids before and after,
 the broker and tunnel PIDs, the message counts by state, the subscriber counts, the time
 each `launchctl` action took, and the total elapsed time.
+
+Before a post-deploy Codex archive, run `routes --project PROJECT --no-model` with the
+deployed CLI against the broker socket you will use for `close`. Compare the result with
+the pre-deploy binding and require the exact project, name, Codex transport, session UUID,
+and saved workspace path. Stop if the route is absent or differs, even if the deploy
+succeeded. For a matching open route, pass `--expect-session UUID` with `close --archive`.
 
 Watchers (`watch` streams) are disconnected by a broker restart. The receipt records how
 many were attached before and after; a watcher that does not reconnect has to be restarted

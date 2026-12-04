@@ -152,31 +152,29 @@ class RealMcpDeliveryTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out.getvalue())['error'], str(refusal))
 
-    def test_missing_queue_workspace_reaches_mcp_preflight_and_delivery(self):
-        endpoint = phase.codex_live.EndpointUnavailable
-        refusal = codex_queue.missing_workspace(self.root)
+    def test_queue_saved_config_timeout_reaches_mcp_preflight_and_delivery(self):
+        summary = 'Codex Desktop queue could not verify the native state store configuration.'
+        timeout = codex_queue.codex_preview.SavedConfigTimeout(2)
+        detail = f'{summary} {timeout}'
         args = dict(agent_session_id=self.codex_pin['id'], message='fixture')
         live = {'id': self.codex_sid, 'cwd': self.root, 'status': 'idle'}
-        with (patch.object(broker, 'DEFAULT_SOCKET', Path(self.running.path)),
-              patch.object(phase.codex_live.Client, 'connect', side_effect=endpoint(endpoint.DEFAULT, endpoint.REFUSED)),
+        with (self.offline_codex() as (enqueue, wake),
               patch.object(phase.codex_live, 'exact_saved_workspace', return_value=(None, None)),
-              patch.object(codex_queue, 'check_route', side_effect=refusal),
-              patch.object(codex_queue, 'enqueue') as enqueue):
-            with patch.object(sessions, 'resolve_codex_peer', side_effect=ValueError):
-                refused = self.call('bridge_message_send', **args, idempotency_key='missing-mcp-offline')
-            self.assertEqual(refused['error']['message'], str(refusal))
+              patch.object(codex_queue.codex_preview, 'state_path', side_effect=timeout)):
+            refused = self.call('bridge_message_send', **args, idempotency_key='config-timeout-mcp-offline')
+            self.assertEqual(refused['error']['message'], detail)
             self.assertEqual(self.engine.rows(), [])
             with patch.object(sessions, 'resolve_codex_peer', return_value=live):
-                accepted = self.data('bridge_message_send', **args, idempotency_key='missing-mcp-online')
+                accepted = self.data('bridge_message_send', **args, idempotency_key='config-timeout-mcp-online')
                 self.engine.tick()
             enqueue.assert_not_called()
+            wake.assert_not_called()
         operation_id = accepted['operation_id']
         operation = self.data('bridge_operation_get', operation_id=operation_id)
         self.assertEqual((operation['backend_message_state'], operation['failure']['message']),
-                         ('pending', str(refusal)))
+                         ('pending', detail))
         stored = self.engine.operation(operation_id, 'test-owner')
-        self.assertEqual(stored['failure']['message'], refusal.summary)
-        self.assertNotIn(self.root, stored['failure']['message'])
+        self.assertEqual(stored['failure']['message'], summary)
 
     def idle_claude(self, *, cwd=None, archived=False, host='local_a1b2c3d4'):
         self.fake_claude(pid=dead_pid(), listen=False,

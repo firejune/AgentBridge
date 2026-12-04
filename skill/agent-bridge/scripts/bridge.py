@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import time
@@ -44,6 +45,7 @@ import session_usage
 import wt
 import retros
 import receipts
+import route_store
 
 
 def registered_route(args, *, timeout=10):
@@ -664,7 +666,22 @@ def close_participant(args):
                        'cleanup_error', 'route_error', 'operator_receipt', 'operator_error') if key in closed})
         return close_worktree(args, result, closed)
     route = registered_route(args)
-    return close_worktree(args, close_registered_participant(args, address, route), route)
+    if args.expect_session and str(uuid.UUID(args.expect_session)) != route['session']:
+        raise ValueError('Endpoint does not match --expect-session')
+    result = close_registered_participant(args, address, route)
+    return close_worktree(args, result, route)
+
+
+def find_self_archive_reservation(args, expected):
+    """Reconcile a race with one read of the same route; never repeat the close."""
+    try:
+        current = registered_route(args, timeout=min(args.timeout, 10))
+        if (current.get('closing_self_archive') and current.get('closing')
+                and route_store.route_record(current) == route_store.route_record(expected)):
+            return current
+    except (ValueError, OSError, KeyError, TypeError):
+        pass  # No positively identified reservation; preserve the original failure.
+    return None
 
 
 def close_worktree(args, result, route):
@@ -698,10 +715,10 @@ def close_with_idle_wait(args, route, **options):
 
 
 def close_registered_participant(args, address, route):
-    if args.expect_session and str(uuid.UUID(args.expect_session)) != route['session']:
-        raise ValueError('Endpoint does not match --expect-session')
     archive = args.archive
     if route.get('closing_self_archive'):
+        if archive and not (args.handoff or args.keep_route):
+            return reserved_self_archive_result(args, address, route)
         raise ValueError('Codex self-archive is already reserved; inspect the route and use --finish')
     if args.handoff:
         if not archive:
@@ -770,10 +787,16 @@ def close_registered_participant(args, address, route):
                     return queue_archive_refusal(result, error)
                 raise
             path, row, target = retro
-            closed = broker.request(args.socket, {'op': 'close-self-archive', **address, 'expected_route': route,
-                                                  'native_scope': scope, 'cascade': cascade, 'timeout': args.timeout,
-                                                  'retro': {'store': str(path.absolute()), 'row': row, 'target': target}},
-                                    timeout=args.timeout + QUEUED_WAKE_TIMEOUT + 10)
+            request = {'op': 'close-self-archive', **address, 'expected_route': route,
+                       'native_scope': scope, 'cascade': cascade, 'timeout': args.timeout,
+                       'retro': {'store': str(path.absolute()), 'row': row, 'target': target}}
+            try:
+                closed = broker.request(args.socket, request, timeout=args.timeout + QUEUED_WAKE_TIMEOUT + 10)
+            except (ValueError, OSError):
+                reserved = find_self_archive_reservation(args, route)
+                if reserved is None:
+                    raise
+                return reserved_self_archive_result(args, address, reserved)
             finished = self_archive_result(args, address, closed)
             if 'count' in finished:
                 observed = {row['id']: row for row in finished['results']}
@@ -860,6 +883,14 @@ def queue_archive_refusal(result, error):
             **broker.wake_not_requested('No queue entry was accepted')}
 
 
+def reserved_self_archive_result(args, address, route):
+    return self_archive_result(args, address, {
+        **route, 'archive_path': 'pending_self_archive', 'route_removed': False,
+        'note': 'Codex self-archive is already reserved',
+        **broker.wake_not_requested('Self-archive is already reserved'),
+    })
+
+
 def self_archive_result(args, address, closed):
     path = closed['archive_path']
     archived = path in ('self_archive', 'root_cascade')
@@ -872,6 +903,14 @@ def self_archive_result(args, address, closed):
                    'cleanup_error', 'route_error', 'retro_id', 'store', 'retro_recorded',
                    'retro_error', 'notification', 'reason', 'wake_requested', 'wake_reason',
                    'descendant', 'descendant_state', 'readback', 'root_archived', 'count', 'results') if key in closed})
+    if path == 'pending_self_archive':
+        command = [sys.executable, str(Path(__file__).absolute()), '--socket',
+                   str(Path(args.socket).expanduser().absolute()), 'close', address['name'],
+                   '--project', address['project'], '--finish', result['close_id'],
+                   '--expect-session', result['session']]
+        if args.remove_worktree:
+            command.append('--remove-worktree')
+        result['finish_command'] = shlex.join(command)
     if 'retro_message' in closed:
         push_retro_notification(args, result, closed['retro_message'])
     return result
@@ -1714,7 +1753,7 @@ def routes_command(args):
         if route.get('transport') == 'codex' and route.get('cwd'):
             try:
                 if not Path(route['cwd']).is_dir():
-                    route['cwd_warning'] = str(codex_queue.missing_workspace(route['cwd']))
+                    route['cwd_warning'] = f"Route cwd {route['cwd']} no longer exists."
             except OSError:
                 pass  # An unreadable path does not establish that it is gone.
     if not args.no_model:

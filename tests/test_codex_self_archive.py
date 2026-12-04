@@ -4,8 +4,10 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shlex
 import shutil
 import sqlite3
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -140,16 +142,28 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute('UPDATE threads SET archived=1, archived_at=2, rollout_path=? WHERE id=?', (str(path), sid))
 
-    async def cascade_cli(self, *flags, timeout=2):
-        return await asyncio.to_thread(run, ['--socket', str(self.cwd.parent / 'fixture.sock'), 'close', 'target',
+    async def cascade_cli(self, *flags, timeout=2, socket=None):
+        socket = socket or self.cwd.parent / 'fixture.sock'
+        return await asyncio.to_thread(run, ['--socket', str(socket), 'close', 'target',
                                              '--project', 'p', '--state-dir', str(self.store.directory),
                                              '--timeout', str(timeout), *flags])
 
-    async def cascade_close(self, **kwargs):
-        return await self.cascade_cli('--archive', '--no-retro', 'fixture', **kwargs)
+    async def cascade_close(self, *flags, **kwargs):
+        return await self.cascade_cli('--archive', '--no-retro', 'fixture', *flags, **kwargs)
 
     async def cascade_finish(self, result, **kwargs):
         return await self.cascade_cli('--finish', result['close_id'], '--expect-session', self.sid, **kwargs)
+
+    def assert_finish_command(self, result, *, socket=None, remove_worktree=False):
+        socket = socket or self.cwd.parent / 'fixture.sock'
+        argv = [sys.executable, str(Path(bridge.__file__).absolute()), '--socket', str(socket),
+                'close', 'target', '--project', 'p', '--finish', result['close_id'],
+                '--expect-session', self.sid]
+        if remove_worktree:
+            argv.append('--remove-worktree')
+        self.assertEqual(result['finish_command'], shlex.join(argv))
+        self.assertEqual(shlex.split(result['finish_command']), argv)
+        return argv[2:]
 
     def wake_archiving(self, *children):
         def archive(thread, _timeout):
@@ -254,6 +268,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         code, pending = await self.cascade_finish(pending, timeout=.15)
         self.assertEqual((code, pending['count'], pending['route_removed']), (1, 2, False))
         self.assertFalse(pending['wake_requested'])
+        self.assert_finish_command(pending)
         self.archive_cascade_child(child)
         self.write_rollout(previous[1], child[0])  # An archived sibling with the wrong session_meta.
         code, pending = await self.cascade_finish(pending, timeout=.15)
@@ -265,6 +280,102 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         methods = {row['id']: row['method'] for row in closed['results']}
         self.assertEqual((methods[child[0]], methods[previous[0]]), ('root_cascade', 'saved_or_previously_archived'))
         self.assert_only_root_entry()
+
+    async def test_cli_unresponsive_close_and_existing_reservation_share_exact_finish_command(self):
+        self.configure_cascade()
+        socket = self.cwd.parent / "owner's broker; fixture.sock"
+        # No archive occurs when the queue is accepted and the requested wake returns.
+        with mock.patch.object(bridge.wt, 'remove_closed', return_value={'removed': True}) as remove:
+            code, pending = await self.cascade_close('--remove-worktree', socket=socket, timeout=.15)
+            self.assertEqual((code, pending['status'], pending['archive_path']),
+                             (1, 'pending_self_archive', 'pending_self_archive'))
+            self.assertFalse(pending['archived'])
+            self.assertFalse(pending['closed'])
+            self.assertFalse(pending['route_removed'])
+            argv = self.assert_finish_command(pending, socket=socket, remove_worktree=True)
+            self.state = broker.State(store=self.store)
+            self.request.reset_mock()
+            code, already = await self.cascade_close('--remove-worktree', socket=socket)
+            self.assertEqual((code, already['status'], already['close_id']),
+                             (1, 'pending_self_archive', pending['close_id']))
+            self.assertEqual(already['note'], 'Codex self-archive is already reserved')
+            self.assertEqual(already['finish_command'], pending['finish_command'])
+            self.assertEqual([call.args[1]['op'] for call in self.request.call_args_list], ['routes'])
+            remove.assert_not_called()
+            self.assert_only_root_entry()
+            self.record_native_archive()
+            code, result = await asyncio.to_thread(run, argv)
+            self.assertEqual((code, result['archived'], result['route_removed']), (0, True, True))
+            self.assertNotIn('finish_command', result)
+            self.assertEqual(self.request.call_args.args[0], str(socket))
+            remove.assert_called_once_with(str(self.cwd), 'codex', self.sid)
+        self.assert_only_root_entry()
+
+    async def test_cli_reservation_race_reads_matching_route_without_resubmitting(self):
+        self.configure_cascade()
+        dispatch = self.request.side_effect
+        competing = []
+
+        def request(socket, args, timeout=10):
+            if args['op'] == 'close-self-archive':
+                # The other caller reserves first, then the original attempt reaches the broker.
+                competing.append(dispatch(socket, {**args, 'timeout': .15}, timeout))
+            return dispatch(socket, args, timeout)
+
+        self.request.side_effect = request
+        code, result = await self.cascade_close()
+        self.assertEqual((code, result['status'], result['close_id']),
+                         (1, 'pending_self_archive', competing[0]['closing']))
+        self.assert_finish_command(result)
+        self.assertFalse(result['wake_requested'])  # This invocation did not wake the thread.
+        self.assertEqual([call.args[1]['op'] for call in self.request.call_args_list],
+                         ['routes', 'archive-correspondence', 'close-operator-status', 'close-self-archive', 'routes'])
+        self.assert_only_root_entry()
+
+    async def test_cli_race_does_not_offer_finish_for_changed_binding(self):
+        self.configure_cascade()
+        dispatch = self.request.side_effect
+        failed = False
+
+        def request(socket, args, timeout=10):
+            nonlocal failed
+            if args['op'] == 'close-self-archive':
+                failed = True
+                raise broker.BrokerResponseError('fixture lost reply')
+            if args['op'] == 'routes' and failed:
+                return [{**self.route, 'cwd': str(self.cwd.parent),
+                         'closing_self_archive': True, 'closing': str(uuid.uuid4())}]
+            return dispatch(socket, args, timeout)
+
+        self.request.side_effect = request
+        self.assertEqual(await self.cascade_close(), (1, {'error': 'fixture lost reply'}))
+        self.assertEqual([call.args[1]['op'] for call in self.request.call_args_list][-2:],
+                         ['close-self-archive', 'routes'])
+        self.enqueue.assert_not_called()
+        self.opener.assert_not_called()
+
+    async def test_cli_lost_self_archive_reply_reads_matching_reservation_without_resubmitting(self):
+        self.configure_cascade()
+        dispatch = self.request.side_effect
+
+        def request(socket, args, timeout=10):
+            result = dispatch(socket, args, timeout)
+            if args['op'] == 'close-self-archive':
+                self.assertEqual(result['archive_path'], 'pending_self_archive')
+                raise broker.BrokerResponseError('fixture lost reply')
+            return result
+
+        self.request.side_effect = request
+        code, result = await self.cascade_close(timeout=.15)
+        reservation = self.state.endpoints[('p', 'target')]
+        self.assertEqual((code, result['status'], result['close_id']),
+                         (1, 'pending_self_archive', reservation['closing']))
+        self.assert_finish_command(result)
+        self.assertFalse(result['wake_requested'])
+        self.assertEqual([call.args[1]['op'] for call in self.request.call_args_list],
+                         ['routes', 'archive-correspondence', 'close-operator-status', 'close-self-archive', 'routes'])
+        self.enqueue.assert_called_once()
+        self.opener.assert_called_once()
 
     async def test_cascade_already_archived_root_keeps_pending_when_child_is_unmet(self):
         self.configure_cascade()
@@ -385,6 +496,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         code, result = await self.cascade_close(timeout=.9)
         self.assertEqual((code, result['archive_path']), (1, 'not_archived'))
         self.assertIn('deadline', result['reason'])
+        self.assertNotIn('finish_command', result)
         self.assertEqual(self.state.route('p', 'target'), self.route)
         self.sleep.assert_not_called()
         self.enqueue.assert_not_called()
@@ -510,23 +622,27 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result['wake_requested'], True)
         self.assertNotIn('wake_reason', result)
 
-    async def test_queue_preflight_reports_missing_workspace_without_the_path(self):
+    async def test_queue_preflight_archives_exact_folderless_thread_without_recreating_workspace(self):
         self.cwd.rmdir()
         self.available.side_effect = self.real_check_available
-        before = self.db.read_bytes()
+
+        def archive_after_wake(thread, _timeout):
+            self.assertEqual(thread, self.sid)
+            self.assertFalse(self.cwd.exists())
+            self.assertTrue(self.state.endpoints[('p', 'target')]['closing_self_archive'])
+            self.record_native_archive()
+
+        self.opener.side_effect = archive_after_wake
         with (mock.patch.object(codex_queue, 'default_stores', return_value=(self.db, self.db)),
-              mock.patch.object(codex_queue, 'desktop_queue_owner') as owner):
+              mock.patch.object(codex_queue, 'desktop_queue_owner', return_value=123) as owner):
             result = await broker.start_self_archive(self.state, self.args)
+        self.assert_closed(result, 'self_archive', 'Queued self-archive verified')
         self.assertFalse(self.cwd.exists())
-        # Restore the fixture workspace before independently loading the routing checkpoint.
-        self.cwd.mkdir()
-        reason = 'Codex Desktop queue route cwd no longer exists. No self-archive entry was submitted.'
-        self.assert_refused_keeps_open_route(result, reason)
-        self.assertEqual(self.db.read_bytes(), before)
-        self.assertTrue(self.rollout.exists())
-        owner.assert_not_called()
-        self.enqueue.assert_not_called()
-        self.opener.assert_not_called()
+        owner.assert_called_once()
+        self.enqueue.assert_called_once()
+        self.assertEqual(self.enqueue.call_args.args[0], self.sid)
+        self.opener.assert_called_once()
+        self.assertIs(result['wake_requested'], True)
 
     async def test_queue_launch_refusal_reopens_route_without_touching_codex(self):
         self.enqueue.side_effect = self.real_enqueue
