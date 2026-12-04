@@ -398,6 +398,30 @@ class QueueRouteTests(DefaultDesktopFixture):
         self.assertEqual(self.signed, [('-R=' + codex_queue.SIGNATURE, str(codex_queue.CLI_BUNDLE))])
         self.assertEqual(self.owned, [self.queue])
 
+    def test_matching_saved_workspace_passes_after_directory_is_removed(self):
+        workspace = self.cwd / 'removed'
+        workspace.mkdir()
+        self.route['cwd'] = str(workspace)
+        self.saved = (str(workspace), 0)
+        workspace.rmdir()
+
+        with patch.object(codex_queue, 'desktop_queue_owner', wraps=codex_queue.desktop_queue_owner) as owner:
+            codex_queue.check_route(self.route)
+        self.assertEqual(self.signed, [('-R=' + codex_queue.SIGNATURE, str(codex_queue.CLI_BUNDLE))])
+        self.assertEqual(self.owned, [self.queue])
+        owner.assert_called_once()
+        self.assertFalse(workspace.exists())
+
+    def test_different_missing_saved_workspace_refuses_queue_delivery(self):
+        self.route['cwd'] = str(self.cwd / 'removed-route')
+        self.saved = (str(self.cwd / 'removed-saved'), 0)
+        thread = self.route['session']
+
+        with patch.object(codex_queue, 'enqueue') as enqueue:
+            with self.assertRaises(codex_queue.QueueWorkspaceMismatch):
+                codex_queue.deliver(self.route, thread, str(uuid.uuid4()), 10, False)
+        enqueue.assert_not_called()
+
     def test_any_store_override_is_refused_before_a_process_runs(self):
         for name in OVERRIDES:
             with self.subTest(override=name), patch.dict(os.environ, {name: 'x'}):
@@ -463,8 +487,6 @@ class QueueRouteTests(DefaultDesktopFixture):
              'could not verify the saved thread metadata'),
             ('workspace', patch.object(codex_preview, '_saved_thread_row', return_value=(str(removed), 0)),
              'saved workspace differs from the route cwd'),
-            ('missing', patch.object(codex_preview, '_saved_thread_row', return_value=(str(removed), 0)),
-             f"route cwd {removed} no longer exists; the Codex thread's saved cwd must exist for queue delivery"),
             ('store-owner', patch.object(codex_preview, 'require_owned_store', side_effect=OSError('private diagnostic')),
              'store is unavailable or is not owned and protected'),
             ('desktop-owner', patch.object(codex_queue, 'desktop_queue_owner', return_value=None),
@@ -479,12 +501,10 @@ class QueueRouteTests(DefaultDesktopFixture):
             server.call('register', project='p', name='sender', transport='realtime', cwd=str(self.cwd))
             for name, check, detail in cases:
                 with self.subTest(cause=name), check:
-                    route = dict(self.route, cwd=str(removed)) if name == 'missing' else dict(self.route)
+                    route = dict(self.route)
                     if name == 'executable':
                         route['executable'] = '/opt/other/codex'
                     server.call('register', project='p', name=name, **route)
-                    if name == 'missing':
-                        removed.rmdir()
                     code, failure = self.cli(server, 'send', '--project', 'p', '--from', 'sender',
                                              '--to', name, '--key', name, '--file', '-')
                     self.assertEqual(code, 1)
@@ -496,11 +516,6 @@ class QueueRouteTests(DefaultDesktopFixture):
                     self.assertEqual((stored['state'], stored['note']), ('pending', failure['error']))
                     code, result = self.cli(server, 'deliver', mid)
                     self.assertEqual((code, result['error']), (1, failure['error']))
-
-            code, routes = self.cli(server, 'routes', '--project', 'p', '--no-model')
-            self.assertEqual(code, 0)
-            self.assertEqual([route['name'] for route in routes if 'cwd_warning' in route], ['missing'])
-            self.assertIn(str(removed), next(route['cwd_warning'] for route in routes if route['name'] == 'missing'))
 
     def test_queue_timeouts_reach_send_error_and_stored_note(self):
         endpoint = codex_live.EndpointUnavailable

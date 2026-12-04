@@ -276,12 +276,6 @@ def queue_check(summary):
         raise QueueUnavailable(summary) from None
 
 
-def missing_workspace(cwd):
-    return QueueUnavailable(
-        'Codex Desktop queue route cwd no longer exists.',
-        detail=f"route cwd {cwd} no longer exists; the Codex thread's saved cwd must exist for queue delivery")
-
-
 def check_route(route, *, message_id='MESSAGE_ID'):
     if route.get('executable') not in (None, 'codex', str(CLI)):
         raise QueueUnavailable('Codex Desktop queue requires the default route executable.')
@@ -299,11 +293,9 @@ def check_route(route, *, message_id='MESSAGE_ID'):
             raise QueueUnavailable(config_failure, detail=f'{config_failure} {error}') from None
     if configured_state != state:
         raise QueueUnavailable('Codex Desktop queue requires the default native state store.')
-    saved, archived = check_saved_route(route, state)
+    _, archived = check_saved_route(route, state)
     if archived:
         raise ThreadArchived()
-    if not saved.is_dir():
-        raise missing_workspace(Path(route['cwd']))
     with queue_check('Codex Desktop queue store is unavailable or is not owned and protected.'):
         codex_preview.require_owned_store(queue)
     if desktop_queue_owner(queue, checked_output, explain=True, message_id=message_id,

@@ -476,7 +476,8 @@ class PersistenceTests(unittest.TestCase):
     def register(self, **extra):
         if ('demo', 'alpha') in self.state.endpoints:
             self.state.action(dict(op='unregister', project='demo', name='alpha'))
-        return self.state.action(dict(op='register', project='demo', name='alpha', cwd=str(self.root), **extra))
+        extra.setdefault('cwd', str(self.root))
+        return self.state.action(dict(op='register', project='demo', name='alpha', **extra))
 
     def plant_registration_fixture(self, **extra):
         # Restore tests model a legacy/external replacement while retaining an
@@ -897,21 +898,102 @@ class PersistenceTests(unittest.TestCase):
             reason = 'stored session field missing' if invalid == 'missing-field' else 'stored session UUID invalid'
             self.assertEqual(diagnostic.getvalue().count(reason), 2)
 
-    def test_missing_codex_workspace_is_dropped_with_specific_safe_check(self):
-        sid = str(uuid.uuid4())
-        self.register(transport='codex', session=sid)
+    def remove_registered_workspace(self, transport='codex'):
+        folder = self.root / 'worktrees' / 'worker'
+        folder.mkdir(parents=True)
+        route = self.register(transport=transport, session=str(uuid.uuid4()), cwd=str(folder))
         self.bind()
-        raw = json.loads(self.store.path.read_text())
-        for route in (raw['endpoints'][0], raw['channels'][0]['route']):
-            route['cwd'] = str(self.root / 'missing')
-        self.store.path.write_text(json.dumps(raw))
+        folder.rmdir()
+        folder.parent.rmdir()
+        return route
+
+    def test_missing_codex_workspace_restores_exact_checkpoint_binding(self):
+        route = self.remove_registered_workspace()
+        alias = self.root / 'workspace-alias'
+        alias.symlink_to(self.root.resolve())
+        metadata_cwd = alias / 'worktrees' / 'worker'
+        before = self.store.path.read_bytes()
+        target = {'id': route['session'], 'cwd': str(metadata_cwd)}
+        with patch.object(route_store.sessions, 'inspect_session', return_value={'session': target}) as discover, \
+                patch.object(codex_live, 'Client', side_effect=AssertionError('No owner IPC')), \
+                redirect_stderr(io.StringIO()) as diagnostic:
+            loaded = broker.State(store=self.store)
+        self.assertEqual(loaded.endpoints, self.state.endpoints)
+        self.assertEqual(loaded.channels, self.state.channels)
+        self.assertEqual(self.store.path.read_bytes(), before)
+        self.assertEqual(diagnostic.getvalue(), '')
+        discover.assert_called_once_with('codex', route['session'], None, codex_mode='auto')
+
+    def test_missing_non_codex_workspace_drops_checkpoint_binding_before_provider_access(self):
+        self.remove_registered_workspace(transport='agy')
         with patch.object(route_store.sessions, 'inspect_session') as discover, \
                 redirect_stderr(io.StringIO()) as diagnostic:
             loaded = broker.State(store=self.store)
         self.assertEqual((loaded.endpoints, loaded.channels), ({}, {}))
         discover.assert_not_called()
+        self.assertEqual(route_store.read_snapshot(self.store.path),
+                         dict(version=1, endpoints=[], channels=[]))
         self.assertEqual(diagnostic.getvalue().count('workspace unavailable'), 2)
         self.assertNotIn(str(self.root), diagnostic.getvalue())
+
+    def test_missing_codex_workspace_requires_complete_matching_metadata(self):
+        route = self.remove_registered_workspace()
+        dangling = self.root / 'dangling'
+        dangling.symlink_to(Path(route['cwd']))
+        cases = (
+            ({'side_effect': OSError('PRIVATE_METADATA')}, 'Codex metadata unavailable'),
+            ({'return_value': {'session': {'id': route['session']}}}, 'Codex metadata incomplete'),
+            ({'return_value': {'session': {'id': route['session'], 'cwd': str(dangling)}}},
+             'Codex metadata workspace unavailable'),
+            ({'return_value': {'session': {'id': str(uuid.uuid4()), 'cwd': route['cwd']}}},
+             'session UUID differs'),
+            ({'return_value': {'session': {'id': route['session'], 'cwd': str(self.root / 'other')}}},
+             'session workspace differs'),
+        )
+        for observation, reason in cases:
+            self.store.save(self.state.endpoints, self.state.channels)
+            with self.subTest(reason=reason), \
+                    patch.object(route_store.sessions, 'inspect_session', **observation), \
+                    redirect_stderr(io.StringIO()) as diagnostic:
+                loaded = broker.State(store=self.store)
+            self.assertEqual((loaded.endpoints, loaded.channels), ({}, {}))
+            self.assertEqual(diagnostic.getvalue().count(reason), 2)
+            self.assertNotIn('PRIVATE_METADATA', diagnostic.getvalue())
+            self.assertNotIn(str(self.root), diagnostic.getvalue())
+
+    def test_broken_or_unsafe_codex_workspace_refuses_before_provider_access(self):
+        route = self.remove_registered_workspace()
+        parent = Path(route['cwd']).parent
+        redirected = self.root.resolve() / 'other'
+        redirected.mkdir()
+        with patch.object(route_store.sessions, 'inspect_session') as discover:
+            for destination in (self.root / 'absent', redirected, parent):
+                parent.symlink_to(destination)
+                with self.subTest(destination=destination), \
+                        self.assertRaisesRegex(route_store.RouteCheckError, '^workspace unavailable$'):
+                    route_store.verify_route(route)
+                parent.unlink()
+            with patch.object(Path, 'resolve', side_effect=PermissionError('private path')), \
+                    self.assertRaisesRegex(route_store.RouteCheckError, '^workspace unavailable$'):
+                route_store.verify_route(route)
+            parent.write_text('fixture file')
+            with self.assertRaisesRegex(route_store.RouteCheckError, '^workspace unavailable$'):
+                route_store.verify_route(route)
+            with self.assertRaisesRegex(route_store.RouteCheckError, '^workspace is not a directory$'):
+                route_store.verify_route(dict(route, cwd=str(parent)))
+        discover.assert_not_called()
+
+    def test_missing_codex_workspace_preserves_existing_close_guard_without_metadata(self):
+        route = self.remove_registered_workspace()
+        closing = {**route, 'closing': str(uuid.uuid4()), 'closing_native_scope': 'a' * 64,
+                   'closing_self_archive': True, 'closing_self_archive_enqueued': True}
+        self.store.save({('demo', 'alpha'): closing}, {})
+        before = self.store.path.read_bytes()
+        with patch.object(route_store.sessions, 'inspect_session') as discover:
+            loaded = broker.State(store=self.store)
+        self.assertEqual(loaded.endpoints, {('demo', 'alpha'): closing})
+        self.assertEqual(self.store.path.read_bytes(), before)
+        discover.assert_not_called()
 
     def test_confirmed_codex_metadata_mismatch_drops_with_specific_check(self):
         sid = str(uuid.uuid4())

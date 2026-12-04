@@ -188,20 +188,53 @@ def saved_claude_desktop_session(route, cwd):
     return CLAUDE_NOT_LIVE_RETAINED
 
 
+def resolve_workspace_with_missing_suffix(path):
+    """Resolve an absent directory without accepting a broken link as a missing component."""
+    if '..' in path.parts:
+        raise ValueError('Parent traversal in unavailable workspace')
+    for prefix in (path, *path.parents):
+        try:
+            prefix.lstat()
+        except FileNotFoundError:
+            continue
+        resolved = prefix.resolve(strict=True)
+        if not resolved.is_dir():
+            raise NotADirectoryError()
+        return resolved / path.relative_to(prefix)
+    raise FileNotFoundError()
+
+
 def verify_route(route):
     """Verify identity, not Codex liveness; return a reason for an unverified retain."""
+    transport = route['transport']
+    saved_cwd = Path(route['cwd'])
+    workspace_missing = False
     try:
-        cwd = Path(route['cwd']).resolve(strict=True)
+        try:
+            cwd = saved_cwd.resolve(strict=True)
+        except FileNotFoundError:
+            if transport != 'codex':
+                raise
+            cwd = resolve_workspace_with_missing_suffix(saved_cwd)
+            # Registration stores a canonical path. Do not follow a replacement
+            # symlink to a different workspace when the original path is gone.
+            if cwd != saved_cwd:
+                raise ValueError('Saved workspace path is no longer canonical')
+            workspace_missing = True
     except (OSError, RuntimeError, ValueError):
         raise RouteCheckError('workspace unavailable') from None
-    if not cwd.is_dir():
+    if not workspace_missing and not cwd.is_dir():
         raise RouteCheckError('workspace is not a directory')
-    transport = route['transport']
     if transport in ('realtime', 'claude'):
         # Dedicated CLI routes have no live peer contract. Never launch a CLI
         # to restore them; their UUID/workspace are validated, not liveness.
         return
     if transport == 'codex':
+        def unverified(reason):
+            if workspace_missing:
+                raise RouteCheckError(f'workspace unavailable ({reason})') from None
+            return f'{reason}; saved identity retained unverified'
+
         # A saved route is not a promise of a currently attached Desktop owner.
         # Never discover/wake an owner, read account limits or send during load.
         try:
@@ -210,22 +243,24 @@ def verify_route(route):
         except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
             # DiscoveryError does not distinguish a missing thread from a
             # transport/provider failure. Do not guess deletion from its text.
-            return 'Codex metadata unavailable; saved identity retained unverified'
+            return unverified('Codex metadata unavailable')
         target = observation.get('session') if isinstance(observation, dict) else None
         if (not isinstance(target, dict) or not isinstance(target.get('id'), str)
                 or not isinstance(target.get('cwd'), str) or not Path(target['cwd']).is_absolute()):
-            return 'Codex metadata incomplete; saved identity retained unverified'
+            return unverified('Codex metadata incomplete')
         try:
             if str(uuid.UUID(target['id'])) != target['id']:
                 raise ValueError('Invalid metadata UUID')
         except ValueError:
-            return 'Codex metadata incomplete; saved identity retained unverified'
+            return unverified('Codex metadata incomplete')
         if target['id'] != route['session']:
             raise RouteCheckError('session UUID differs')
         try:
-            target_cwd = Path(target['cwd']).resolve()
+            target_path = Path(target['cwd'])
+            target_cwd = (resolve_workspace_with_missing_suffix(target_path) if workspace_missing
+                          else target_path.resolve())
         except (OSError, RuntimeError, ValueError):
-            return 'Codex metadata workspace unavailable; saved identity retained unverified'
+            return unverified('Codex metadata workspace unavailable')
         if target_cwd != cwd:
             raise RouteCheckError('session workspace differs')
         return
