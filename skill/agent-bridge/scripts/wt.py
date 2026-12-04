@@ -4,7 +4,8 @@
 Git state cannot tell whether a worktree is in use, so sweep removes a worktree
 only when it is clean, its work has landed on the base branch, its owner
 session is not alive, and no live session cwd and no open file is inside it.
-Landing is a content test, not ancestry: squash merges never make the branch
+Landing checks base content and merged PR heads (exact tip, rebase patch-id twin,
+or ancestor of a squash-merged train head): squash merges never make the branch
 an ancestor of the base. This module depends on sessions.py only for live
 session discovery, so it can be split out without touching messaging.
 """
@@ -24,6 +25,9 @@ OWNER_FILE = 'OWNER.json'
 ROOT_ENV = 'AGENT_BRIDGE_WT_ROOT'
 WORKSPACE_ENV = 'AGENT_BRIDGE_WORKSPACE'
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
+HEX_SHA = re.compile(r'[0-9a-fA-F]{7,40}')
+PR_SPEC = re.compile(r'(?:#|.*/pull/)(\d+)/?$')
+AUTO_FETCH_LIMIT = 20
 PROVIDERS = ('claude', 'codex', 'agy')
 # Session ids the harnesses export to their own shells.
 SESSION_ENV = (('claude', 'CLAUDE_CODE_SESSION_ID'), ('codex', 'CODEX_THREAD_ID'))
@@ -323,7 +327,8 @@ def gh_pulls(repo):
     """PRs of the repository by head branch, or an error string. The only network call."""
     try:
         result = subprocess.run(['gh', 'pr', 'list', '--state', 'all', '--limit', '1000', '--json',
-                                 'number,state,url,headRefName,headRefOid,mergedAt'], cwd=repo, stdout=subprocess.PIPE,
+                                 'number,state,url,headRefName,headRefOid,mergeCommit,baseRefName,mergedAt'],
+                                cwd=repo, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as error:
         return str(error)
@@ -333,6 +338,188 @@ def gh_pulls(repo):
     for item in json.loads(result.stdout):
         pulls.setdefault(item['headRefName'], []).append(item)
     return pulls
+
+
+def parse_landed_in(spec):
+    """Parse --landed-in into ('pr', number, sha_fallback) or ('sha', None, hex_prefix)."""
+    text = spec.strip() if isinstance(spec, str) else ''
+    if not text or text.startswith('-') or any(ch.isspace() for ch in text):
+        raise WorktreeError(f'--landed-in must be a PR number (#N, N, URL) or commit SHA (7-40 hex chars), not {spec!r}')
+    matched = PR_SPEC.fullmatch(text)
+    if matched:
+        number = int(matched.group(1))
+        if number <= 0:
+            raise WorktreeError(f'--landed-in PR number must be positive: {spec!r}')
+        return 'pr', number, None
+    if text.isdigit() and len(text) < 40:
+        number = int(text)
+        if number <= 0:
+            raise WorktreeError(f'--landed-in PR number must be positive: {spec!r}')
+        return 'pr', number, (text.lower() if len(text) >= 7 else None)
+    if HEX_SHA.fullmatch(text):
+        return 'sha', None, text.lower()
+    raise WorktreeError(f'--landed-in must be a PR number (#N, N, URL) or commit SHA (7-40 hex chars), not {spec!r}')
+
+
+def merge_commit_oid(pr):
+    mc = pr.get('mergeCommit')
+    oid = mc.get('oid') if isinstance(mc, dict) else mc
+    return oid.lower() if isinstance(oid, str) and HEX_SHA.fullmatch(oid) else None
+
+
+def pr_head_oid(pr):
+    oid = pr.get('headRefOid')
+    return oid.lower() if isinstance(oid, str) and HEX_SHA.fullmatch(oid) else None
+
+
+def expected_base_branch(base):
+    return base.split('/', 1)[1] if isinstance(base, str) and '/' in base else base
+
+
+def all_pulls(pulls):
+    seen, items = set(), []
+    for rows in pulls.values():
+        for item in rows:
+            key = (item.get('number'), item.get('headRefOid'), item.get('state'))
+            if key not in seen:
+                seen.add(key)
+                items.append(item)
+    return items
+
+
+def ensure_pr_head(path, number, oid):
+    if not isinstance(oid, str) or not oid or oid.startswith('-'):
+        return False
+    if git(path, 'cat-file', '-e', f'{oid}^{{commit}}', check=False).returncode == 0:
+        return True
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+        return False
+    if git(path, 'fetch', '--no-tags', 'origin', f'refs/pull/{number}/head', check=False).returncode != 0:
+        return False
+    return git(path, 'cat-file', '-e', f'{oid}^{{commit}}', check=False).returncode == 0
+
+
+def is_ancestor(path, older, newer):
+    return bool(older and newer) and git(path, 'merge-base', '--is-ancestor', older, newer, check=False).returncode == 0
+
+
+def local_commit_oids(path, oids):
+    unique = [oid for oid in dict.fromkeys(oids) if oid]
+    if not unique:
+        return set()
+    proc = subprocess.run(['git', '-C', str(path), 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
+                          input='\n'.join(unique) + '\n', stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, timeout=60)
+    if proc.returncode:
+        return set()
+    commits = {parts[0] for line in proc.stdout.splitlines()
+               if len(parts := line.split()) == 2 and parts[1] == 'commit'}
+    return {oid for oid in unique if oid in commits or any(full.startswith(oid) for full in commits)}
+
+
+def verify_landed_in(path, head, pulls, base, spec):
+    """Verify an explicit --landed-in PR or merge/head SHA covers HEAD."""
+    kind, number, sha_prefix = parse_landed_in(spec)
+    runner_head = (head or out(path, 'rev-parse', 'HEAD')).lower()
+    if isinstance(pulls, str):
+        return False, f'cannot verify --landed-in {spec.strip()} for HEAD {runner_head}: PR lookup failed'
+    items = all_pulls(pulls)
+
+    def match_sha(prefix):
+        needles = {prefix}
+        resolved = git(path, 'rev-parse', '--verify', '--quiet', f'{prefix}^{{commit}}', check=False)
+        if resolved.returncode == 0 and resolved.stdout.strip():
+            needles.add(resolved.stdout.strip().lower())
+        return [p for p in items if any(oid and any(oid.startswith(n) for n in needles)
+                                        for oid in (merge_commit_oid(p), pr_head_oid(p)))]
+
+    hits = [p for p in items if p.get('number') == number] if kind == 'pr' else []
+    if not hits and sha_prefix is not None:
+        hits = match_sha(sha_prefix)
+    if not hits:
+        label = f'PR #{number}' if kind == 'pr' and sha_prefix is None else f'--landed-in {spec.strip()}'
+        return False, f'{label} matched no pull request for HEAD {runner_head}'
+    merged_hits = [p for p in hits if str(p.get('state') or '').upper() == 'MERGED']
+    chosen = merged_hits or hits
+    if len({(p.get('number'), pr_head_oid(p)) for p in chosen}) > 1:
+        return False, f'--landed-in {spec.strip()} matched multiple pull requests for HEAD {runner_head}'
+    pr = chosen[0]
+    pr_num = pr.get('number')
+    state = str(pr.get('state') or 'unknown')
+    pr_head = pr_head_oid(pr)
+    if state.upper() != 'MERGED':
+        return False, f'PR #{pr_num} is {state.lower()}, not merged (PR head {pr_head or "unknown"}, HEAD {runner_head})'
+    expected = expected_base_branch(base)
+    if expected and pr.get('baseRefName') not in (None, expected):
+        return False, (f'PR #{pr_num} merged into {pr["baseRefName"]}, not {expected} '
+                       f'(PR head {pr_head or "unknown"}, HEAD {runner_head})')
+    if not pr_head or not ensure_pr_head(path, pr_num, pr_head):
+        return False, f'PR #{pr_num} head {pr_head or "unknown"} is unavailable to verify HEAD {runner_head}'
+    if not is_ancestor(path, runner_head, pr_head):
+        mc = merge_commit_oid(pr)
+        extra = f' (merge {mc})' if sha_prefix and mc and mc != pr_head and mc.startswith(sha_prefix) else ''
+        return False, f'HEAD {runner_head} is not an ancestor of PR #{pr_num} head {pr_head}{extra}'
+    return True, f'PR #{pr_num} merged containing this HEAD ({pr_head[:12]})'
+
+
+def merged_pr_ancestor_landed(path, head, pulls, base):
+    """Detect when HEAD is an ancestor of a merged PR head (e.g. a squash-merged train)."""
+    if not head or not base or isinstance(pulls, str) or not pulls:
+        return None
+    runner_head = head.lower()
+    expected = expected_base_branch(base)
+    ordered = sorted((p for p in all_pulls(pulls)
+                      if str(p.get('state') or '').upper() == 'MERGED'
+                      and p.get('baseRefName') in (None, expected)
+                      and pr_head_oid(p)),
+                     key=lambda p: (p.get('mergedAt') or '', p.get('number') or 0), reverse=True)
+    seen_oids, candidates = set(), []
+    for pr in ordered:
+        oid = pr_head_oid(pr)
+        if oid not in seen_oids:
+            seen_oids.add(oid)
+            candidates.append(pr)
+    if not candidates:
+        return None
+
+    def find_ancestor(prs):
+        if not prs:
+            return None
+        oids = [pr_head_oid(p) for p in prs]
+        check = git(path, 'rev-list', '-n', '1', runner_head, '--not', *oids, check=False)
+        if check.returncode != 0 or check.stdout.strip():
+            return None
+        hit = next((p for p in prs if is_ancestor(path, runner_head, pr_head_oid(p))), None)
+        return f'PR #{hit["number"]} merged containing this HEAD ({pr_head_oid(hit)[:12]})' if hit else None
+
+    try:
+        present = local_commit_oids(path, [pr_head_oid(p) for p in candidates])
+        found = find_ancestor([p for p in candidates if pr_head_oid(p) in present])
+        if found is not None:
+            return found
+        missing = [p for p in candidates if pr_head_oid(p) not in present
+                   and isinstance(p.get('number'), int) and not isinstance(p.get('number'), bool) and p['number'] > 0]
+        if not missing:
+            return None
+        fork = git(path, 'merge-base', base, runner_head, check=False)
+        if fork.returncode == 0 and fork.stdout.strip():
+            fork_oid = fork.stdout.strip()
+            present_mc = local_commit_oids(path, [mc for p in missing if (mc := merge_commit_oid(p))])
+            if present_mc:
+                recent_on_base = set(git(path, 'rev-list', f'{fork_oid}..{base}', check=False).stdout.splitlines())
+                missing = [p for p in missing
+                           if (mc := merge_commit_oid(p)) is None or mc not in present_mc or mc in recent_on_base]
+        to_fetch = missing[:AUTO_FETCH_LIMIT]
+        if not to_fetch:
+            return None
+        refs = [f'refs/pull/{p["number"]}/head' for p in to_fetch]
+        if len(refs) == 1 or git(path, 'fetch', '--no-tags', 'origin', *refs, check=False).returncode != 0:
+            for pr in to_fetch:
+                git(path, 'fetch', '--no-tags', 'origin', f'refs/pull/{pr["number"]}/head', check=False)
+        fetched = local_commit_oids(path, [pr_head_oid(p) for p in to_fetch])
+        return find_ancestor([p for p in to_fetch if pr_head_oid(p) in fetched])
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def pr_state(pulls, branch, head=None):
@@ -374,16 +561,9 @@ def content_landed(path, base):
 def rebase_twin_landed(path, base, pr):
     """True when a merged PR's head has the same non-empty branch-diff patch-id against base as HEAD."""
     oid, number = pr.get('head'), pr.get('number')
-    if not isinstance(oid, str) or not oid or oid.startswith('-'):
-        return False
     try:
-        if git(path, 'cat-file', '-e', f'{oid}^{{commit}}', check=False).returncode != 0:
-            if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
-                return False
-            if git(path, 'fetch', '--no-tags', 'origin', f'refs/pull/{number}/head', check=False).returncode != 0:
-                return False
-            if git(path, 'cat-file', '-e', f'{oid}^{{commit}}', check=False).returncode != 0:
-                return False
+        if not ensure_pr_head(path, number, oid):
+            return False
 
         def branch_patch_id(rev):
             fork = git(path, 'merge-base', base, rev, check=False)
@@ -423,7 +603,7 @@ def last_touched(path):
     return datetime.fromtimestamp(max(stamps), timezone.utc).isoformat(timespec='seconds') if stamps else None
 
 
-def assess(repo, entry, root, live, holders, pulls, base, blockers, *, owner_exemption=None):
+def assess(repo, entry, root, live, holders, pulls, base, blockers, *, owner_exemption=None, landed_in=None):
     path = Path(entry['path'])
     resolved = path.resolve() if path.exists() else path
     branch = entry['branch'].removeprefix('refs/heads/') if isinstance(entry.get('branch'), str) else None
@@ -454,23 +634,35 @@ def assess(repo, entry, root, live, holders, pulls, base, blockers, *, owner_exe
     row['pr'] = pr_state(pulls, branch, entry.get('HEAD')) if branch else {'state': 'none'}
     if row['pr']['state'] == 'open':
         reasons.append(f'PR #{row["pr"]["number"]} is open')
-    elif row['pr']['state'] == 'closed':
-        reasons.append(f'PR #{row["pr"]["number"]} was closed without merging')
-    merged_here = row['pr']['state'] == 'merged' and row['pr'].get('head') == entry.get('HEAD')
-    if merged_here:
-        row['landed'], row['landed_by'] = True, f'PR #{row["pr"]["number"]} merged at this HEAD'
-    elif row['pr']['state'] == 'merged' and base and rebase_twin_landed(path, base, row['pr']):
-        row['landed'], row['landed_by'] = True, f'PR #{row["pr"]["number"]} merged a rebase of this HEAD (same patch-id)'
-    elif row['pr']['state'] in ('none', 'unknown', 'merged'):
-        # A merged PR whose head is neither HEAD nor a rebase twin falls back to the content test.
-        if base:
-            row['landed'], row['landed_by'] = content_landed(path, base)
-        else:
-            row['landed'], row['landed_by'] = False, 'no origin base branch to compare with'
+    if landed_in is not None:
+        row['landed'], row['landed_by'] = verify_landed_in(path, entry.get('HEAD'), pulls, base, landed_in)
         if not row['landed']:
             reasons.append(f'not landed: {row["landed_by"]}')
+            if row['pr']['state'] == 'closed':
+                reasons.append(f'PR #{row["pr"]["number"]} was closed without merging')
     else:
-        row['landed'] = False
+        if row['pr']['state'] == 'closed':
+            reasons.append(f'PR #{row["pr"]["number"]} was closed without merging')
+        merged_here = row['pr']['state'] == 'merged' and row['pr'].get('head') == entry.get('HEAD')
+        if merged_here:
+            row['landed'], row['landed_by'] = True, f'PR #{row["pr"]["number"]} merged at this HEAD'
+        elif row['pr']['state'] == 'merged' and base and rebase_twin_landed(path, base, row['pr']):
+            row['landed'], row['landed_by'] = True, f'PR #{row["pr"]["number"]} merged a rebase of this HEAD (same patch-id)'
+        elif row['pr']['state'] in ('none', 'unknown', 'merged'):
+            # A merged PR whose head is neither HEAD nor a rebase twin falls back to the content test,
+            # then checks whether any merged PR head (such as a squash-merged train) contains HEAD.
+            if base:
+                row['landed'], row['landed_by'] = content_landed(path, base)
+                if not row['landed']:
+                    covering = merged_pr_ancestor_landed(path, entry.get('HEAD'), pulls, base)
+                    if covering is not None:
+                        row['landed'], row['landed_by'] = True, covering
+            else:
+                row['landed'], row['landed_by'] = False, 'no origin base branch to compare with'
+            if not row['landed']:
+                reasons.append(f'not landed: {row["landed_by"]}')
+        else:
+            row['landed'] = False
     sid = owner.get('session') if owner else None
     exempt = owner_exemption if owner and (owner.get('provider'), sid) == owner_exemption else None
     owner_live = [s for s in live if sid and s['id'] == sid and (s['provider'], s['id']) != exempt]
@@ -540,12 +732,14 @@ def resolve_target(spec, workspace=None, root=None):
     return str(candidate.resolve()), explicit_root
 
 
-def remove_closed(cwd, provider=None, sid=None, *, root=None):
+def remove_closed(cwd, provider=None, sid=None, *, root=None, landed_in=None):
     """Assess and remove just one linked worktree (for a closed route or `wt remove`)."""
     result = {'path': cwd, 'branch': None, 'removed': False}
     subject = 'route cwd' if (provider or sid) else 'path'
     caller_cwd = 'close command cwd' if (provider or sid) else 'command cwd'
     try:
+        if landed_in is not None:
+            parse_landed_in(landed_in)
         if not cwd or not Path(cwd).is_dir():
             raise WorktreeError(f'{subject} is missing or is not a worktree')
         top = git(cwd, 'rev-parse', '--show-toplevel', check=False)
@@ -580,11 +774,11 @@ def remove_closed(cwd, provider=None, sid=None, *, root=None):
         except (WorktreeError, OSError, subprocess.SubprocessError):
             holders = []
             blockers.append('open-file check (lsof) failed')
-        pulls = gh_pulls(repo) if result['branch'] else {}
+        pulls = gh_pulls(repo) if (result['branch'] or landed_in is not None) else {}
         if isinstance(pulls, str):
             blockers.append('PR lookup failed')
         row = assess(repo, entry, managed_root, live, holders, pulls, base_ref(repo), blockers,
-                     owner_exemption=calling_session())
+                     owner_exemption=calling_session(), landed_in=landed_in)
         if row['action'] != 'remove':
             return {**result, 'reason': '; '.join(row['reasons'])}
         outcome = remove(row, expected_entry=entry)
@@ -689,6 +883,8 @@ def main(argv=None, prog='wt'):
     p = sub.add_parser('remove', parents=[places],
                        help='Remove one clean, landed, unused worktree and its branch')
     p.add_argument('path', help='Worktree path or <repo>/<agent>-<issue> under the root')
+    p.add_argument('--landed-in', metavar='PR_OR_SHA',
+                   help='Verify HEAD is an ancestor of this merged PR (#N, N, URL, or squash/head SHA)')
     for cmd in ('list', 'sweep'):
         p = sub.add_parser(cmd, parents=[places], help='List worktrees with owner, PR, state and live use' if cmd == 'list'
                            else 'Dry run of what would be removed; --apply removes')
@@ -712,7 +908,7 @@ def main(argv=None, prog='wt'):
             except (ValueError, OSError) as error:
                 result = {'path': args.path, 'branch': None, 'removed': False, 'reason': str(error)}
             else:
-                result = remove_closed(target, None, None, root=explicit_root)
+                result = remove_closed(target, None, None, root=explicit_root, landed_in=args.landed_in)
             print(json.dumps(result, ensure_ascii=False), flush=True)
             if not result['removed']:
                 reason = ' '.join(str(result.get('reason') or 'refused').splitlines())
