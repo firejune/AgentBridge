@@ -19,6 +19,7 @@ VERIFIED_APP_BUILDS = frozenset({
     ('26.1117.41037', '29803'),
     ('26.1120.50957', '30866'),
     ('26.1123.92249', '32874'),
+    ('26.1123.101703', '33106'),
 })
 APP_SIGNATURE = codex_queue.SIGNATURE.replace('identifier "codex"', 'identifier "com.openai.codex"')
 QUEUED_WAKE_TIMEOUT = 30.0  # a loaded machine spends 4-5 s per codesign; leave time for the opener
