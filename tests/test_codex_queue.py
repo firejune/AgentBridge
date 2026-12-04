@@ -601,6 +601,7 @@ class WakePreflightTests(DefaultDesktopFixture):
             ('26.1117.41037', '29803'),
             ('26.1120.50957', '30866'),
             ('26.1123.92249', '32874'),
+            ('26.1123.101703', '33106'),
         ):
             with self.subTest(build=build):
                 self.write_build(*build)
@@ -616,7 +617,7 @@ class WakePreflightTests(DefaultDesktopFixture):
         self.write_build('99.0.1', '1')
         self.assertEqual(self.refusal(), 'This Codex Desktop build has not been verified for queue wake '
                          '(observed 99.0.1/1; accepted 26.1117.41037/29803, '
-                         '26.1120.50957/30866, 26.1123.92249/32874)')
+                         '26.1120.50957/30866, 26.1123.101703/33106, 26.1123.92249/32874)')
         self.assertEqual(self.signed, [])
 
     def test_unusable_bundle_fields_cannot_disclose_paths(self):
