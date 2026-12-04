@@ -261,7 +261,19 @@ class WorktreeTests(unittest.TestCase):
                     code, result = close_cli(['close', '--remove-worktree', *flags])
                     self.assertEqual(code, 1)
                     self.assertIn('--remove-worktree', result['error'])
+            for bad in [
+                ['close', 'worker', '--project', 'demo', '--landed-in', '25'],
+                ['close', 'worker', '--project', 'demo', '--remove-worktree', '--landed-in', ''],
+                ['close', 'worker', '--project', 'demo', '--remove-worktree', '--landed-in', 'not-a-pr-or-sha'],
+            ]:
+                with self.subTest(bad=bad):
+                    code, result = close_cli(bad)
+                    self.assertEqual(code, 1)
+                    self.assertIn('--landed-in', result['error'])
         request.assert_not_called()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            bridge.main(['close', 'worker', '--project', 'demo', '--remove-worktree', '--force'])
+        self.assertNotEqual(cm.exception.code, 0)
 
     def test_new_writes_owner_outside_the_tree_and_refuses_existing_path(self):
         created = self.new(session='s-1')
@@ -659,6 +671,164 @@ class WorktreeTests(unittest.TestCase):
             code = bridge.main(['--socket', '/tmp/unused.sock', 'wt', 'remove', created['path']])
         self.assertEqual(code, 1)
         self.assertEqual(err_buf.getvalue(), f"refused: {created['path']}: first line second line\n")
+
+    def squashed_train_setup(self, pr_number=25, remote_only=False, state='MERGED', base_branch='main'):
+        """Build a runner merged into a train where a later train commit edits the same file, then squash to main."""
+        created = self.new(agent='codex', issue=f'r{pr_number}')
+        path = Path(created['path'])
+        runner_text = f'step = {pr_number}\n'
+        train_text = f'step = {pr_number}\nlater_in_train = {pr_number}\n'
+        self.commit(path, 'shared.py', runner_text)
+        runner_head = run(path, 'rev-parse', 'HEAD')
+        if remote_only:
+            run(path, 'push', '-q', 'origin', created['branch'])
+            outside = Path(self.temp.name).resolve() / f'train-{pr_number}'
+            run(self.ws, 'clone', '-q', str(self.origin), str(outside))
+            run(outside, 'checkout', '-q', '-b', f'train/batch-{pr_number}', f'origin/{created["branch"]}')
+            (outside / 'shared.py').write_text(train_text)
+            run(outside, 'add', 'shared.py')
+            run(outside, 'commit', '-qm', f'train second member edits shared.py ({pr_number})')
+            train_head = run(outside, 'rev-parse', 'HEAD')
+            run(outside, 'push', '-q', 'origin', f'{train_head}:refs/pull/{pr_number}/head')
+        else:
+            train_dir = self.ws / f'train-local-{pr_number}'
+            run(self.repo, 'worktree', 'add', '-q', '-b', f'train/local-{pr_number}', str(train_dir), created['branch'])
+            (train_dir / 'shared.py').write_text(train_text)
+            run(train_dir, 'add', 'shared.py')
+            run(train_dir, 'commit', '-qm', f'train second member edits shared.py ({pr_number})')
+            train_head = run(train_dir, 'rev-parse', 'HEAD')
+            run(self.repo, 'worktree', 'remove', str(train_dir))
+            run(self.repo, 'branch', '-D', f'train/local-{pr_number}')
+        squash_sha = None
+        if state == 'MERGED' and base_branch == 'main':
+            self.land_squash(path, 'shared.py', train_text)
+            squash_sha = run(self.repo, 'rev-parse', 'origin/main')
+        pr_row = {'number': pr_number, 'state': state,
+                  'url': f'https://example.invalid/owner/proj/pull/{pr_number}',
+                  'headRefName': 'train/batch', 'headRefOid': train_head,
+                  'baseRefName': base_branch, 'mergedAt': '2026-12-04T12:00:00Z'}
+        if squash_sha:
+            pr_row['mergeCommit'] = {'oid': squash_sha}
+        return created, runner_head, train_head, squash_sha, pr_row
+
+    def test_squashed_train_member_with_later_edits_to_same_file_is_removed_by_auto_detect(self):
+        # Local train object in shared .git/objects: close --remove-worktree removes without --landed-in.
+        local_runner, _, local_train_head, _, local_pr = self.squashed_train_setup(pr_number=25, remote_only=False)
+        self.assertEqual(wt.content_landed(local_runner['path'], 'origin/main'),
+                         (False, 'changed paths differ from origin/main'))
+        self.mock_worktree_probes(pulls={'train/batch': [local_pr]})
+        code, result = self.close_runner(local_runner['path'])
+        self.assertEqual((code, result['closed'], result['route_removed'], result['worktree']['removed']),
+                         (0, True, True, True))
+        self.assertFalse(Path(local_runner['path']).exists())
+        self.assertEqual(run(self.repo, 'branch', '--list', local_runner['branch']), '')
+
+        # Remote-only train head on refs/pull/N/head: fetched and detected automatically by sweep and wt remove.
+        remote_runner, _, remote_train_head, _, remote_pr = self.squashed_train_setup(pr_number=26, remote_only=True)
+        self.assertNotEqual(wt.git(remote_runner['path'], 'cat-file', '-e',
+                                   f'{remote_train_head}^{{commit}}', check=False).returncode, 0)
+        self.pulls = {'train/batch': [remote_pr]}
+        row = self.row(self.sweep(), remote_runner['path'])
+        self.assertEqual((row['landed'], row['action'], row['landed_by']),
+                         (True, 'remove', f'PR #26 merged containing this HEAD ({remote_train_head[:12]})'))
+        self.mock_worktree_probes(pulls=self.pulls)
+        code, rm_result, err = self.wt_remove_cli(remote_runner['path'])
+        self.assertEqual((code, err, rm_result['removed']), (0, '', True))
+        self.assertFalse(Path(remote_runner['path']).exists())
+
+    def test_squashed_train_member_is_removed_with_explicit_landed_in_pr_or_sha(self):
+        cases = [
+            (31, False, lambda pr, squash, train: '#31'),
+            (32, True, lambda pr, squash, train: pr['url']),
+            (33, False, lambda pr, squash, train: squash[:12]),
+            (34, True, lambda pr, squash, train: train),
+        ]
+        for number, remote_only, make_spec in cases:
+            with self.subTest(number=number):
+                created, _, train_head, squash_sha, pr_row = self.squashed_train_setup(
+                    pr_number=number, remote_only=remote_only)
+                spec = make_spec(pr_row, squash_sha, train_head)
+                self.mock_worktree_probes(pulls={'train/batch': [pr_row]})
+                code, result = self.close_runner(created['path'], '--landed-in', spec)
+                self.assertEqual((code, result['worktree']['removed']), (0, True), result)
+                self.assertFalse(Path(created['path']).exists())
+                self.assertEqual(run(self.repo, 'branch', '--list', created['branch']), '')
+
+    def test_unmerged_runner_stays_refused(self):
+        _, _, _, _, merged_train_pr = self.squashed_train_setup(pr_number=40)
+        unmerged = self.new(agent='codex', issue='unmerged-41')
+        self.commit(unmerged['path'], 'shared.py', 'unmerged work\n')
+        pulls = {'train/batch': [merged_train_pr]}
+        self.mock_worktree_probes(pulls=pulls)
+
+        code, result = self.close_runner(unmerged['path'])
+        self.assertEqual((code, result['closed'], result['route_removed'], result['worktree']['removed']),
+                         (1, True, True, False))
+        self.assertEqual(result['worktree']['reason'], 'not landed: changed paths differ from origin/main')
+        self.assert_worktree_kept(unmerged)
+
+        # A train PR that is still OPEN, CLOSED without merging, or merged into a non-base branch never lands a runner.
+        for number, state, base_branch, expected in [
+            (42, 'OPEN', 'main', 'PR #42 is open, not merged'),
+            (43, 'CLOSED', 'main', 'PR #43 is closed, not merged'),
+            (44, 'MERGED', 'staging', 'PR #44 merged into staging, not main'),
+        ]:
+            with self.subTest(number=number, state=state, base=base_branch):
+                created, runner_head, train_head, _, pr_row = self.squashed_train_setup(
+                    pr_number=number, state=state, base_branch=base_branch)
+                self.mock_worktree_probes(pulls={'train/batch': [pr_row]})
+                auto_code, auto_res = self.close_runner(created['path'])
+                self.assertEqual((auto_code, auto_res['worktree']['removed']), (1, False))
+                self.assertEqual(auto_res['worktree']['reason'], 'not landed: changed paths differ from origin/main')
+                self.assert_worktree_kept(created)
+
+                named_code, named_res = self.close_runner(created['path'], '--landed-in', str(number))
+                self.assertEqual((named_code, named_res['worktree']['removed']), (1, False))
+                self.assertIn(expected, named_res['worktree']['reason'])
+                self.assertIn(runner_head, named_res['worktree']['reason'])
+                self.assertIn(train_head, named_res['worktree']['reason'])
+                self.assert_worktree_kept(created)
+
+    def test_runner_head_not_in_named_pr_is_refused_naming_both_shas(self):
+        _, _, train_head, squash_sha, train_pr = self.squashed_train_setup(pr_number=50)
+        other_runner = self.new(agent='codex', issue='other-51')
+        self.commit(other_runner['path'], 'other.py', 'not in train 50\n')
+        other_head = run(other_runner['path'], 'rev-parse', 'HEAD')
+        self.mock_worktree_probes(pulls={'train/batch': [train_pr]})
+
+        for spec in ('50', squash_sha[:12]):
+            with self.subTest(spec=spec):
+                code, result = self.close_runner(other_runner['path'], '--landed-in', spec)
+                self.assertEqual((code, result['closed'], result['route_removed'], result['worktree']['removed']),
+                                 (1, True, True, False))
+                reason = result['worktree']['reason']
+                self.assertIn(other_head, reason)
+                self.assertIn(train_head, reason)
+                if spec != '50':
+                    self.assertIn(squash_sha, reason)
+                self.assert_worktree_kept(other_runner)
+
+        # Even if a runner landed in PR #52, naming the wrong PR #50 must still refuse naming both SHAs.
+        landed_elsewhere, elsewhere_head, _, _, other_merged_pr = self.squashed_train_setup(pr_number=52)
+        self.mock_worktree_probes(pulls={'train/batch': [train_pr], 'train/other': [other_merged_pr]})
+        code, rm_result, err = self.wt_remove_cli(landed_elsewhere['path'], '--landed-in', '50')
+        self.assertEqual((code, rm_result['removed']), (1, False))
+        self.assertIn(elsewhere_head, rm_result['reason'])
+        self.assertIn(train_head, rm_result['reason'])
+        self.assertIn(elsewhere_head, err)
+        self.assertIn(train_head, err)
+        self.assert_worktree_kept(landed_elsewhere)
+
+        # Extra commit made in the runner worktree after the train merged is also refused naming both SHAs.
+        extra_runner, _, extra_train_head, _, extra_pr = self.squashed_train_setup(pr_number=53)
+        self.commit(extra_runner['path'], 'shared.py', 'post-train unmerged commit\n')
+        post_head = run(extra_runner['path'], 'rev-parse', 'HEAD')
+        self.mock_worktree_probes(pulls={'train/batch': [extra_pr]})
+        code, result = self.close_runner(extra_runner['path'], '--landed-in', '53')
+        self.assertEqual((code, result['worktree']['removed']), (1, False))
+        self.assertIn(post_head, result['worktree']['reason'])
+        self.assertIn(extra_train_head, result['worktree']['reason'])
+        self.assert_worktree_kept(extra_runner)
 
 
 if __name__ == '__main__':

@@ -619,6 +619,10 @@ def close_participant(args):
         raise ValueError('Timeout must be between 0 and 600 seconds')
     if args.saved_state:
         raise ValueError(broker.SAVED_STATE_REMOVED)
+    if args.landed_in is not None:
+        if not args.remove_worktree:
+            raise ValueError('--landed-in requires --remove-worktree')
+        wt.parse_landed_in(args.landed_in)
     if args.remove_worktree and (args.keep_route or args.handoff):
         raise ValueError('--remove-worktree cannot be combined with --keep-route or --handoff')
     if args.name is None:
@@ -689,7 +693,7 @@ def close_worktree(args, result, route):
             and (not (args.archive or args.finish) or result.get('archived') is True)
             and not close_incomplete(result)):
         provider = {'claude-peer': 'claude'}.get(route['transport'], route['transport'])
-        result['worktree'] = wt.remove_closed(route['cwd'], provider, route.get('session'))
+        result['worktree'] = wt.remove_closed(route['cwd'], provider, route.get('session'), landed_in=args.landed_in)
     return result
 
 
@@ -1148,6 +1152,8 @@ def add_session_commands(sub):
     p.add_argument('--keep-route',action='store_true',help='Close the session but keep the route registered')
     p.add_argument('--remove-worktree', action='store_true',
                    help='After verified close and route removal, remove the eligible linked worktree and branch')
+    p.add_argument('--landed-in', metavar='PR_OR_SHA',
+                   help='With --remove-worktree, verify HEAD is an ancestor of this merged PR (#N, N, URL, or squash/head SHA)')
     p.add_argument('--timeout',type=float,default=10)
     g = p.add_mutually_exclusive_group()
     g.add_argument('--retro-file')

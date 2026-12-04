@@ -308,7 +308,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((code, result['archived'], result['route_removed']), (0, True, True))
             self.assertNotIn('finish_command', result)
             self.assertEqual(self.request.call_args.args[0], str(socket))
-            remove.assert_called_once_with(str(self.cwd), 'codex', self.sid)
+            remove.assert_called_once_with(str(self.cwd), 'codex', self.sid, landed_in=None)
         self.assert_only_root_entry()
 
     async def test_cli_reservation_race_reads_matching_route_without_resubmitting(self):

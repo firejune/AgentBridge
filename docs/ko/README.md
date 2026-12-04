@@ -59,7 +59,7 @@ flowchart LR
 | **Antigravity IDE & Desktop** | `agy` | 로컬 `language_server` / `agy --hub`의 ConnectRPC에 연결해 활성 턴에는 `<SYSTEM_MESSAGE>`(`SendAgentMessage`)로 합류하고, 유휴/대기 상태에는 빈 `SendUserCascadeMessage`(`NEXT_INVOCATION`)로 즉시 깨운다. |
 | **CLI 워커** | `realtime` / `claude` | `realtime`은 `watch`로 JSONL 이벤트를 구독한다. `claude`는 **쉬고 있는 전용 CLI 세션**만 `deliver` 시 읽기 전용 `plan` 모드로 `--resume`한다(라이브 세션에는 절대 사용하지 않는다). |
 
-Codex Desktop 26.1117은 IPC 소켓을 제공하지 않는 것으로 관찰됐다(이슈 #156). 그 빌드에서는 모든 Codex 전달과 `open`이 큐 경로를 탄다. 기본 IPC 소켓이 없거나 연결을 거부하고, 서명된 앱 번들 Codex CLI와 확인된 단일 로컬 Desktop 소유자가 기본 큐 저장소를 공유하며, 기본 로컬 브로커 소켓을 사용할 때 이 경로를 사용한다. Codex 큐 경로는 `codex queue`로 브로커 메시지 UUID만 담은 고정 알림을 보낸다. 알림에는 조회 명령과 UUID가 담긴다. 조회한 봉투에 동료 출처가 표시되며 수신자는 기존 사용자 승인 범위에서 대응한다. 지정된 대화가 `bridge.py receive-codex MESSAGE_ID`를 실행하면 동료 본문이 도구 결과로 들어온다. 발신 CLI와 Desktop 소유자가 같은 큐 저장소를 사용해야 하며, 정확한 대화가 로드되어 유휴 턴을 시작할 수 있어야 한다. 큐 접수만으로 대화가 깨어났거나 본문을 읽었다고 판정하지 않는다. 브리지는 대화를 자동 재개하거나 결과가 모호한 큐 쓰기를 재시도하지 않는다. Desktop 큐 경로를 시도한 뒤 제출 전에 거부되면 CLI와 MCP가 큐 측 원인을 보고한다. CLI는 대기 중인 메시지의 노트에 원인을 기록하고 `deliver ID`에서도 같은 원인을 표시한다. 등록한 작업 디렉터리가 사라지면 `routes`가 안내용 `cwd_warning`을 표시한다. 큐를 사용하려면 저장된 UUID와 경로가 등록 라우트와 정확히 일치하고 Desktop 큐 소유자가 확인되어야 한다. Desktop 빌드 33106에서 작업 디렉터리가 없는 일회용 등록 스레드가 큐에 넣은 확인용 턴 한 건을 완료했다. 완료 뒤 큐는 비어 있었고 디렉터리는 생기지 않았다. CLI·MCP 전달이나 큐를 이용한 보관에서 Desktop 큐 소유권을 확인할 수 없으면 보유 프로세스의 PID, 확인된 역할, 부모 PID, 경과 시간을 파악 가능한 범위에서 보고한다.
+Codex Desktop 26.1117은 IPC 소켓을 제공하지 않는 것으로 관찰됐다(이슈 #156). 그 빌드에서는 모든 Codex 전달과 `open`이 큐 경로를 탄다. 기본 IPC 소켓이 없거나 연결을 거부하고, 서명된 앱 번들 Codex CLI와 확인된 단일 로컬 Desktop 소유자가 기본 큐 저장소를 공유하며, 기본 로컬 브로커 소켓을 사용할 때 이 경로를 사용한다. Codex 큐 경로는 `codex queue`로 브로커 메시지 UUID만 담은 고정 알림을 보낸다. 알림에는 조회 명령과 UUID가 담긴다. 조회한 봉투에 동료 출처가 표시되며 수신자는 기존 사용자 승인 범위에서 대응한다. 지정된 대화가 `bridge.py receive-codex MESSAGE_ID`를 실행하면 동료 본문이 도구 결과로 들어온다. 발신 CLI와 Desktop 소유자가 같은 큐 저장소를 사용해야 하며, 정확한 대화가 로드되어 유휴 턴을 시작할 수 있어야 한다. 큐 접수만으로 대화가 깨어났거나 본문을 읽었다고 판정하지 않는다. 브리지는 대화를 자동 재개하거나 결과가 모호한 큐 쓰기를 재시도하지 않는다. Desktop 큐 경로를 시도한 뒤 제출 전에 거부되면 CLI와 MCP가 큐 측 원인을 보고한다. CLI는 대기 중인 메시지의 노트에 원인을 기록하고 `deliver ID`에서도 같은 원인을 표시한다. 등록한 작업 디렉터리가 사라지면 거부 메시지에 경로를 표시하고 `routes`에도 경고를 표시한다. CLI·MCP 전달이나 큐를 이용한 보관에서 Desktop 큐 소유권을 확인할 수 없으면 보유 프로세스의 PID, 확인된 역할, 부모 PID, 경과 시간을 파악 가능한 범위에서 보고한다.
 
 전달, 큐를 통한 보관, open은 소유자 확인 기한 안에서 최대 10초 동안 큐 보유 프로세스를 다시 확인한다. 이때는 보유 프로세스 목록만 읽는다. 최신 확인에서 Desktop이 유일한 보유자로 검증되면 큐 작업을 진행한다. 충돌이 지속되면 관찰한 보유 프로세스 목록과 함께 작업을 거부한다.
 
@@ -149,7 +149,7 @@ python3 "$bridge_cli" wake claude-tower --project my-app [--timeout 30]
 
 - `self_archive`: 보관과 확인이 끝났고 라우트를 지웠다.
 - `not_archived`: 아무것도 제출하지 않았다. 라우트는 그대로이고, 이유는 `reason`에 있다.
-- `pending_self_archive`는 큐 접수가 불확실하거나, 제한 시간 안에 보관을 확인하지 못했거나, 이미 예약된 종료에 대한 결과다. 종료 코드 1과 해당 예약의 `close_id`를 반환한다. JSON 결과에는 같은 CLI, 브로커 소켓, 라우트, 프로젝트, 종료 ID, 예상 세션 UUID를 사용하는 셸 인용 처리된 `finish_command` 문자열 하나가 들어 있다. 호출자가 요청한 경우 `--remove-worktree`도 포함된다. `close --archive`를 다시 실행하면 기존 예약만 보고하며 큐에 다시 넣거나 스레드를 깨우지 않는다. 반환된 명령으로 종료를 마무리한다. 아직 대기 중이면 `--finish`의 JSON 결과에도 명령이 다시 표시된다. 확정적으로 거부되어 예약이 해제되면 `finish_command`는 생략한다. Codex Desktop을 재시작한 뒤 아직 아무도 열지 않은 스레드는 Desktop에서 열어야 큐 항목을 집어 간다(#221).
+- `pending_self_archive`: 종료 코드 1과 `close_id`를 준다. 스레드가 아직 턴을 끝내는 중일 수 있다. Codex Desktop을 재시작한 뒤 아직 아무도 열지 않은 스레드는 Desktop에서 열어야 큐 항목을 집어 간다(#221). 나중에 `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`를 실행한다. `close --archive`를 다시 실행하지 않는다.
 
 종료가 거절될 때:
 
@@ -158,7 +158,7 @@ python3 "$bridge_cli" wake claude-tower --project my-app [--timeout 30]
 - 큐를 쓸 수 없다(`not_archived`): `lsof -t -- ~/.codex/queue_1.sqlite`를 확인한다. 소유자가 둘 이상이면 보통 어떤 스레드가 CUA로 자기 `codex app-server`를 띄운 것이다(#210). 브라우저 도구가 종료될 때까지 기다린다. 그 프로세스는 주인의 승인을 받은 뒤에만 멈춘다. 러너의 브라우저 도구(Desktop의 `exec-server` 아래에서 실행되는 `node_repl --require-browser-access`)도 같은 두 번째 app-server를 띄운다. 도구가 실행되는 동안 Codex 스레드 전달이 거절되며, 도구가 종료되면 거절이 해제된다.
 - 보관 비트는 켜져 있는데 rollout이 아직 `sessions/`에 있는 스레드는 지금은 Agent Bridge로 닫을 수 없다. 큐가 보관된 스레드로 보고 거절한다. 그대로 두고 보고한다.
 
-등록된 종료 담당자가 없으면 기존 회고 옵션과 함께 `close NAME --project PROJECT --archive --handoff`를 실행한다. Desktop에서 정확한 스레드를 보관한 뒤 반환된 식별자로 `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`를 실행한다. 이 경로에서는 대상 스레드에 턴을 시작하지 않는다. Desktop 빌드 33106에서 수동 인계 전 과정을 검증했다. [세션 닫기](usage.md#세션-닫기) 참고.
+`--handoff`와 등록된 담당자는 그것을 설정한 소유자에게 계속 열려 있다. [세션 닫기](usage.md#세션-닫기) 참고.
 
 `archive-sweep --cwd-prefix /absolute/workspace`로 Codex 보관 후보와 거부 사유를 읽기 전용으로 확인한다. 비공개 JSON을 검토한 뒤 `archive-sweep --apply --manifest FILE`로 적용한다. Codex 종료는 네이티브 보관(보관 비트와 `archived_sessions`로 옮겨진 rollout)을 확인하며 Codex 상태에 쓰지 않는다. 일괄 보관은 보관 비트를 다시 읽어 확인한다. 되돌리기는 하위 스레드에도 영향을 줄 수 있다. [Codex 일괄 보관](usage.md#codex-일괄-보관).
 
@@ -252,7 +252,7 @@ python3 "$bridge_cli" wt sweep --apply  # 대상 워크트리 및 브랜치 실�
 python3 "$bridge_cli" close agy-worker --project my-app --archive --remove-worktree --retro-file /absolute/retro.txt
 ```
 
-관리 대상 위치에 `OWNER.json`이 있고 머지됐으며 변경 사항과 사용 중인 세션·파일이 없어야 한다. 종료를 확인한 뒤 제거가 거부되면 `worktree.reason`과 종료 코드 1을 반환한다. 세션을 먼저 닫은 뒤 PR이 늦게 머지됐다면 `wt remove PATH`(워크트리 경로 또는 `<repo>/<agent>-<issue>`)로 정리하며, 거부되면 종료 코드 1과 함께 stderr에 `refused: <path>: <reason>` 한 줄을 출력한다. 대기 중인 Codex 보관을 확인하는 `--finish`에도 `--remove-worktree`를 지정할 수 있다.
+관리 대상 위치에 `OWNER.json`이 있고 머지됐으며 변경 사항과 사용 중인 세션·파일이 없어야 한다. 스쿼시 머지된 트레인에서 뒤이은 커밋이 같은 파일을 수정해 `origin/main`과 파일 내용이 달라진 경우에도 머지된 PR의 헤드가 러너 `HEAD`를 조상으로 포함하면 머지된 것으로 인정하며, `close --remove-worktree`나 `wt remove`에 `--landed-in PR_OR_SHA`(`#N`, `N`, URL, 또는 스쿼시/PR 헤드 SHA)를 넘겨 특정 머지 PR을 검증할 수도 있다(`HEAD`가 해당 PR 헤드의 조상이 아니면 양쪽 SHA를 명시해 거부하며 `--force`는 없다). 종료를 확인한 뒤 제거가 거부되면 `worktree.reason`과 종료 코드 1을 반환한다. 세션을 먼저 닫은 뒤 PR이 늦게 머지됐다면 `wt remove PATH`(워크트리 경로 또는 `<repo>/<agent>-<issue>`)로 정리하며, 거부되면 종료 코드 1과 함께 stderr에 `refused: <path>: <reason>` 한 줄을 출력한다. Codex 보관이 대기 중이면 후속 `--finish`에 `--remove-worktree`를 붙인다.
 
 ### 5. 라우팅 영속화 및 선택적 `launchd` 서비스
 
