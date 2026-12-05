@@ -158,7 +158,7 @@ class DesktopWakeAttestationTests(unittest.TestCase):
             log = Path(root) / 'rollout.jsonl'
             log.write_text(json.dumps(startup_records()[0]) + '\n')
             desktop = codex_wake_open.Desktop(Path(root) / 'state.sqlite',
-                                              Path(root) / 'queue.sqlite', ('owner', 'parent', 'app'))
+                                              Path(root) / 'queue.sqlite', ('owner', 'parent', 'app'), '99.0', '1')
             with patch.object(codex_wake_open, '_saved_rollout', return_value=(CWD, log)), \
                     patch.object(codex_wake_open, '_owner', return_value=desktop.owner), \
                     patch.object(codex_wake_open.codex_queue, 'enqueue') as enqueue, \
@@ -175,7 +175,7 @@ class DesktopWakeAttestationTests(unittest.TestCase):
 
 class QueuedWakeTests(unittest.TestCase):
     def test_request_opens_exact_thread_in_background(self):
-        with patch.object(codex_wake_open, '_verify_app_build'), \
+        with patch.object(codex_wake_open, '_verify_wake_capabilities'), \
                 patch.object(codex_wake_open.subprocess, 'run') as opener:
             codex_wake_open.request_queued_wake(THREAD)
 
@@ -197,7 +197,7 @@ class DesktopWakeRolloutTests(unittest.TestCase):
         self.cwd.mkdir()
         self.log.parent.mkdir(parents=True)
         self.desktop = codex_wake_open.Desktop(root / 'home' / 'state.sqlite', root / 'home' / 'queue.sqlite',
-                                               ('owner', 'parent', 'app'))
+                                               ('owner', 'parent', 'app'), '99.0', '1')
         self.route = {'transport': 'codex', 'session': THREAD, 'cwd': str(self.cwd)}
         self.append(self.records(PROMPT)[:1])
         self.queued = []

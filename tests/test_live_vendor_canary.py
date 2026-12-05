@@ -3,7 +3,6 @@ from contextlib import closing, contextmanager
 from mmap import ACCESS_READ, mmap
 import os
 from pathlib import Path
-import plistlib
 import re
 import sqlite3
 import subprocess
@@ -32,15 +31,14 @@ class CodexDesktopCanary(unittest.TestCase):
         if sys.platform != 'darwin':
             self.skipTest('requires the installed macOS Codex Desktop')
 
-    def test_installed_build_is_verified_for_wake(self):
-        pin = 'codex_wake_open.py VERIFIED_APP_BUILDS'
+    def test_signed_installed_app_declares_queue_wake_capabilities(self):
+        pin = 'codex_wake_open.py _verify_wake_capabilities'
         try:
-            with (codex_queue.APP / 'Contents/Info.plist').open('rb') as source:
-                metadata = plistlib.load(source)
-        except (OSError, ValueError, plistlib.InvalidFileException):
-            self.fail(f'{pin}: could not read the installed app Info.plist')
-        observed = metadata.get('CFBundleShortVersionString'), metadata.get('CFBundleVersion')
-        self.assertIn(observed, codex_wake_open.VERIFIED_APP_BUILDS, f'{pin}: installed version/build drifted')
+            codex_wake_open._verify_wake_capabilities(codex_wake_open.budget(codex_wake_open.QUEUED_WAKE_TIMEOUT))
+        except codex_wake_open.WakeError as error:
+            self.fail(f'{pin}: {error}')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.fail(f'{pin}: could not authenticate the installed app and CLI or read queue --help')
 
     def test_running_desktop_queue_owner_matches_parser(self):
         pin = 'codex_queue.py default_stores / desktop_queue_owner'

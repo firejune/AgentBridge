@@ -174,6 +174,7 @@ def open_result():
                         'source': None, 'updated_at': None, 'observed_at': None, 'scope': 'saved-metadata'},
             'owner': None, 'url': None, 'model': None, 'model_source': None,
             'adoption_mode': None, 'wake_turn_id': None,
+            'desktop_app_version': None, 'desktop_app_build': None,
             'creator_settings': None, 'permission_settings': None, 'permission_settings_source': None,
             'settings_update': {'applied': None, 'resultType': None},
             'existing_sessions': [], 'route_conflict': None, 'recovery': None, 'warning': None}
@@ -495,6 +496,7 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
                 wake = codex_wake_open.prepare(remaining())
                 if wake is None:
                     raise CreationError('Codex Desktop wake preflight returned no verified owner')
+                result.update(desktop_app_version=wake.app_version, desktop_app_build=wake.app_build)
                 if client_factory is None:
                     factory = partial(sessions.CodexClient, executable=str(codex_queue.CLI))
                 creator = scope.enter_context(factory(mode='saved', timeout=remaining(), experimental=True))

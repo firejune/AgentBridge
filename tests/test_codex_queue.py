@@ -597,48 +597,131 @@ class QueueRouteTests(DefaultDesktopFixture):
 
 
 class WakePreflightTests(DefaultDesktopFixture):
+    HELP = ('Usage: codex queue [OPTIONS] --thread <THREAD> --message <MESSAGE>\n\n'
+            'Options:\n'
+            '      --thread <THREAD>    Thread UUID\n'
+            '  -m, --message <MESSAGE>  Message text\n'
+            '      --disable <FEATURE>  Disable a feature\n')
+
     def setUp(self):
-        self.real_owner = codex_queue.desktop_queue_owner
         super().setUp()
         self.app = self.cwd / 'Fake.app'
         (self.app / 'Contents').mkdir(parents=True)
-        self.write_build('26.1117.41037', '29803')
-        patcher = patch.object(codex_queue, 'APP', self.app)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.plist = self.app / 'Contents/Info.plist'
+        self.metadata = {'CFBundleShortVersionString': '99.0.1', 'CFBundleVersion': '1',
+                         'CFBundleURLTypes': [{'CFBundleURLSchemes': ['other', 'codex']}]}
+        self.write_plist(self.metadata)
+        self.help_output = self.HELP
+        self.help_calls = []
+        signature_check = codex_queue.checked_output
 
-    def write_build(self, version, build):
-        with (self.app / 'Contents/Info.plist').open('wb') as output:
-            plistlib.dump({'CFBundleShortVersionString': version, 'CFBundleVersion': build}, output)
+        def checked(argv, timeout):
+            if argv[0] == '/usr/bin/codesign':
+                return signature_check(argv, timeout)
+            self.assertEqual(argv, [str(codex_queue.CLI), 'queue', '--help'])
+            self.assertEqual(self.signed[-2:], [('-R=' + codex_wake_open.APP_SIGNATURE, str(self.app)),
+                                                ('-R=' + codex_queue.SIGNATURE, str(codex_queue.CLI_BUNDLE))])
+            self.help_calls.append(timeout)
+            return self.help_output
 
-    def test_verified_build_signatures_and_stores_return_the_owner(self):
-        for build in (
-            ('26.1117.41037', '29803'),
-            ('26.1120.50957', '30866'),
-            ('26.1123.92249', '32874'),
-            ('26.1123.101703', '33106'),
-        ):
-            with self.subTest(build=build):
-                self.write_build(*build)
-                self.signed.clear()
-                self.owned.clear()
-                self.assertEqual(codex_wake_open.prepare(30),
-                                 codex_wake_open.Desktop(self.state, self.queue, ('4242', '77', HELPER)))
-                self.assertEqual(self.signed, [('-R=' + codex_wake_open.APP_SIGNATURE, str(self.app)),
-                                               ('-R=' + codex_queue.SIGNATURE, str(codex_queue.CLI_BUNDLE))])
-                self.assertEqual(self.owned, [self.state, self.queue])
+        for name, value in (('APP', self.app), ('checked_output', checked)):
+            patcher = patch.object(codex_queue, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
-    def test_an_unverified_app_build_is_named_before_any_signature_check(self):
-        self.write_build('99.0.1', '1')
-        self.assertEqual(self.refusal(), 'This Codex Desktop build has not been verified for queue wake '
-                         '(observed 99.0.1/1; accepted 26.1117.41037/29803, '
-                         '26.1120.50957/30866, 26.1123.101703/33106, 26.1123.92249/32874)')
-        self.assertEqual(self.signed, [])
+    def write_plist(self, metadata):
+        self.plist.write_bytes(plistlib.dumps(metadata))
+
+    def test_signed_capable_app_returns_owner_with_informational_version_and_build(self):
+        self.assertEqual(codex_wake_open.prepare(30),
+                         codex_wake_open.Desktop(self.state, self.queue, ('4242', '77', HELPER), '99.0.1', '1'))
+        self.assertEqual(len(self.help_calls), 1)
+        self.assertEqual(self.owned, [self.state, self.queue])
 
     def test_unusable_bundle_fields_cannot_disclose_paths(self):
-        self.write_build(str(self.app), {'value': str(self.cwd)})
-        self.assertIn('observed unknown/unknown; accepted', self.refusal())
-        self.assertNotIn(str(self.cwd), self.refusal())
+        self.write_plist(dict(self.metadata, CFBundleShortVersionString=str(self.app),
+                              CFBundleVersion={'value': str(self.cwd)}))
+        desktop = codex_wake_open.prepare(30)
+        self.assertEqual((desktop.app_version, desktop.app_build), ('unknown', 'unknown'))
+
+    def test_plist_must_declare_the_exact_scheme_in_a_url_type(self):
+        for metadata in ({}, ['codex'], {'CFBundleURLTypes': {'CFBundleURLSchemes': ['codex']}},
+                         {'CFBundleURLTypes': [{'CFBundleURLSchemes': 'codex'}]},
+                         {'CFBundleURLTypes': [False, {'CFBundleURLName': 'codex'},
+                                               {'CFBundleURLSchemes': ['Codex', 'codex-preview']}]}):
+            with self.subTest(metadata=metadata):
+                self.write_plist(metadata)
+                self.signed.clear()
+                self.assertIn('does not declare the codex URL scheme', self.refusal())
+                self.assertEqual(self.signed, [('-R=' + codex_wake_open.APP_SIGNATURE, str(self.app))])
+                self.assertEqual((self.help_calls, self.owned), ([], []))
+
+    def test_malformed_plist_is_refused_without_a_help_probe(self):
+        self.plist.write_bytes(b'<?xml version="1.0"?><plist><dict>')
+        self.assertEqual(self.refusal(), 'The signed Codex Desktop Info.plist could not be read')
+        self.assertEqual((self.help_calls, self.owned), ([], []))
+
+    def test_help_must_advertise_each_exact_queue_option(self):
+        usage, options = self.HELP.split('Options:')
+        for flag in ('--thread', '--message', '--disable'):
+            for substitute in (flag + '-extra', 'Other text mentioning ' + flag, '\n          ' + flag):
+                with self.subTest(flag=flag, substitute=substitute):
+                    self.help_output = usage + 'Options:' + options.replace(flag, substitute)
+                    self.assertEqual(self.refusal(), f'The signed Codex Desktop queue help does not advertise {flag}')
+        self.help_output = self.HELP.replace('--thread', '--thread-extra').replace('--disable', '--disable-extra')
+        self.assertEqual(self.refusal(), 'The signed Codex Desktop queue help does not advertise --thread, --disable')
+        self.assertEqual(len(self.help_calls), 10)
+        self.assertEqual(self.owned, [])
+
+    def test_cli_signature_failure_prevents_the_help_probe(self):
+        checked = codex_queue.checked_output
+
+        def unsigned(argv, timeout):
+            if argv[-1] == str(codex_queue.CLI_BUNDLE):
+                raise subprocess.CalledProcessError(1, argv)
+            self.assertEqual(argv[-1], str(self.app))
+            return checked(argv, timeout)
+
+        with patch.object(codex_queue, 'checked_output', unsigned):
+            self.assertEqual(self.refusal(), codex_wake_open.CONTEXT_ERROR)
+        self.assertEqual((self.help_calls, self.owned), ([], []))
+
+    def test_nonzero_help_exit_cannot_supply_option_evidence(self):
+        checked = codex_queue.checked_output
+
+        def failed_help(argv, timeout):
+            if argv[-1] == '--help':
+                raise subprocess.CalledProcessError(1, argv, output=self.HELP)
+            return checked(argv, timeout)
+
+        with patch.object(codex_queue, 'checked_output', failed_help):
+            self.assertEqual(self.refusal(), codex_wake_open.CONTEXT_ERROR)
+        self.assertEqual(self.owned, [])
+
+    def test_queued_wake_uses_the_same_capability_gate_and_remaining_budget(self):
+        thread = str(uuid.uuid4())
+        now = 0
+        checked = codex_queue.checked_output
+
+        def read(argv, timeout):
+            nonlocal now
+            now += 1
+            return checked(argv, timeout)
+
+        with (patch.object(codex_wake_open.time, 'monotonic', lambda: now),
+              patch.object(codex_queue, 'checked_output', read),
+              patch.object(codex_wake_open, '_open_wake_url') as opener):
+            codex_wake_open.request_queued_wake(thread, timeout=10)
+            opener.assert_called_once_with(thread, 7)
+            self.help_output = self.HELP.replace('--disable', '--disable-extra')
+            with self.assertRaisesRegex(codex_wake_open.WakeError, r'queue help does not advertise --disable$'):
+                codex_wake_open.request_queued_wake(thread, timeout=10)
+            self.help_output = self.HELP
+            with self.assertRaisesRegex(codex_wake_open.WakeError, 'queue help check timed out'):
+                codex_wake_open.request_queued_wake(thread, timeout=3)
+            opener.assert_called_once()
+        self.assertEqual(self.help_calls, [8, 8, 1])
+        self.assertEqual(self.owned, [])
 
     def test_slow_signatures_and_owner_probe_share_the_preflight_deadline(self):
         now = 0
@@ -653,6 +736,9 @@ class WakePreflightTests(DefaultDesktopFixture):
             if argv[0] == '/usr/bin/codesign':
                 now += 5.5 if argv[-1] == str(self.app) else 0.5
                 return checked(argv, timeout)
+            if argv[-1] == '--help':
+                now += 0.25
+                return checked(argv, timeout)
             if argv[0] == '/usr/sbin/lsof':
                 now += 2.5
             return read_processes(argv)
@@ -661,12 +747,13 @@ class WakePreflightTests(DefaultDesktopFixture):
               patch.object(codex_queue, 'checked_output', read),
               patch.object(codex_queue, 'desktop_queue_owner', side_effect=self.real_owner)):
             self.assertEqual(codex_wake_open.prepare().owner, ('4242', '77', helper))
-        self.assertEqual(timeouts, [10, 4.5, 4, 1.5, 1.5])
+        self.assertEqual(timeouts, [10, 4.5, 4, 3.75, 1.25, 1.25])
 
     def test_probe_timeouts_name_the_failing_stage_without_paths(self):
         checked = codex_queue.checked_output
         for trigger, label in ((str(self.app), 'app signature check'),
                                (str(codex_queue.CLI_BUNDLE), 'CLI signature check'),
+                               ('--help', 'queue help check'),
                                (str(self.queue), 'queue owner check')):
             with self.subTest(label=label):
                 def expire(argv, timeout):
@@ -709,7 +796,7 @@ class WakePreflightTests(DefaultDesktopFixture):
             now += seconds
 
         def read(argv, timeout):
-            if argv[0] == '/usr/bin/codesign':
+            if argv[0] == '/usr/bin/codesign' or argv[-1] == '--help':
                 return signature_check(argv, timeout)
             if argv[0] == '/usr/sbin/lsof':
                 scans.append(now)

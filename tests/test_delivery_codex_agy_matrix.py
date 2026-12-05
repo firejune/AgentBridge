@@ -31,7 +31,7 @@ class DeliveryMatrixTests(unittest.TestCase):
         self.addCleanup(contexts.close)
         self.server = contexts.enter_context(RunningBroker())
         contexts.enter_context(patch.dict(os.environ, {'CODEX_HOME': self.server.temp.name}))
-        self.verify_build = contexts.enter_context(patch.object(codex_wake_open, '_verify_app_build'))
+        self.verify_capabilities = contexts.enter_context(patch.object(codex_wake_open, '_verify_wake_capabilities'))
         self.open_wake = contexts.enter_context(patch.object(codex_wake_open, '_open_wake_url'))
         contexts.enter_context(patch.object(codex_live, 'exact_saved_workspace', return_value=(None, None)))
         self.thread = str(uuid.uuid4())
@@ -317,12 +317,13 @@ class DeliveryMatrixTests(unittest.TestCase):
         self.open_wake.assert_not_called()
 
     def test_queue_acceptance_survives_wake_refusal_and_opener_failure(self):
-        unsupported = 'This Codex Desktop build has not been verified for queue wake'
+        unsupported = 'The signed Codex Desktop app does not declare the codex URL scheme'
         opener_failed = 'The Codex Desktop wake request could not be confirmed'
         self.open_wake.side_effect = OSError('private opener diagnostics')
         for reason in (unsupported, opener_failed):
             with self.subTest(reason=reason):
-                self.verify_build.side_effect = codex_wake_open.WakeError(reason) if reason == unsupported else None
+                self.verify_capabilities.side_effect = (
+                    codex_wake_open.WakeError(reason) if reason == unsupported else None)
                 message = self.post('codex', key=reason)
                 receipt = f'Queued message {uuid.uuid4()} for thread {self.thread}.\n'
                 (code, result), queue = self.queue_delivery(message, receipt=receipt)
