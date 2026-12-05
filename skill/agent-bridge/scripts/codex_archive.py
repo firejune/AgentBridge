@@ -336,18 +336,22 @@ def cascade_digest(path, route, snapshot, reviewed, deferred):
                    'deferred': deferred})
 
 
-def self_archive_snapshot(route, reviewed, deferred, scope):
+def self_archive_snapshot(route, reviewed, deferred, scope, *, allow_late_descendants=False):
     path = sweep_store()
     try:
         snapshot = preview_snapshot(path, include_rollouts=True)
         root = route['session']
         descendants = snapshot.descendants(root)
         if (absolute_path(snapshot.rows[root]['cwd']) != absolute_path(route['cwd'])
-                or not descendants <= snapshot.rows.keys()
-                or (reviewed is not None and (reviewed != sorted(descendants)
-                    or cascade_digest(path, route, snapshot, reviewed, deferred) != scope))
-                or (reviewed is None and native_handoff_digest(path, descendants) != scope)):
+                or not descendants <= snapshot.rows.keys()):
             raise ValueError('scope mismatch')
+        if reviewed is None:
+            if native_handoff_digest(path, descendants) != scope:
+                raise ValueError('scope mismatch')
+        else:
+            observed = descendants.intersection(reviewed) if allow_late_descendants else descendants
+            if reviewed != sorted(observed) or cascade_digest(path, route, snapshot, reviewed, deferred) != scope:
+                raise ValueError('scope mismatch')
     except NATIVE_ERRORS + (KeyError,):
         raise ValueError('Codex native close subtree or saved profile changed') from None
     return snapshot, descendants
@@ -366,8 +370,9 @@ def self_archive_readback(route):
     reviewed = route.get('closing_reviewed_descendants')
     deferred = set(route.get('closing_cascade_deferred', ()))
     root = route['session']
-    snapshot, descendants = self_archive_snapshot(route, reviewed, sorted(deferred), route['closing_native_scope'])
-    members = [*(sorted(descendants) if reviewed is None else reviewed), root]
+    snapshot, descendants = self_archive_snapshot(route, reviewed, sorted(deferred), route['closing_native_scope'],
+                                                  allow_late_descendants=True)
+    members = [*sorted(descendants), root]
     verified = {sid: snapshot.rows[sid]['archived'] and codex_rollout.verify_archived(snapshot.rollouts[sid], sid)
                 for sid in members}
     if reviewed is None:
@@ -377,12 +382,15 @@ def self_archive_readback(route):
             raise ValueError('Native Codex archive could not be verified; closing route kept')
         return None
     result = []
+    late = descendants.difference(reviewed)
     cascade = deferred and route.get('closing_self_archive_enqueued')
     for sid in members:
         bit = snapshot.rows[sid]['archived']
         archived = verified[sid]
         if sid == root:
             method = 'root_cascade' if cascade else 'self_archive'
+        elif sid in late:
+            method = 'late_native_readback'
         elif sid in deferred:
             method = 'root_cascade' if cascade else 'deferred_native_readback'
         else:

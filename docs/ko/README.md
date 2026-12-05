@@ -151,6 +151,8 @@ python3 "$bridge_cli" wake claude-tower --project my-app [--timeout 30]
 - `not_archived`: 아무것도 제출하지 않았다. 라우트는 그대로이고, 이유는 `reason`에 있다.
 - `pending_self_archive`: 종료 코드 1과 `close_id`를 준다. 스레드가 아직 턴을 끝내는 중일 수 있다. Codex Desktop을 재시작한 뒤 아직 아무도 열지 않은 스레드는 Desktop에서 열어야 큐 항목을 집어 간다(#221). 나중에 `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`를 실행한다. `close --archive`를 다시 실행하지 않는다.
 
+종료 예약과 큐 제출에는 계속 검토한 하위 트리가 정확히 일치해야 한다. 검토 목록이 저장된 대기 중 종료에서 `close --finish`는 기존 검토 구성원과 다이제스트를 보존한다. 라우트를 제거하려면 루트와 나중에 추가된 스레드를 포함한 모든 하위 스레드의 네이티브 보관 비트와 `archived_sessions`의 rollout을 확인해야 한다. 늦게 추가된 스레드의 보관이 이미 확인되면 재확인만으로 종료할 수 있다. 늦게 추가된 스레드가 보관되지 않았으면 finish는 `reason: late_descendant_not_archived`를 반환하고, `descendant`에 해당 스레드를, `finish_command`에 같은 종료 명령을 표시한다. Desktop에서 해당 스레드를 직접 보관한 뒤 출력된 명령을 다시 실행한다. 등록된 라우트나 활성 채널이 스레드를 보호하면 finish는 `reason: native_close_subtree_protected`를 반환하고 예약을 유지한다. 보호된 스레드는 그대로 둔다. 검토 목록이 없는 이전 예약에는 기존 전체 집합의 다이제스트가 계속 적용되므로 집합이 바뀌면 finish를 완료할 수 없다.
+
 종료가 거절될 때:
 
 - `unfinished correspondence`: 오류에 종료를 막는 메시지 ID가 표시된다. 해당 메시지를 읽고 처리한다. `received` 상태의 단방향 메시지와 회신은 종료 검사에서 완료로 본다. 발신자를 종료할 때는 라이브 `claude-peer` 또는 `agy` 세션에 직접 전송한 `submitted` 회신도 완료로 본다.
