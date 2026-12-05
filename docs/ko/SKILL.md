@@ -147,7 +147,7 @@ python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.
 - `ack`와 `progress`는 수신 확인·진행 보고이며 최종 답변이 아니다. `ask`/`wait`의 종료 코드 2는 대기 시간 초과이므로 요청을 다시 보내지 말고 같은 ID로 `wait`한다.
 - 내가 소유하거나 소유자 또는 HQ가 종료를 지시한 세션만 닫는다. 일반 `close`는 정확한 Claude CLI 프로세스를 중지하거나, 대기 중인 Antigravity 대화 또는 Codex 라우트를 분리한다. 세션을 보관하려면 `--archive`를 사용한다.
 - Claude나 Antigravity가 세션이 아직 실행 중이라 종료를 거부하면 일반 `close`와 `close --archive`는 `error` 필드와 0이 아닌 종료 코드를 반환하고 라우트를 유지하므로, `close ... && <cleanup>`에서 정리 명령은 실행되지 않는다.
-- 머지 후 러너의 워크트리 밖에서 `bridge.py close NAME --project PROJECT --archive --remove-worktree [--landed-in PR_OR_SHA] --retro-file FILE`을 실행한다. 보관과 라우트 제거를 확인한 뒤 정리할 수 있는 워크트리와 브랜치를 제거한다(머지된 PR 헤드가 러너 `HEAD`를 조상으로 포함하는 스쿼시 트레인을 자동 감지하며, `--landed-in`으로 특정 머지 PR이나 스쿼시/헤드 SHA를 검증할 수도 있다. `--force`는 없다). 제거가 거부되면 `worktree.reason`과 종료 코드 1을 반환하며, 종료 뒤에 PR이 머지되면 `bridge.py wt remove PATH [--landed-in PR_OR_SHA]`를 실행한다. Codex 보관이 대기 중이면 `--finish`에 `--remove-worktree`를 붙인다.
+- 러너의 워크트리 밖에서 `bridge.py close NAME --project PROJECT --archive --remove-worktree [--landed-in PR_OR_SHA] --retro-file FILE`을 실행한다. 보관과 라우트 제거를 확인한 뒤 정리할 수 있는 워크트리와 브랜치를 제거한다. 브랜치가 있는 워크트리가 자동 머지 판정만 통과하지 못하면 정확한 팁을 로컬 Git ref에 먼저 보존한다. `--landed-in`을 지정하면 해당 머지 PR의 증명이 필수다. 제거가 거부되면 `worktree.reason`과 종료 코드 1을 반환한다. Codex 보관이 대기 중이면 `--finish`에 `--remove-worktree`를 붙인다.
 - `--remove-worktree`를 지정했을 때 Antigravity 턴이 실행 중이면 `--timeout` 안에서 턴 종료를 기다린다. 시간이 지나도 실행 중이면 거부 사유를 출력하고 라우트와 워크트리를 유지한다.
 - Claude Desktop 세션의 `close --archive`는 세션 메타데이터에 `isArchived: true`를 쓰고 5초 동안 다시 읽는다. 실행 중인 앱이 자기 사본으로 그 파일을 다시 쓰기 때문이다. 플래그가 사라졌거나 읽을 수 없으면 결과는 `archived: false`와 `status: archive_unconfirmed`를 보고하고 0이 아닌 종료 코드로 라우트를 유지한다. 그 세션은 앱에서 보관한다.
 - 보관이 확인되면 브로커는 별칭을 포함해 정확한 세션의 정리 가능한 서신을 삭제하고, 영향을 받은 수신함 스냅샷을 만료시킨다. 공급자 대화 원문은 유지한다. 일반 종료는 서신을 유지한다. 직접 보관에 `--keep-route`를 사용해도 서신 정리는 수행한다.
@@ -214,7 +214,7 @@ python3 "$bridge_cli" usage --report-claude -   # stdin: 방금 get_usage가 돌
 
 - 코드는 `<workspace>/.worktrees/<repo>/<agent>-<issue>` 워크트리에서만 작성하며 메인 체크아웃은 `main`으로 유지한다.
 - `bridge.py wt new REPO AGENT ISSUE [--slug SLUG]`(읽기 전용 고정은 `--detach REF`)로 생성한다.
-- `bridge.py wt list --text`로 소유자·PR·상태를 확인하고, `bridge.py wt sweep`으로 정리 대상을 미리 본다(`--apply`는 소유자 요청 시에만 실행). 라우트가 등록된 러너의 작업을 머지한 뒤에는 `close --archive --remove-worktree`를, 세션을 닫은 뒤 늦게 머지된 워크트리에는 `bridge.py wt remove PATH`(경로 또는 `<repo>/<agent>-<issue>`)를 사용한다.
+- `bridge.py wt list --text`로 소유자·PR·상태를 확인하고, `bridge.py wt sweep`으로 정리 대상을 미리 본다. Sweep은 머지가 입증되지 않은 워크트리를 유지하고 설정된 origin 베이스에서 도달할 수 있는 보존 팁을 표시한다. `--apply`는 소유자 요청 시에만 실행한다. 라우트가 등록된 러너에는 `close --archive --remove-worktree`를, 라우트를 닫은 뒤에는 `bridge.py wt remove PATH`(경로 또는 `<repo>/<agent>-<issue>`)를 사용한다. [제거 및 복구 방법](usage.md#워크트리-제거).
 
 ## 원격 MCP 파사드
 

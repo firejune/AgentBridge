@@ -387,7 +387,7 @@ python3 "$bridge_cli" close NAME --project PROJECT --finish CLOSE_ID --expect-se
 
 일반 `close`는 세션을 중지하거나 분리하고 라우트를 제거한다. `--keep-route`로 라우트를 유지할 수 있다. `--archive`를 사용하면 정확한 세션을 보관한다.
 
-머지 후 러너의 워크트리 밖에서 `close NAME --project PROJECT --archive --remove-worktree [--landed-in PR_OR_SHA] --retro-file FILE`을 실행한다. 등록된 라우트가 필요하며 `--keep-route`나 `--handoff`와 함께 쓸 수 없다. 대기 중인 Codex 보관을 확인하는 `--finish`에도 붙일 수 있다. 종료와 라우트 제거, 요청한 보관을 확인한 뒤 원래 라우트의 작업 경로가 속한 연결 워크트리를 검사한다. 관리 대상 위치, 소유권, 변경 사항, 머지 여부, PR 상태, 실행 중인 세션, 열린 파일을 확인한다. 스쿼시 머지된 트레인의 뒤이은 커밋이 같은 파일을 수정한 경우에도 베이스 브랜치로 머지된 PR의 헤드가 러너 `HEAD`를 조상으로 포함하면 자동으로 머지 완료로 판정하며, `--landed-in PR_OR_SHA`(`#N`, `N`, PR URL, 또는 스쿼시 머지/PR 헤드 커밋 SHA)를 지정하면 해당 PR이 머지되었고 러너 `HEAD`가 그 PR 헤드의 조상인지 직접 검증한다(불일치 시 양쪽 SHA를 명시해 거부하며 `--force`는 없다). 종료한 세션은 공급자와 세션 ID가 모두 일치할 때 실행 여부 검사에서 제외한다. 호출자의 공급자와 세션 ID가 소유자 기록과 일치하면 소유자 실행 여부 검사에서 호출자를 제외한다. 호출자의 작업 경로와 열린 파일은 계속 검사한다. 결과에는 `worktree: {path, branch, removed, reason?}`가 포함된다. 제거를 거부하면 사유와 종료 코드 1을 반환한다. 종료가 확인되지 않으면 기존 종료 결과를 그대로 반환하고 워크트리를 유지한다. 세션을 이미 닫은 뒤 PR이 머지된 경우에는 `bridge.py wt remove PATH [--landed-in PR_OR_SHA]`(워크트리 경로 또는 `<repo>/<agent>-<issue>`)로 동일한 단일 워크트리 검사·제거를 실행하며, stdout에 `{path, branch, removed, reason?}`를 출력하고 거부 시 stderr 한 줄에 `refused: <path>: <reason>`을 출력한 뒤 종료 코드 1을 반환한다.
+러너의 워크트리 밖에서 `close NAME --project PROJECT --archive --remove-worktree [--landed-in PR_OR_SHA] --retro-file FILE`을 실행한다. 등록된 라우트가 필요하며 `--keep-route`나 `--handoff`와 함께 쓸 수 없다. 대기 중인 Codex 보관을 확인하는 `--finish`에도 `--remove-worktree`와 선택적 `--landed-in`을 붙일 수 있다. 종료와 라우트 제거, 요청한 보관을 확인한 뒤 워크트리 정리를 시작한다. [워크트리 제거](#워크트리-제거)를 참고한다.
 
 `--remove-worktree`를 지정했을 때 Antigravity 턴이 실행 중이면 턴이 끝나거나 `--timeout`이 될 때까지 다시 확인한다. 보관 요청을 보내기 전에 실행 중임을 확인하고 거부한 경우에만 적용한다.
 
@@ -401,6 +401,20 @@ python3 "$bridge_cli" close NAME --project PROJECT --finish CLOSE_ID --expect-se
 | `realtime` / `claude` | 라우트를 제거한다 | — |
 
 Claude Desktop 세션의 직접 보관은 세션의 `claude-code-sessions/**/local_*.json` 메타데이터에 `isArchived: true`를 쓰고 5초 동안 다시 읽는다. 실행 중인 앱은 세션을 메모리에 두고 지연 저장(1초, 실행 중에는 3초)으로 그 파일을 다시 쓰므로 바깥에서 쓴 값이 사라질 수 있다. 다시 읽은 값에서 플래그가 사라졌거나 파일을 읽을 수 없으면 `archived: false`, `status: archive_unconfirmed`, `archive_incomplete: true`와 읽은 내용을 `note`에 보고하고 종료 코드 1로 라우트를 유지한다. 그 세션은 앱에서 보관한다. 창이 끝날 때까지 남은 플래그는 보관으로 보고하지만, 이후 앱이 그 세션을 저장하면 되돌아갈 수 있다.
+
+### 워크트리 제거
+
+명시적 `close --remove-worktree`는 라우트의 원래 작업 경로가 속한 연결 워크트리를 검사한다. `wt remove PATH`는 관리 대상 루트 아래의 경로나 `<repo>/<agent>-<issue>`로 워크트리 하나를 검사한다. 두 명령 모두 소유자 기록, 변경 사항, 사용 중인 세션과 파일, 탐색 성공 여부를 확인한다. 열린 PR이나 머지 없이 닫힌 PR은 해당 브랜치의 자동 제거를 막는다. `close`는 공급자와 세션 ID가 모두 일치하는 종료한 세션을 실행 여부 검사에서 제외한다. 두 명령 모두 호출자의 공급자와 세션 ID가 소유자 기록과 일치하면 소유자 실행 여부 검사에서 호출자를 제외한다. 호출자의 작업 경로와 열린 파일은 계속 검사한다.
+
+자동 머지 판정은 이후 커밋이 같은 파일을 수정한 스쿼시 트레인처럼 머지된 PR의 헤드가 러너의 `HEAD`를 조상으로 포함하는 경우도 인정한다. `--landed-in PR_OR_SHA`(`#N`, `N`, PR URL, 또는 스쿼시 머지/PR 헤드 SHA)를 지정하면 해당 PR의 머지와 러너 팁이 PR 헤드의 조상인지 검증한다. 조상 관계가 없으면 양쪽 SHA를 표시한다. 분리된 워크트리는 정확한 HEAD가 origin 베이스의 조상이어야 한다.
+
+브랜치가 있는 워크트리가 자동 머지 판정만 통과하지 못하면, 명시적 제거는 로컬 Git의 `refs/bridge/closed/<full-tip-oid>`를 생성하거나 재사용한 뒤 워크트리를 제거한다. 이 ref가 팁과 조상 커밋을 보존한다. ref 이름이 충돌하면 제거를 거부한다. 같은 저장소에서 `git branch recovered <retained_ref>`로 브랜치를 복구할 수 있다. 다른 체크아웃에서 사용하기 전에 해당 ref를 확인한다.
+
+`wt remove`는 `{path, branch, removed, reason?}`을 출력한다. `close`에서는 같은 객체가 `worktree`에 담긴다. 보존 ref가 확인되면 이후 단계의 성공 여부와 관계없이 `retained_ref`, `retained_tip`, `retention_reason`이 포함된다. Git은 워크트리 제거 시 다시 검사하며, CLI는 검사한 팁과 브랜치 ref가 일치할 때만 그 ref를 삭제한다. 브랜치 설정은 Git 설정에 남는다. 워크트리가 제거된 뒤 브랜치 삭제가 실패하면 `worktree_removed: true`, `removed: false`와 사유를 반환한다. 그 사이 브랜치가 전진했다면 새 팁을 유지한다. 제거를 거부하면 종료 코드 1을 반환하며 `wt remove`는 stderr에도 `refused: <path>: <reason>`을 표시한다.
+
+`wt sweep`은 머지가 입증되지 않은 워크트리를 유지하고, 워크트리가 이미 사라진 저장소의 보존 ref도 검사한다. `retained_refs`의 각 항목에는 `repo`, `ref`, `tip`, `base`, `base_tip`, `action`(`keep` 또는 `expire`)이 있다. 보존 기간과 관계없이 정확한 커밋이 설정된 로컬 origin 추적 브랜치의 조상일 때 만료 대상이 된다. `--base BRANCH`는 `origin/BRANCH`를 지정한다. 명시한 베이스가 없으면 ref를 유지한다. 기본 순서는 `origin/HEAD`, `origin/main`, `origin/master`다. Sweep은 로컬 Git ref와 그 정확한 커밋을 사용하며 대체 이력을 무시한다.
+
+`wt sweep --apply`는 같은 베이스 SHA를 검증하고 같은 보존 팁을 삭제하는 작업을 단일 Git ref 트랜잭션으로 수행한다. 두 ref가 각각 검사한 SHA를 직접 가리켜야 한다. 만료 대상은 `result.expired`를 표시하고 실패나 미리 보기에는 `result.reason`을 포함한다. 요약에는 `retention_expirable`, `retention_expired`, `retention_keep` 수가 표시된다. 적용 중 제거 또는 만료에 실패하면 종료 코드 1을 반환한다.
 
 ### Codex 일괄 보관
 
