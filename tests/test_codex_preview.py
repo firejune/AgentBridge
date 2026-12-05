@@ -1,6 +1,9 @@
+from contextlib import closing
+import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -70,3 +73,37 @@ class StatePathTests(unittest.TestCase):
         (self.root/'state_6.sqlite').touch()
         with self.assertRaises(ValueError):self.resolve(config=str(self.root))
         with self.assertRaises(ValueError):self.resolve(config='relative')
+
+
+class VerifyArchiveTests(unittest.TestCase):
+    def test_workspace_archive_bit_and_shared_proof(self):
+        sid = '00000000-0000-4000-8000-000000000001'
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            archived = home / 'archived_sessions'
+            archived.mkdir()
+            rollout = archived / f'rollout-2026-01-01T00-00-00-{sid}.jsonl'
+            compressed = rollout.with_suffix('.jsonl.zst')
+            compressed.write_bytes(codex_preview.codex_rollout.ZSTD_MAGIC)
+            route = {'cwd': str(home), 'session': sid}
+            db = home / 'state_5.sqlite'
+            with closing(sqlite3.connect(db)) as connection, connection:
+                connection.execute('CREATE TABLE threads (id TEXT, cwd TEXT, archived INTEGER, rollout_path TEXT)')
+                connection.execute('INSERT INTO threads VALUES (?, ?, 0, ?)', (sid, str(home), str(rollout)))
+            with patch.dict(os.environ, {'CODEX_HOME': str(home)}), \
+                    patch.object(codex_preview.codex_rollout, 'zstd', None):
+                with self.assertRaisesRegex(ValueError, 'closing route kept'):
+                    codex_preview.verify_archive(route, path=db)
+                with closing(sqlite3.connect(db)) as connection, connection:
+                    connection.execute('UPDATE threads SET archived=1')
+                with self.assertRaisesRegex(ValueError, 'closing route kept'):
+                    codex_preview.verify_archive({**route, 'cwd': str(archived)}, path=db)
+                self.assertEqual(codex_preview.verify_archive(route, path=db),
+                                 {'verified': True, 'rollout_format': 'zstd', 'identity': 'filename'})
+                rollout.write_text('not a session_meta record\n', encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'closing route kept'):
+                    codex_preview.verify_archive(route, path=db)
+                rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': sid}}) + '\n',
+                                   encoding='utf-8')
+                self.assertEqual(codex_preview.verify_archive(route, path=db),
+                                 {'verified': True, 'rollout_format': 'jsonl', 'identity': 'session_meta'})

@@ -667,7 +667,8 @@ def close_participant(args):
                   'status': 'closed' if closed['route_removed'] else 'archive_verified',
                   'closed': True, 'session': closed['session'], 'close_id': closed['closing']}
         result.update({key: closed[key] for key in ('route_removed', 'correspondence_cleanup',
-                       'cleanup_error', 'route_error', 'operator_receipt', 'operator_error') if key in closed})
+                       'cleanup_error', 'route_error', 'operator_receipt', 'operator_error',
+                       'rollout_format', 'identity') if key in closed})
         return close_worktree(args, result, closed)
     route = registered_route(args)
     if args.expect_session and str(uuid.UUID(args.expect_session)) != route['session']:
@@ -800,21 +801,32 @@ def close_registered_participant(args, address, route):
                 reserved = find_self_archive_reservation(args, route)
                 if reserved is None:
                     raise
-                return reserved_self_archive_result(args, address, reserved)
+                return reserved_self_archive_result(args, address, reserved, reconciled=True)
             finished = self_archive_result(args, address, closed)
             if 'count' in finished:
                 observed = {row['id']: row for row in finished['results']}
                 for row in result['results']:
                     readback = observed.pop(row['id'], None)
                     if readback is not None:
+                        # Replace proof from the saved pass, including when it can no longer be verified.
+                        for key in ('reason', 'rollout_format', 'identity', 'verified'):
+                            row.pop(key, None)
                         if readback['method'] == 'saved_or_previously_archived':
                             saved_status = row['status']
-                            if not readback['archived']:
-                                row.update(saved_status=saved_status, **readback)
+                            row.update(readback)
+                            if readback['archived']:
+                                row['status'] = saved_status
+                            else:
+                                row['saved_status'] = saved_status
                             row['method'] = 'previously_archived' if saved_status == 'already_archived' else 'saved_archive'
                         else:
                             row.update(readback)
                 finished['results'] = [*result['results'][:-1], *observed.values(), result['results'][-1]]
+                return {**result, **finished}
+            if finished['archive_path'] == 'pending_self_archive':
+                # The preparation rows describe the saved pass, not current native readback.
+                result.pop('results', None)
+                result.pop('count', None)
                 return {**result, **finished}
             result['results'][-1].update(status='archived' if finished['archived'] else finished['status'],
                                          archived=finished['archived'], method=finished['archive_path'])
@@ -887,10 +899,13 @@ def queue_archive_refusal(result, error):
             **broker.wake_not_requested('No queue entry was accepted')}
 
 
-def reserved_self_archive_result(args, address, route):
+def reserved_self_archive_result(args, address, route, *, reconciled=False):
+    reason = 'self_archive_reply_unconfirmed' if reconciled else 'self_archive_already_reserved'
+    note = ('Codex self-archive reply was unconfirmed; found the matching reservation' if reconciled
+            else 'Codex self-archive is already reserved')
     return self_archive_result(args, address, {
         **route, 'archive_path': 'pending_self_archive', 'route_removed': False,
-        'note': 'Codex self-archive is already reserved',
+        'note': note, 'reason': reason, **broker.self_archive_fields(None),
         **broker.wake_not_requested('Self-archive is already reserved'),
     })
 
@@ -908,12 +923,19 @@ def self_archive_result(args, address, closed):
                    'retro_error', 'notification', 'reason', 'wake_requested', 'wake_reason',
                    'descendant', 'descendant_state', 'readback', 'root_archived', 'count', 'results') if key in closed})
     if path == 'pending_self_archive':
+        if not result.get('reason'):
+            # A CLI may still be talking to an older broker.
+            result['reason'] = 'archive_unverified' if 'results' in result else 'archive_readback_unavailable'
+        if 'results' not in result:
+            result.update(broker.self_archive_fields(None))
         command = [sys.executable, str(Path(__file__).absolute()), '--socket',
                    str(Path(args.socket).expanduser().absolute()), 'close', address['name'],
                    '--project', address['project'], '--finish', result['close_id'],
                    '--expect-session', result['session']]
         if args.remove_worktree:
             command.append('--remove-worktree')
+            if args.landed_in is not None:
+                command.extend(('--landed-in', args.landed_in))
         result['finish_command'] = shlex.join(command)
     if 'retro_message' in closed:
         push_retro_notification(args, result, closed['retro_message'])

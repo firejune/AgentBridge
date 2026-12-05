@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 
+import codex_rollout
 import sessions
 
 # The saved-config read starts a CLI app-server. Two seconds was not enough on a loaded
@@ -141,16 +142,10 @@ def verify_archive(route, *, path=None):
             raise ValueError('workspace differs')
         if not archived or not isinstance(rollout_path, str):
             raise ValueError('archive not recorded')
-        rollout = Path(rollout_path)
-        home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve()
-        info = rollout.lstat()
-        if (not rollout.is_absolute() or rollout.resolve().parent != home / 'archived_sessions'
-                or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_size == 0):
+        proof = codex_rollout.archive_proof(rollout_path, str(uuid.UUID(route['session'])))
+        if not proof['verified']:
             raise ValueError('archive rollout unavailable')
-        with rollout.open('rb') as source:
-            if not source.read(1):
-                raise ValueError('archive rollout is empty')
+        return proof
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, TimeoutExpired):
         # Native errors may contain local paths or app-server diagnostics.
         raise ValueError('Native Codex archive could not be verified; closing route kept') from None

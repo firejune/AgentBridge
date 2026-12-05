@@ -322,7 +322,8 @@ class CloseCodexTests(unittest.TestCase):
         self.archive = self.home / 'archived_sessions' / self.rollout.name
         self.rollout.parent.mkdir()
         self.archive.parent.mkdir()
-        self.rollout.write_text('test transcript', encoding='utf-8')
+        self.transcript = json.dumps({'type': 'session_meta', 'payload': {'id': self.sid}}) + '\n'
+        self.rollout.write_text(self.transcript, encoding='utf-8')
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, archived INTEGER, rollout_path TEXT, '
                        "title TEXT DEFAULT 'fixture', updated_at INTEGER DEFAULT 1, archived_at INTEGER)")
@@ -395,8 +396,11 @@ class CloseCodexTests(unittest.TestCase):
 
     def add_descendant(self):
         sid = str(uuid.uuid4())
+        rollout = self.rollout.with_name(f'{sid}.jsonl')
+        rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': sid}}) + '\n', encoding='utf-8')
         with closing(sqlite3.connect(self.db)) as db, db:
-            db.execute('INSERT INTO threads (id, cwd, archived) VALUES (?, ?, 0)', (sid, str(self.cwd)))
+            db.execute('INSERT INTO threads (id, cwd, archived, rollout_path) VALUES (?, ?, 0, ?)',
+                       (sid, str(self.cwd), str(rollout)))
             db.execute('INSERT INTO thread_spawn_edges VALUES (?, ?)', (self.sid, sid))
         return sid
 
@@ -410,13 +414,15 @@ class CloseCodexTests(unittest.TestCase):
             db.execute('DELETE FROM threads WHERE id=?', (sid,))
 
     def saved_archive(self, method, params):
-        # A native archive: the bit, and for the route's thread the rollout moved to archived_sessions.
+        # A native archive: move the exact rollout and set the bit for that thread.
         self.assertEqual(method, 'thread/archive')
-        if params['threadId'] == self.sid:
-            self.rollout.rename(self.archive)
-            self.record_archive(self.archive)
+        sid = params['threadId']
+        rollout = self.rollout.with_name(f'{sid}.jsonl')
+        archived = self.archive.with_name(rollout.name)
+        rollout.rename(archived)
         with closing(sqlite3.connect(self.db)) as db, db:
-            db.execute('UPDATE threads SET archived=1, archived_at=2 WHERE id=?', (params['threadId'],))
+            db.execute('UPDATE threads SET archived=1, archived_at=2, rollout_path=? WHERE id=?',
+                       (str(archived), sid))
         return {}
 
     def direct_archive(self, behavior, *flags):
@@ -464,10 +470,26 @@ class CloseCodexTests(unittest.TestCase):
             self.assertEqual(self.close('--archive')[0], 1)
             direct.assert_not_called()
         self.rollout.rename(self.archive)
+        self.archive.write_text('not session metadata\n', encoding='utf-8')
+        self.assertEqual(self.close(*finish, self.sid)[0], 1)
+        self.assertEqual(self.server.call('routes', project='p')[0]['closing'], prepared['close_id'])
+        self.archive.write_text(self.transcript, encoding='utf-8')
         code, result = self.close(*finish, self.sid)
         self.assertEqual((code, result['closed'], result['archived'], result['route_removed']), (0, True, True, True))
+        self.assertEqual((result['rollout_format'], result['identity']), ('jsonl', 'session_meta'))
         self.assertEqual(self.server.call('routes', project='p'), [])
-        self.assertEqual(self.archive.read_text(encoding='utf-8'), 'test transcript')
+        self.assertEqual(self.archive.read_text(encoding='utf-8'), self.transcript)
+
+    def test_close_finish_forwards_filename_proof_from_broker(self):
+        close_id = str(uuid.uuid4())
+        closed = {'session': self.sid, 'closing': close_id, 'route_removed': True,
+                  'rollout_format': 'zstd', 'identity': 'filename'}
+        with mock.patch.object(bridge.broker, 'request', return_value=closed) as request:
+            code, result = self.close('--finish', close_id, '--expect-session', self.sid)
+        self.assertEqual((code, result['archived'], result['rollout_format'], result['identity']),
+                         (0, True, 'zstd', 'filename'))
+        self.assertEqual(request.call_args.args[1]['op'], 'close-finish')
+        request.assert_called_once()
 
     def test_close_refuses_alias_channel_and_unfinished_delivery(self):
         self.register('alias')
@@ -889,7 +911,7 @@ class CloseCodexTests(unittest.TestCase):
         self.assertEqual(self.server.call('ping')['messages'], 0)
         self.assertEqual(self.server.call('routes', project='p'), [])
         self.assertFalse(self.archive.exists())
-        self.assertEqual(self.rollout.read_text(encoding='utf-8'), 'test transcript')
+        self.assertEqual(self.rollout.read_text(encoding='utf-8'), self.transcript)
         with closing(sqlite3.connect(self.db)) as db:
             row = db.execute('SELECT archived, rollout_path FROM threads WHERE id=?', (self.sid,)).fetchone()
         self.assertEqual(row, (0, str(self.rollout)))
@@ -1083,7 +1105,8 @@ class CloseCommandTests(unittest.TestCase):
             archived_rollout = Path(cwd) / 'archived_sessions' / rollout.name
             rollout.parent.mkdir()
             archived_rollout.parent.mkdir()
-            rollout.write_text('transcript', encoding='utf-8')
+            rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': codex_sid}}) + '\n',
+                               encoding='utf-8')
             with closing(sqlite3.connect(state_db)) as conn, conn:
                 conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, archived INTEGER NOT NULL DEFAULT 0, archived_at INTEGER, title TEXT, updated_at INTEGER, rollout_path TEXT)")
                 conn.execute("INSERT INTO threads VALUES (?, ?, 0, NULL, 'fixture', 1, ?)", (codex_sid, cwd, str(rollout)))

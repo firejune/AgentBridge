@@ -51,7 +51,8 @@ class CodexArchiveTests(unittest.TestCase):
     def add(self, n, *, parent=None, cwd=None, age=1, bit=0):
         sid = str(uuid.UUID(int=n))
         rollout = (self.archived if bit else self.sessions) / f'{sid}.jsonl'
-        rollout.write_text('transcript', encoding='utf-8')
+        rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': sid}}) + '\n',
+                           encoding='utf-8')
         self.execute('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)',
                      (sid, f'title {n}', str(cwd or self.cwd), age, bit, 2 if bit else None, str(rollout)))
         if parent:
@@ -71,6 +72,12 @@ class CodexArchiveTests(unittest.TestCase):
     def set_bit_only(self, sid):
         # What Agent Bridge used to write from outside: the bit without a native archive (#212).
         self.execute('UPDATE threads SET archived=1, archived_at=2 WHERE id=?', (sid,))
+
+    def replace_with_compressed(self, sid):
+        (self.archived / f'{sid}.jsonl').unlink()
+        canonical = self.archived / f'rollout-2026-01-01T00-00-00-{sid}.jsonl'
+        canonical.with_suffix('.jsonl.zst').write_bytes(archive.codex_rollout.ZSTD_MAGIC)
+        self.execute('UPDATE threads SET rollout_path=? WHERE id=?', (str(canonical), sid))
 
     def rpc(self, method, params):
         sid = params['threadId']
@@ -303,8 +310,101 @@ class CodexArchiveTests(unittest.TestCase):
                                  (False, False, True))
                 self.assertEqual((result['results'][-1]['status'], result['results'][-1]['reason']),
                                  ('not_archived', 'rollout_not_archived'))
+                self.assertEqual(result['results'][-1]['proof_reason'], 'rollout_location_differs')
+                self.assertEqual(self.calls, [] if preset else [('thread/archive', sid)])
                 self.assertTrue((self.sessions / f'{sid}.jsonl').is_file())
                 self.register()
+
+    def test_sweep_requires_proof_for_a_bit_set_before_or_during_apply(self):
+        for preset, n in ((True, 20), (False, 21)):
+            with self.subTest(preset=preset):
+                root = self.add(n)
+                manifest = self.plan()
+                self.calls.clear()
+                if preset:
+                    self.set_bit_only(root)
+                self.behavior = lambda method, sid: self.set_bit_only(sid)
+                result = self.apply(manifest)
+                row, = result['results']
+                self.assertEqual((result['complete'], result['count'], row['status']), (False, 0, 'not_archived'))
+                self.assertEqual((row['archived'], row['proof_reason']), (False, 'rollout_location_differs'))
+                self.assertNotIn('undo', row)
+                self.assertEqual(self.calls, [] if preset else [('thread/archive', root)])
+
+    def test_sweep_refuses_missing_descendant_proof_without_archiving_parent(self):
+        root = self.add(1)
+        child = self.add(2, parent=root, bit=1)
+        (self.archived / f'{child}.jsonl').unlink()
+        result = self.apply(self.plan())
+        row, = result['results']
+        self.assertEqual((result['complete'], result['count'], row['id'], row['proof_reason']),
+                         (False, 0, child, 'rollout_missing'))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.bits(root, child), [0, 1])
+
+    def test_sweep_and_direct_close_accept_exact_compressed_proof(self):
+        with patch.object(archive.codex_rollout, 'zstd', None):
+            swept = self.add(1)
+            manifest = self.plan()
+            self.set_bit('thread/archive', swept)
+            self.replace_with_compressed(swept)
+            result = self.apply(manifest)
+            row, = result['results']
+            self.assertTrue(result['complete'])
+            self.assertEqual((row['status'], row['rollout_format'], row['identity']),
+                             ('already_archived', 'zstd', 'filename'))
+            self.assertEqual(self.calls, [])
+
+            closed = self.add(2)
+            route = self.route(closed)
+            self.register(route)
+
+            def native(method, sid):
+                self.set_bit(method, sid)
+                self.replace_with_compressed(sid)
+
+            self.behavior = native
+            result = archive.close(route, self.routes, 1)
+            row, = result['results']
+            self.assertTrue(result['closed'])
+            self.assertEqual((row['status'], row['rollout_format'], row['identity']),
+                             ('archived', 'zstd', 'filename'))
+            self.assertEqual(self.calls, [('thread/archive', closed)])
+            with patch.object(archive, 'sweep_store', return_value=self.db):
+                for preference in (True, 'self_archive'):
+                    result = archive.close(route, self.routes, 1, prefer_native=lambda: preference)
+                    self.assertTrue(result['closed'])
+                    self.assertEqual(result['results'][0]['status'], 'already_archived')
+                    self.assertNotIn('native_scope', result)
+            self.assertEqual(self.calls, [('thread/archive', closed)])
+
+    def test_self_archive_legacy_report_preserves_strict_membership(self):
+        root = self.add(1, bit=1)
+        child = self.add(2, parent=root, bit=1)
+        missing = self.add(3, parent=root, bit=1)
+        active = self.add(4, parent=root)
+        self.replace_with_compressed(root)
+        (self.archived / f'{child}.jsonl').write_text(
+            json.dumps({'type': 'session_meta', 'payload': {'id': active}}) + '\n', encoding='utf-8')
+        (self.archived / f'{missing}.jsonl').unlink()
+        route = {**self.route(root), 'closing_native_scope': archive.native_handoff_digest(
+            self.db, {child, missing, active})}
+        before = self.db.read_bytes()
+        with patch.object(archive, 'sweep_store', return_value=self.db), \
+                patch.object(archive.codex_rollout, 'zstd', None):
+            result = archive.self_archive_readback(route)
+            self.assertEqual((result['root_archived'], result['count']), (True, 1))
+            self.assertEqual([(row['id'], row['status'], row.get('reason')) for row in result['results']],
+                             [(child, 'archive_unverified', 'rollout_identity_differs'),
+                              (missing, 'archive_unverified', 'rollout_missing'),
+                              (active, 'not_archived', 'archive_bit_unset'), (root, 'archived', None)])
+            self.assertEqual({key: result['results'][-1][key] for key in ('rollout_format', 'identity')},
+                             {'rollout_format': 'zstd', 'identity': 'filename'})
+            self.assertEqual(self.db.read_bytes(), before)
+            self.native.assert_not_called()
+            self.add(5, parent=root, bit=1)
+            with self.assertRaisesRegex(ValueError, 'subtree or saved profile changed'):
+                archive.self_archive_readback(route)
 
     def test_close_refuses_alias_and_protected_descendant(self):
         root = self.add(1)

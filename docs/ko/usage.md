@@ -435,13 +435,15 @@ python3 "$bridge_cli" archive-sweep --apply --manifest archive-manifest.json
 
 종료 예약과 큐 제출에는 계속 검토한 하위 트리가 정확히 일치해야 한다. 검토 목록이 저장된 대기 중 종료에서 `close --finish`는 기존 검토 구성원과 다이제스트를 보존한다. 라우트를 제거하려면 루트와 나중에 추가된 스레드를 포함한 모든 하위 스레드의 네이티브 보관 비트와 `archived_sessions`의 rollout을 확인해야 한다. 늦게 추가된 스레드의 보관이 이미 확인되면 재확인만으로 종료할 수 있다. 보관이 확인된 늦은 하위 스레드는 추가 결과 행에 `method: late_native_readback`으로 표시된다. 늦게 추가된 스레드가 보관되지 않았으면 finish는 `reason: late_descendant_not_archived`를 반환하고, `descendant`에 해당 스레드를, `finish_command`에 같은 종료 명령을 표시한다. Desktop에서 해당 스레드를 직접 보관한 뒤 출력된 명령을 다시 실행한다. 등록된 라우트나 활성 채널이 스레드를 보호하면 finish는 `reason: native_close_subtree_protected`를 반환하고 예약을 유지한다. 보호된 스레드는 그대로 둔다. 검토 목록이 없는 이전 예약에는 기존 전체 집합의 다이제스트가 계속 적용되므로 집합이 바뀌면 finish를 완료할 수 없다.
 
+Codex 종료는 스레드의 보관 비트와 `archived_sessions` 아래에 연결된 정확한 rollout을 읽기 전용으로 확인한다. Zstandard rollout은 Python의 선택 모듈 `compression.zstd`를 사용할 수 있으면 압축을 풀어 `session_meta`의 UUID를 대조한다. 모듈이 없으면 정확한 rollout 파일명의 UUID와 Zstandard 매직 바이트로 보관 대상의 식별만 확인한다. Zstandard 보관 판정은 `rollout_format: zstd`와 식별 근거(`filename` 또는 `session_meta`)를 표시한다. 스레드별 보관 판정이 제공되면 `results`에서 확인되지 않은 행마다 `reason`이 표시된다. 명령, 옵션, 종료 코드는 그대로다. 일반 JSONL은 첫 `session_meta` 레코드의 UUID를 대조한다. Zstandard 디코더를 사용할 수 있는 환경에서 `session_meta`를 읽을 수 없거나 UUID가 다르면 보관을 확인하지 못한 것으로 처리한다. `session-usage` 등 대화 기록을 읽는 기능은 레코드를 디코딩해야 한다. 보관 판정은 Codex 상태에 쓰지 않으며 의존성을 추가하지 않는다. Python은 3.14에서 이 선택 모듈을 추가했다. [Python `compression.zstd` 문서](https://docs.python.org/3/library/compression.zstd.html).
+
 최종 확인 뒤에 들어온 새 워커 입력, 이미 전달됐지만 1초 대기 뒤에야 턴 시작이 디스크에 기록되는 작업, 그 밖에 Desktop의 루트 보관과 맞물리는 타이밍으로 워커 작업이 중단될 수 있으며, 이는 감수하는 잔여 위험이다.
 
 종료 결과와 브로커의 `close_archive` 이벤트는 검증이 끝나면 `archive_path: "self_archive"`를 표시하며, 큐 접수가 확인된 루트 항목이 보관을 미룬 하위 스레드까지 보관한 경우에는 `archive_path: "root_cascade"`를 표시한다. 제출 전에 큐를 사용할 수 없으면 이유와 함께 `not_archived`를 반환하고 예약을 풀어 라우트를 유지한다. `reason`에는 큐 CLI를 실행하지 못했다는 등 정해진 거절 사유가 표시될 수 있다. 보관 비트가 이미 설정돼 있어도 네이티브 보관 rollout까지 확인해야 완료로 처리한다. 브로커 소유자의 `policy.json`에 `"codex_self_archive": false`를 설정하면 직접 네이티브 보관을 사용한다.
 
 자기 보관 큐 접수가 확인되면 브로커는 예약에 접수 확인을 기록하고, 큐 깨우기 사전 검사를 통과하면 해당 스레드를 한 번 깨우도록 요청한다. 깨우기에는 별도의 30초 한도가 있다(`codex_wake_open.py`의 `QUEUED_WAKE_TIMEOUT`). URL 열기에 성공하면 `wake_requested: true`를, 그 외에는 `wake_requested: false`와 `wake_reason`을 반환한다.
 
-Codex 직접 자기 보관에서 큐 접수가 불확실하거나 제한 시간 안에 보관을 확인하지 못하면 종료 코드 1과 함께 `pending_self_archive` 및 해당 예약의 `close_id`를 반환한다. 이미 예약된 종료도 같은 상태와 예약을 반환한다. JSON 결과에는 같은 CLI, 브로커 소켓, 라우트, 프로젝트, 종료 ID, 예상 세션 UUID를 사용하는 셸 인용 처리된 `finish_command` 문자열 하나가 들어 있다. 호출자가 요청한 경우 `--remove-worktree`도 포함된다. `close --archive`를 다시 실행하면 기존 예약만 보고하며 큐에 다시 넣거나 스레드를 깨우지 않는다. 반환된 명령으로 종료를 마무리한다. 아직 대기 중이면 `--finish`의 JSON 결과에도 명령이 다시 표시된다. 확정적으로 거부되어 예약이 해제되면 `finish_command`는 생략한다. 브로커가 재시작해도 라우트는 종료 중으로 유지된다.
+Codex 직접 자기 보관에서 큐 접수가 불확실하거나 제한 시간 안에 보관을 확인하지 못하면 종료 코드 1과 함께 `pending_self_archive` 및 해당 예약의 `close_id`를 반환한다. 이 결과의 최상위 `reason`에는 항상 값이 들어 있다. 이미 예약된 종료도 같은 상태와 예약을 반환한다. JSON 결과에는 같은 CLI, 브로커 소켓, 라우트, 프로젝트, 종료 ID, 예상 세션 UUID를 사용하는 셸 인용 처리된 `finish_command` 문자열 하나가 들어 있다. 호출자가 요청한 경우 `--remove-worktree`도 포함된다. `close --archive`를 다시 실행하면 기존 예약만 보고하며 큐에 다시 넣거나 스레드를 깨우지 않는다. 반환된 명령으로 종료를 마무리한다. 아직 대기 중이면 `--finish`의 JSON 결과에도 명령이 다시 표시된다. 확정적으로 거부되어 예약이 해제되면 `finish_command`는 생략한다. 브로커가 재시작해도 라우트는 종료 중으로 유지된다.
 
 `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`로 네이티브 보관 상태를 확인하고 라우트를 정리한다. 보관이 아직 확인되지 않았고 예약에 큐 접수 확인이 기록되어 있으면, 같은 시간 한도로 깨우기를 한 번 요청한 뒤 보관을 다시 확인한다. 이미 보관이 확인됐거나, 큐 접수가 불확실하거나, 이전 예약에 접수 확인 기록이 없으면 `wake_requested: false`와 `wake_reason`을 반환한다. 보관을 확인한 뒤 대기 중인 회고를 기록한다.
 
@@ -547,6 +549,15 @@ python3 -m unittest discover -s tests -v
 라우트와 브로커 없이 동작한다. 턴·네트워크 요청을 시작하거나 provider 파일을 쓰지 않는다.
 Codex는 기존 세션 조회 인터페이스의 offline record 모드로 `CODEX_HOME`(기본 Codex 홈 포함)의
 현재·보관 rollout에서 정확한 ID를 찾는다. 없거나 여러 개이거나 읽을 수 없는 기록은 경로와 함께 실패한다.
+
+정확히 일치하는 일반 JSONL이 우선이다. 없으면 `archived_sessions` 바로 아래에서
+일치하는 `rollout-…-UUID.jsonl.zst` 한 개를 찾는다. 파일은 현재 사용자 소유의
+일반 파일이어야 하며 심볼릭 링크나 그룹·기타 사용자 쓰기 권한이 있으면 거부한다.
+선택한 형식에서 여러 파일이 일치하면 거부한다. Python의 선택 모듈
+`compression.zstd`로 레코드를 읽고 압축을 푼 `session_meta`의 UUID를 대조한다.
+대상 기록에 필요한 모듈이 없으면 `rollout_zstd_decoder_unavailable`로 종료한다.
+포크 부모 기록에만 디코더가 필요하고 모듈이 없으면 토큰 필드는 기존 기준선 미확인
+설명과 함께 null로 남는다.
 
 JSON 필드는 `provider`, `id`, `model`, `input_tokens`(캐시 포함), `cached_input_tokens`,
 `cache_write_tokens`, `output_tokens`, `first_ts`, `last_ts`, `wall_seconds`,
