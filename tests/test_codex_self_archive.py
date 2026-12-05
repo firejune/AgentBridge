@@ -179,13 +179,15 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state.endpoints[('p', 'target')], route)
         return {'close_id': route['closing']}
 
-    def assert_finish_command(self, result, *, socket=None, remove_worktree=False):
+    def assert_finish_command(self, result, *, socket=None, remove_worktree=False, landed_in=None):
         socket = socket or self.cwd.parent / 'fixture.sock'
         argv = [sys.executable, str(Path(bridge.__file__).absolute()), '--socket', str(socket),
                 'close', 'target', '--project', 'p', '--finish', result['close_id'],
                 '--expect-session', self.sid]
         if remove_worktree:
             argv.append('--remove-worktree')
+        if landed_in is not None:
+            argv.extend(('--landed-in', landed_in))
         self.assertEqual(result['finish_command'], shlex.join(argv))
         self.assertEqual(shlex.split(result['finish_command']), argv)
         return argv[2:]
@@ -283,6 +285,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((code, pending['archive_path'], pending['root_archived'], pending['count']),
                          (1, 'pending_self_archive', True, 2))
         self.assertFalse(pending['route_removed'])
+        self.assertEqual(pending['reason'], 'archive_bit_unset')
         data = json.loads(self.store.path.read_text())
         reservation = next(row for row in data['endpoints'] if row['name'] == 'target')
         self.assertEqual(data['version'], 6)
@@ -292,6 +295,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.archive_cascade_child(child, move=False)
         code, pending = await self.cascade_finish(pending, timeout=.15)
         self.assertEqual((code, pending['count'], pending['route_removed']), (1, 2, False))
+        self.assertEqual(pending['reason'], 'rollout_location_differs')
         self.assertFalse(pending['wake_requested'])
         self.assert_finish_command(pending)
         self.archive_cascade_child(child)
@@ -320,8 +324,9 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
                          (0, 'root_cascade', True, 3))
         rows = {row['id']: row for row in result['results']}
         self.assertEqual(rows[reviewed[0]]['method'], 'root_cascade')
-        self.assertEqual(rows[late], {'id': late, 'archived': True, 'method': 'late_native_readback',
-                                      'status': 'archived'})
+        self.assertEqual({key: rows[late][key] for key in ('id', 'archived', 'method', 'status', 'rollout_format', 'identity')},
+                         {'id': late, 'archived': True, 'method': 'late_native_readback',
+                          'status': 'archived', 'rollout_format': 'jsonl', 'identity': 'session_meta'})
         self.opener.assert_not_called()
         self.enqueue.assert_not_called()
 
@@ -367,9 +372,11 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
                 code, result = await self.cascade_finish(reservation, timeout=.15)
                 self.assertEqual((code, result['route_removed'], result['root_archived'], result['count']),
                                  (1, False, True, 1))
-                self.assertEqual(result['results'][0], {'id': late[0], 'archived': False,
-                                                       'method': 'late_native_readback',
-                                                       'status': 'archive_unverified'})
+                row = result['results'][0]
+                self.assertEqual((row['id'], row['archived'], row['method'], row['status']),
+                                 (late[0], False, 'late_native_readback', 'archive_unverified'))
+                self.assertEqual(result['reason'], row['reason'])
+                self.assertNotEqual(row['reason'], 'archive_bit_unset')
                 self.assertNotIn('descendant', result)
                 self.assert_finish_command(result)
                 self.assertEqual(self.store.path.read_bytes(), routing)
@@ -391,6 +398,9 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
                         db.execute('INSERT INTO thread_spawn_edges VALUES (?, ?)', (parent, reviewed))
                 code, result = await self.cascade_finish(reservation, timeout=.15)
                 self.assertEqual((code, result['route_removed'], result['readback']), (1, False, 'unavailable'))
+                self.assertEqual(result['reason'], 'archive_readback_unavailable')
+                self.assertIsNone(result['root_archived'])
+                self.assert_finish_command(result)
                 self.assertEqual(self.store.path.read_bytes(), routing)
         self.opener.assert_not_called()
         self.enqueue.assert_not_called()
@@ -468,24 +478,83 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['results'][1]['method'], 'late_native_readback')
         self.assert_only_root_entry()
 
+    async def test_initial_close_keeps_mixed_proof_fields_from_worker_report(self):
+        self.configure_cascade()
+        previous, _ = self.add_cascade_child(archived=True)
+        rows = [
+            {'id': previous, 'archived': True, 'method': 'saved_or_previously_archived',
+             'status': 'archived', 'rollout_format': 'jsonl', 'identity': 'session_meta'},
+            {'id': self.sid, 'archived': True, 'method': 'self_archive',
+             'status': 'archived', 'rollout_format': 'zstd', 'identity': 'filename'},
+        ]
+        self.wake_archiving()
+        with mock.patch.object(codex_archive, 'self_archive_readback',
+                               return_value={'root_archived': True, 'count': 2, 'results': rows}):
+            code, result = await self.cascade_close()
+        self.assertEqual((code, result['archive_path'], result['count'], result['route_removed']),
+                         (0, 'self_archive', 2, True))
+        self.assertEqual([(row['id'], row['method'], row['archived'], row['rollout_format'], row['identity'])
+                          for row in result['results']],
+                         [(previous, 'previously_archived', True, 'jsonl', 'session_meta'),
+                          (self.sid, 'self_archive', True, 'zstd', 'filename')])
+        self.assert_only_root_entry()
+
+    async def test_initial_pending_without_proof_is_redacted_and_does_not_count_preparation_rows(self):
+        self.configure_cascade()
+        self.add_cascade_child(archived=True)
+        private = '/private/fixture/rollout.jsonl'
+        with mock.patch.object(codex_archive, 'self_archive_readback', side_effect=OSError(private)):
+            code, result = await self.cascade_close(timeout=.15)
+        self.assertEqual((code, result['archive_path'], result['reason'], result['readback'],
+                          result['root_archived'], result['route_removed']),
+                         (1, 'pending_self_archive', 'archive_readback_unavailable', 'unavailable', None, False))
+        self.assertNotIn(private, json.dumps(result))
+        self.assertNotIn('results', result)
+        self.assertNotIn('count', result)
+        self.assert_finish_command(result)
+        event = [event for event in self.state.events if event['type'] == 'close_archive'][-1]
+        self.assertEqual(event['reason'], result['reason'])
+        self.assertNotIn(private, json.dumps(event))
+        self.assertIn(self.mid, self.state.messages)
+        self.assert_only_root_entry()
+
+    async def test_finish_readback_timeout_has_exact_pending_diagnostics_without_wake(self):
+        self.configure_cascade()
+        reservation = await self.restore_reviewed_reservation()
+        with mock.patch.object(codex_archive, 'self_archive_readback',
+                               side_effect=asyncio.TimeoutError('/private/fixture/rollout.jsonl')):
+            code, result = await self.cascade_finish(reservation, timeout=.15)
+        self.assertEqual((code, result['archive_path'], result['reason'], result['readback'],
+                          result['root_archived'], result['route_removed'], result['wake_requested']),
+                         (1, 'pending_self_archive', 'archive_readback_timeout', 'unavailable', None, False, False))
+        self.assertNotIn('/private/fixture', json.dumps(result))
+        self.assertNotIn('results', result)
+        self.assert_finish_command(result)
+        self.opener.assert_not_called()
+        self.enqueue.assert_not_called()
+
     async def test_cli_unresponsive_close_and_existing_reservation_share_exact_finish_command(self):
         self.configure_cascade()
         socket = self.cwd.parent / "owner's broker; fixture.sock"
         # No archive occurs when the queue is accepted and the requested wake returns.
         with mock.patch.object(bridge.wt, 'remove_closed', return_value={'removed': True}) as remove:
-            code, pending = await self.cascade_close('--remove-worktree', socket=socket, timeout=.15)
+            code, pending = await self.cascade_close('--remove-worktree', '--landed-in', '#308',
+                                                     socket=socket, timeout=.15)
             self.assertEqual((code, pending['status'], pending['archive_path']),
                              (1, 'pending_self_archive', 'pending_self_archive'))
             self.assertFalse(pending['archived'])
             self.assertFalse(pending['closed'])
             self.assertFalse(pending['route_removed'])
-            argv = self.assert_finish_command(pending, socket=socket, remove_worktree=True)
+            self.assertEqual(pending['reason'], 'archive_bit_unset')
+            argv = self.assert_finish_command(pending, socket=socket, remove_worktree=True, landed_in='#308')
             self.state = broker.State(store=self.store)
             self.request.reset_mock()
-            code, already = await self.cascade_close('--remove-worktree', socket=socket)
+            code, already = await self.cascade_close('--remove-worktree', '--landed-in', '#308', socket=socket)
             self.assertEqual((code, already['status'], already['close_id']),
                              (1, 'pending_self_archive', pending['close_id']))
             self.assertEqual(already['note'], 'Codex self-archive is already reserved')
+            self.assertEqual(already['reason'], 'self_archive_already_reserved')
+            self.assertEqual((already['readback'], already['root_archived']), ('unavailable', None))
             self.assertEqual(already['finish_command'], pending['finish_command'])
             self.assertEqual([call.args[1]['op'] for call in self.request.call_args_list], ['routes'])
             remove.assert_not_called()
@@ -495,7 +564,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((code, result['archived'], result['route_removed']), (0, True, True))
             self.assertNotIn('finish_command', result)
             self.assertEqual(self.request.call_args.args[0], str(socket))
-            remove.assert_called_once_with(str(self.cwd), 'codex', self.sid, landed_in=None)
+            remove.assert_called_once_with(str(self.cwd), 'codex', self.sid, landed_in='#308')
         self.assert_only_root_entry()
 
     async def test_cli_reservation_race_reads_matching_route_without_resubmitting(self):
@@ -513,6 +582,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         code, result = await self.cascade_close()
         self.assertEqual((code, result['status'], result['close_id']),
                          (1, 'pending_self_archive', competing[0]['closing']))
+        self.assertEqual(result['reason'], 'self_archive_reply_unconfirmed')
         self.assert_finish_command(result)
         self.assertFalse(result['wake_requested'])  # This invocation did not wake the thread.
         self.assertEqual([call.args[1]['op'] for call in self.request.call_args_list],
@@ -557,6 +627,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         reservation = self.state.endpoints[('p', 'target')]
         self.assertEqual((code, result['status'], result['close_id']),
                          (1, 'pending_self_archive', reservation['closing']))
+        self.assertEqual(result['reason'], 'self_archive_reply_unconfirmed')
         self.assert_finish_command(result)
         self.assertFalse(result['wake_requested'])
         self.assertEqual([call.args[1]['op'] for call in self.request.call_args_list],
@@ -592,6 +663,9 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.store, 'save', side_effect=fail_confirmation):
             code, pending = await self.cascade_close()
         self.assertEqual((code, pending['archive_path']), (1, 'pending_self_archive'))
+        self.assertEqual(pending['reason'], 'queue_acceptance_uncertain')
+        self.assertEqual((pending['readback'], pending['root_archived']), ('unavailable', None))
+        self.assert_finish_command(pending)
         self.state = broker.State(store=self.store)
         self.assertEqual(self.state.endpoints[('p', 'target')]['closing'], pending['close_id'])
         self.record_native_archive()
@@ -757,6 +831,8 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         result = await broker.finish_close(self.state, {**self.finish_args(reservation), 'timeout': .15})
 
         self.assertEqual((result['archive_path'], result['route_removed']), ('pending_self_archive', False))
+        self.assertEqual(result['reason'], 'archive_readback_unavailable')
+        self.assertEqual((result['readback'], result['root_archived']), ('unavailable', None))
         self.assertEqual(self.state.endpoints[('p', 'target')], reservation)
         self.assertIn(self.mid, self.state.messages)
         self.enqueue.assert_not_called()
@@ -770,12 +846,37 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         pending = await broker.start_self_archive(
             self.state, {**self.args, 'native_scope': scope, 'timeout': .15})
         self.assertEqual(pending['archive_path'], 'pending_self_archive')
+        self.assertEqual((pending['root_archived'], pending['count']), (True, 1))
+        child_row, root_row = pending['results']
+        self.assertEqual((child_row['id'], child_row['archived'], child_row['reason']),
+                         (child, False, pending['reason']))
+        self.assertIsInstance(pending['reason'], str)
+        self.assertTrue(pending['reason'])
+        self.assertEqual((root_row['rollout_format'], root_row['identity']), ('jsonl', 'session_meta'))
         self.assertEqual(json.loads(self.store.path.read_text())['version'], 5)
         self.state = broker.State(store=self.store)
         self.write_rollout(path, child)
         closed = await broker.finish_close(self.state, self.finish_args(pending))
         self.assertEqual((closed['archive_path'], closed['route_removed']), ('self_archive', True))
         self.assert_only_root_entry()
+
+    async def test_legacy_commit_rechecks_route_protection_under_reservation(self):
+        child, _ = self.add_cascade_child(archived=True)
+        _, scope = codex_archive.native_handoff_scope(self.route)
+        reservation = self.state.prepare_close({**self.args, 'native_scope': scope}, self_archive=True)['route']
+        self.record_native_archive()
+        self.state.action({'op': 'register', 'project': 'p', 'name': 'worker', 'transport': 'codex',
+                           'cwd': str(self.cwd), 'session': child})
+        check = self.state.check_native_close
+        with mock.patch.object(self.state, 'check_native_close', wraps=check) as commit_check:
+            result = await broker.finish_close(self.state, self.finish_args(reservation))
+        commit_check.assert_called_once_with(reservation, scope)
+        self.assertEqual((result['archive_path'], result['reason'], result['count'], result['route_removed']),
+                         ('pending_self_archive', 'native_close_subtree_protected', 2, False))
+        self.assertEqual(self.state.endpoints[('p', 'target')], reservation)
+        self.assertIn(self.mid, self.state.messages)
+        self.opener.assert_not_called()
+        self.enqueue.assert_not_called()
 
     def read_bundled_queue_help(self, argv, timeout):
         self.assertEqual(argv, [str(codex_queue.CLI), 'queue', '--help'])
@@ -938,6 +1039,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             self.enqueue.side_effect = submit
             result = await broker.start_self_archive(self.state, self.args)
         self.assertEqual(result['archive_path'], 'pending_self_archive')
+        self.assertEqual(result['reason'], 'archive_readback_timeout')
         self.assertIs(result['wake_requested'], True)
         self.opener.assert_called_once()
         self.assertEqual(self.opener.call_args.args[0], self.sid)
@@ -999,6 +1101,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['route_removed'])
         self.assertEqual(self.archive_events(), [
             ('pending_self_archive', 'Codex self-archive is not yet verified; verify with --finish')])
+        self.assertEqual(result['reason'], 'archive_bit_unset')
         self.assertEqual(self.state.messages[self.mid]['state'], 'done')
         self.assertFalse(Path(retro['store']).exists())
         self.assertEqual(set(self.state.messages), {self.mid})
@@ -1022,6 +1125,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             calls.attach_mock(readback, 'verify')
             unverified = await broker.finish_close(restored, {**self.finish_args(result), 'timeout': 0.1})
         self.assertEqual(unverified['archive_path'], 'pending_self_archive')
+        self.assertEqual(unverified['reason'], 'rollout_location_differs')
         self.assertIs(unverified['wake_requested'], True)
         self.assertEqual([call[0] for call in calls.mock_calls[:3]], ['verify', 'wake', 'verify'])
         self.assertFalse(Path(retro['store']).exists())
@@ -1047,6 +1151,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['archive_path'], 'pending_self_archive')
         self.assertEqual(self.archive_events(), [
             ('pending_self_archive', 'Queue acceptance is uncertain; verify with --finish')])
+        self.assertEqual(result['reason'], 'queue_acceptance_uncertain')
         self.assertEqual(self.state.endpoints[('p', 'target')]['closing'], result['closing'])
         self.assertEqual(self.state.messages[self.mid]['state'], 'done')
         self.enqueue.assert_called_once()

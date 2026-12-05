@@ -162,11 +162,13 @@ python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.
   - `self_archive`: archived and verified, route removed.
   - `root_cascade` means the confirmed root queue entry archived the root and deferred descendants, with all reviewed archives verified.
   - `not_archived`: nothing was submitted. The route stays registered, and `reason` can include a fixed queue diagnostic such as a missing workspace.
-  - `pending_self_archive`: exit 1, with a `close_id`. Run `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID` to verify the native archive. If archival is still unverified and the reservation has a confirmed queue receipt, finish requests one wake for the exact thread before checking again. The wake has its own 30-second budget (`QUEUED_WAKE_TIMEOUT`, `codex_wake_open.py`). An uncertain receipt or an older reservation without a confirmed receipt is eligible for verification only. Use the original `close_id` for follow-up.
+  - `pending_self_archive`: exit 1, with a `close_id` and a non-null top-level `reason`. Run `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID` to verify the native archive. If archival is still unverified and the reservation has a confirmed queue receipt, finish requests one wake for the exact thread before checking again. The wake has its own 30-second budget (`QUEUED_WAKE_TIMEOUT`, `codex_wake_open.py`). An uncertain receipt or an older reservation without a confirmed receipt is eligible for verification only. Use the original `close_id` for follow-up.
 
   Only the default queued Codex close can archive Desktop-held descendants with the parent’s single self-archive queue entry, after read-only checks of the exact reviewed subtree and its on-disk terminal lifecycle, ending with an empty queue check, a stable terminal rollout check, a shared one-second settle, then a repeat check of the stable terminal rollout followed by a final empty queue check.
 
   Reservation and queue admission still require the exact reviewed subtree. For a pending close with a saved reviewed list, `close --finish` preserves the original reviewed members and digest. Route removal requires the native archive bit and a verified rollout in `archived_sessions` for the root and all descendants, including any added later. Finish can complete by readback alone when late descendants are already archived and verified. If a late descendant is unarchived, finish reports `reason: late_descendant_not_archived`, identifies the thread in `descendant`, and prints the same command in `finish_command`. Archive that thread manually in Desktop, then rerun the printed command. When a registered route or active channel protects a thread, finish reports `reason: native_close_subtree_protected` and keeps the reservation. Leave the protected thread as is. Legacy reservations without a reviewed list still require the original whole-set digest, so finish remains unavailable if the set changes.
+
+  Codex close verifies the archive bit and the exact rollout bound to the thread under `archived_sessions` using read-only checks. For a Zstandard rollout, it checks the decoded `session_meta` UUID when Python's optional `compression.zstd` module is available. Without the module, the exact rollout filename UUID and Zstandard magic bytes can establish archive identity only. A Zstandard proof reports `rollout_format: zstd` and indicates whether identity came from `filename` or `session_meta`. When per-thread readback is available, an unverified row in `results` gives its own `reason`. Commands, flags, and exit codes stay the same.
 
   When close is refused:
 
@@ -263,6 +265,9 @@ network requests, and never writes provider files. Codex uses the existing sessi
 lookup interface in offline record mode, searching exact IDs under `CODEX_HOME`
 (or the default Codex home), including archived rollouts. Missing, ambiguous,
 unreadable, or malformed records fail with the searched path.
+
+If no exact plain JSONL exists, Codex can read an exact archived `.jsonl.zst`
+record using Python's optional `compression.zstd` module.
 
 JSON reports `provider`, `id`, `model`, `input_tokens` (including cached reads),
 `cached_input_tokens`, `cache_write_tokens`, `output_tokens`, `first_ts`, `last_ts`,

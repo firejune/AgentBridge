@@ -16,6 +16,7 @@ import uuid
 import agy_live
 import codex_live
 import codex_new
+import codex_rollout
 
 
 class DiscoveryError(ValueError):
@@ -216,6 +217,14 @@ def read_codex(sid, executable='codex', mode='auto'):
         root = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser()
         patterns = (f'sessions/**/rollout-*-{sid}.jsonl', f'archived_sessions/**/rollout-*-{sid}.jsonl')
         paths = [path for pattern in patterns for path in root.glob(pattern)]
+        if not paths:
+            compressed = list(root.resolve().glob(f'archived_sessions/rollout-?*-{sid}.jsonl.zst'))
+            if len(compressed) > 1:
+                raise ValueError(f'Expected one Codex record at {root}/archived_sessions/rollout-*-{sid}.jsonl.zst; found {len(compressed)}')
+            if compressed:
+                path = codex_rollout.rollout_path(compressed[0], archived=True)
+                codex_rollout.require_protected_rollout(path.lstat())
+                paths = [path]
         if len(paths) != 1:
             raise ValueError(f'Expected one Codex record at {root}/{{sessions,archived_sessions}}/**/rollout-*-{sid}.jsonl; found {len(paths)}')
         return {'session': {'provider': 'codex', 'id': sid, 'path': str(paths[0])}, 'warning': None}

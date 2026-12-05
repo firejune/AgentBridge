@@ -305,7 +305,8 @@ def invoke(binary, timeout, method, sid, before_call=None):
 
 
 def readback(path, before, sid, *, self_archive=False):
-    after = preview_snapshot(path, include_rollouts=True) if self_archive else Snapshot(path)
+    read_snapshot = preview_snapshot if self_archive else Snapshot
+    after = read_snapshot(path, include_rollouts=True)
     affected = before.descendants(sid) | after.descendants(sid) | {sid}
     if not affected <= after.rows.keys():
         raise ValueError('Thread metadata missing during archive readback')
@@ -366,6 +367,19 @@ def self_archive_scope(route, reviewed, deferred, scope, *, reserving=False):
     return snapshot, unarchived
 
 
+def archive_row_proof(snapshot, sid):
+    if not snapshot.rows[sid]['archived']:
+        return {'verified': False, 'reason': 'archive_bit_unset'}
+    return codex_rollout.archive_proof(snapshot.rollouts.get(sid), sid)
+
+
+def archive_evidence(proof):
+    fields = {key: proof[key] for key in ('rollout_format', 'identity') if key in proof}
+    if not proof['verified']:
+        fields['proof_reason'] = proof['reason']
+    return fields
+
+
 def self_archive_readback(route):
     reviewed = route.get('closing_reviewed_descendants')
     deferred = set(route.get('closing_cascade_deferred', ()))
@@ -373,20 +387,15 @@ def self_archive_readback(route):
     snapshot, descendants = self_archive_snapshot(route, reviewed, sorted(deferred), route['closing_native_scope'],
                                                   allow_late_descendants=True)
     members = [*sorted(descendants), root]
-    verified = {sid: snapshot.rows[sid]['archived'] and codex_rollout.verify_archived(snapshot.rollouts[sid], sid)
-                for sid in members}
-    if reviewed is None:
-        # Version 4/5 pending reservations have the original subtree digest.
-        # Recover the bound membership and apply the same exact rollout proof.
-        if not all(verified.values()):
-            raise ValueError('Native Codex archive could not be verified; closing route kept')
-        return None
     result = []
-    late = descendants.difference(reviewed)
+    # Version 4/5 reservations without a reviewed list have already matched
+    # the original full-membership digest, so none of their members are late.
+    late = descendants.difference(reviewed) if reviewed is not None else set()
     cascade = deferred and route.get('closing_self_archive_enqueued')
     for sid in members:
         bit = snapshot.rows[sid]['archived']
-        archived = verified[sid]
+        proof = archive_row_proof(snapshot, sid)
+        archived = proof['verified']
         if sid == root:
             method = 'root_cascade' if cascade else 'self_archive'
         elif sid in late:
@@ -395,7 +404,7 @@ def self_archive_readback(route):
             method = 'root_cascade' if cascade else 'deferred_native_readback'
         else:
             method = 'saved_or_previously_archived'
-        result.append({'id': sid, 'archived': archived, 'method': method,
+        result.append({**proof, 'id': sid, 'archived': archived, 'method': method,
                        'status': 'archived' if archived else 'archive_unverified' if bit else 'not_archived'})
     return {'root_archived': result[-1]['archived'], 'results': result,
             'count': sum(row['archived'] for row in result)}
@@ -547,7 +556,7 @@ def archive_group(binary, path, directory, prefix, item, timeout, close_route=No
 
         def before_call():
             guard = Protections(directory, prefix, close_route, own)
-            before = read_snapshot(path, include_rollouts=self_archive)
+            before = read_snapshot(path, include_rollouts=True)
             if (before.descendants(root) != subtrees[root]
                     or before.descendants(sid) != subtrees[sid]):
                 check['status'] = 'descendants_changed'
@@ -561,11 +570,22 @@ def archive_group(binary, path, directory, prefix, item, timeout, close_route=No
             if not close_route and not root_reason(before, before.rows[root]):
                 check.update(status='refused', blocked=root, reason='existing_cwd_without_archived_parent')
                 return None
-            if before.rows[sid]['archived'] and (sid != root or not defer_native_root):
-                check.update(status='already_archived', archived_at=before.rows[sid]['archived_at'])
-                return None
-            if any(not before.rows[key]['archived'] for key in subtrees[sid] - deferred):
+            already_archived = before.rows[sid]['archived']
+            if already_archived:
+                proof = archive_row_proof(before, sid)
+                check.update(archive_evidence(proof), archived_at=before.rows[sid]['archived_at'])
+                if not proof['verified']:
+                    check.update(status='not_archived', reason='rollout_not_archived', archived=False)
+                    return None
+            if any(not archive_row_proof(before, key)['verified'] for key in subtrees[sid] - deferred):
                 check['status'] = 'descendant_not_archived'
+                return None
+            # An already-proven root needs no operator. Only a reviewed
+            # self-archive with unfinished deferred rows still needs the
+            # broker's readback reservation; it checks the bit before enqueue.
+            pending_cascade = sid == root and defer_native_root and self_archive and deferred
+            if already_archived and not pending_cascade:
+                check['status'] = 'already_archived'
                 return None
             return before
 
@@ -620,16 +640,21 @@ def archive_group(binary, path, directory, prefix, item, timeout, close_route=No
                         receipts.append(receipt)
                         return receipts, True
             row = after.rows[sid]
-            receipt.update(archived=row['archived'], archived_at=row['archived_at'])
+            proof = archive_row_proof(after, sid)
+            receipt.update(archived=proof['verified'], archived_at=row['archived_at'])
             if row['archived']:
+                receipt.update(archive_evidence(proof))
+                if not proof['verified']:
+                    receipt['reason'] = 'rollout_not_archived'
+            if proof['verified']:
                 receipt['undo'] = shlex.join([binary, 'unarchive', sid])
             missing = sorted(key for key in affected - {sid} - set(receipt.get('restored_unlisted', ()))
-                             if not after.rows[key]['archived'])
+                             if not archive_row_proof(after, key)['verified'])
             if missing:
                 receipt['not_archived_descendants'] = missing
             if (error or {}).get('shutdown_unconfirmed'):
                 receipt.setdefault('status', 'provider_shutdown_unconfirmed')
-            receipt.setdefault('status', 'archived' if row['archived'] and not missing else 'not_archived')
+            receipt.setdefault('status', 'archived' if proof['verified'] and not missing else 'not_archived')
             if self_archive and error:
                 if (receipt['status'] == 'not_archived' and not row['archived'] and not missing and not late
                         and error == {'kind': 'rpc_rejected', 'code': -32600, 'active_writer': True}
@@ -695,19 +720,25 @@ def close(route, directory, timeout, *, prefer_native=None):
         results, stopped = archive_group(binary, path, directory, None, item, timeout, route, guard.own,
                                          defer_native_root=defer_native_root, self_archive=preference == 'self_archive')
     final = next((result for result in results if result['id'] == sid), {})
-    archived = final.get('archived') is True or final.get('status') == 'already_archived'
+    archived = final.get('status') in ('archived', 'already_archived')
     note = 'Native Codex archive was not verified. Closing route kept.'
     if archived:
         # The bit alone is not an archive: Codex moves the rollout when it archives natively (#212).
         try:
-            codex_preview.verify_archive(route, path=path)
+            proof = codex_preview.verify_archive(route, path=path)
         except ValueError:
             archived = False
-            final['status'] = 'not_archived'
-            final['reason'] = 'rollout_not_archived'
+            final.update(status='not_archived', reason='rollout_not_archived', archived=False)
+            for key in ('identity', 'undo'):
+                final.pop(key, None)
+        else:
+            final.update(archive_evidence(proof))
+            note = 'Native Codex archive verified: archive bit and rollout under archived_sessions.'
+    if final.get('reason') == 'rollout_not_archived':
+        if final.get('proof_reason') in (None, 'rollout_location_differs'):
             note = 'Codex archive not verified: the rollout is not under archived_sessions. Closing route kept.'
         else:
-            note = 'Native Codex archive verified: archive bit and rollout under archived_sessions.'
+            note = 'Codex archive not verified: the archived rollout could not be proven. Closing route kept.'
     elif final.get('reason') == 'desktop_holds_thread':
         note = 'Codex Desktop holds this thread; it was not archived and the route is kept.'
     elif final.get('status') == 'descendant_not_archived' and any(

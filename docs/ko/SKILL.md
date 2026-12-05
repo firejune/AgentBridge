@@ -156,11 +156,13 @@ python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.
   - `self_archive`: 보관과 확인이 끝났고 라우트를 지웠다.
   - `root_cascade`는 큐 접수가 확인된 루트 항목이 루트와 보관을 미룬 하위 스레드를 보관했고, 검토 대상 전체의 보관을 확인했다는 뜻이다.
   - `not_archived`: 아무것도 제출하지 않았다. 라우트는 유지되며, `reason`에는 작업 폴더가 사라졌다는 안내처럼 정해진 큐 거절 사유가 표시될 수 있다.
-  - `pending_self_archive`: 종료 코드 1과 `close_id`를 준다. `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`로 네이티브 보관을 확인한다. 보관이 아직 확인되지 않았고 예약에 큐 접수 확인이 기록되어 있으면, 해당 스레드를 한 번 깨우도록 요청한 뒤 보관을 다시 확인한다. 깨우기에는 별도의 30초 한도가 있다(`codex_wake_open.py`의 `QUEUED_WAKE_TIMEOUT`). 큐 접수가 불확실하거나 이전 예약에 접수 확인 기록이 없으면 보관만 확인한다. 후속 확인에는 원래 `close_id`를 쓴다.
+  - `pending_self_archive`: 종료 코드 1과 `close_id`를 준다. 최상위 `reason`에는 항상 값이 들어 있다. `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`로 네이티브 보관을 확인한다. 보관이 아직 확인되지 않았고 예약에 큐 접수 확인이 기록되어 있으면, 해당 스레드를 한 번 깨우도록 요청한 뒤 보관을 다시 확인한다. 깨우기에는 별도의 30초 한도가 있다(`codex_wake_open.py`의 `QUEUED_WAKE_TIMEOUT`). 큐 접수가 불확실하거나 이전 예약에 접수 확인 기록이 없으면 보관만 확인한다. 후속 확인에는 원래 `close_id`를 쓴다.
 
   기본 Codex 큐 종료에서만 부모의 자기 보관 큐 항목 한 건으로 Desktop이 점유한 하위 스레드까지 보관할 수 있으며, 검토한 정확한 하위 트리와 디스크에 기록된 턴 종료 상태를 읽기 전용으로 확인하고 마지막에 빈 큐 → 안정된 종료 상태의 rollout → 공통 1초 대기 → 안정된 종료 상태의 rollout → 빈 큐 순으로 확인한다.
 
   종료 예약과 큐 제출에는 계속 검토한 하위 트리가 정확히 일치해야 한다. 검토 목록이 저장된 대기 중 종료에서 `close --finish`는 기존 검토 구성원과 다이제스트를 보존한다. 라우트를 제거하려면 루트와 나중에 추가된 스레드를 포함한 모든 하위 스레드의 네이티브 보관 비트와 `archived_sessions`의 rollout을 확인해야 한다. 늦게 추가된 스레드의 보관이 이미 확인되면 재확인만으로 종료할 수 있다. 늦게 추가된 스레드가 보관되지 않았으면 finish는 `reason: late_descendant_not_archived`를 반환하고, `descendant`에 해당 스레드를, `finish_command`에 같은 종료 명령을 표시한다. Desktop에서 해당 스레드를 직접 보관한 뒤 출력된 명령을 다시 실행한다. 등록된 라우트나 활성 채널이 스레드를 보호하면 finish는 `reason: native_close_subtree_protected`를 반환하고 예약을 유지한다. 보호된 스레드는 그대로 둔다. 검토 목록이 없는 이전 예약에는 기존 전체 집합의 다이제스트가 계속 적용되므로 집합이 바뀌면 finish를 완료할 수 없다.
+
+  Codex 종료는 스레드의 보관 비트와 `archived_sessions` 아래에 연결된 정확한 rollout을 읽기 전용으로 확인한다. Zstandard rollout은 Python의 선택 모듈 `compression.zstd`를 사용할 수 있으면 압축을 풀어 `session_meta`의 UUID를 대조한다. 모듈이 없으면 정확한 rollout 파일명의 UUID와 Zstandard 매직 바이트로 보관 대상의 식별만 확인한다. Zstandard 보관 판정은 `rollout_format: zstd`와 식별 근거(`filename` 또는 `session_meta`)를 표시한다. 스레드별 보관 판정이 제공되면 `results`에서 확인되지 않은 행마다 `reason`이 표시된다. 명령, 옵션, 종료 코드는 그대로다.
 
   종료가 거절될 때:
 
@@ -255,6 +257,9 @@ python3 "$bridge_cli" usage --report-claude -   # stdin: 방금 get_usage가 돌
 라우트와 브로커 없이 동작한다. 턴·네트워크 요청을 시작하거나 provider 파일을 쓰지 않는다.
 Codex는 기존 세션 조회 인터페이스의 offline record 모드로 `CODEX_HOME`(기본 Codex 홈 포함)의
 현재·보관 rollout에서 정확한 ID를 찾는다. 없거나 여러 개이거나 읽을 수 없는 기록은 경로와 함께 실패한다.
+
+정확히 일치하는 일반 JSONL이 없으면 Python의 선택 모듈 `compression.zstd`로
+해당 보관 `.jsonl.zst` 기록을 읽을 수 있다.
 
 JSON 필드는 `provider`, `id`, `model`, `input_tokens`(캐시 포함), `cached_input_tokens`,
 `cache_write_tokens`, `output_tokens`, `first_ts`, `last_ts`, `wall_seconds`,

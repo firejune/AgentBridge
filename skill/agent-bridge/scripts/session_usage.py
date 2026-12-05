@@ -1,9 +1,12 @@
 """Offline per-session usage readers. Each provider owns one read_PROVIDER function."""
+from contextlib import contextmanager
 from datetime import datetime
+import io
 import json
 import math
 from pathlib import Path
 
+import codex_rollout
 import sessions
 
 FIELDS = ('model', 'input_tokens', 'cached_input_tokens', 'cache_write_tokens',
@@ -19,6 +22,20 @@ def count(value):
     return value if type(value) is int and value >= 0 else None
 
 
+@contextmanager
+def open_codex_record(path, sid):
+    if not path.name.endswith('.jsonl.zst'):
+        with path.open(encoding='utf-8') as stream:
+            yield stream
+        return
+
+    with codex_rollout.open_archived_rollout(path.with_suffix(''), sid) as (source, opened_path):
+        if opened_path != path:
+            raise codex_rollout.RolloutRefusal('rollout_changed')
+        with io.TextIOWrapper(source, encoding='utf-8') as stream:
+            yield stream
+
+
 def read_codex(sid):
     """Read the final cumulative snapshot, never sum snapshots or reasoning twice."""
     path = Path(sessions.read_codex(sid, mode='record')['session']['path'])
@@ -26,7 +43,7 @@ def read_codex(sid):
     result['source'] = str(path)
     timestamps, models, usage = [], set(), None
     meta, snapshots = {}, []
-    with path.open(encoding='utf-8') as stream:
+    with open_codex_record(path, sid) as stream:
         for number, line in enumerate(stream, 1):
             try:
                 row = json.loads(line)
@@ -74,7 +91,7 @@ def read_codex(sid):
             try:
                 parent_path = Path(sessions.read_codex(parent, mode='record')['session']['path'])
                 parent_snapshots = []
-                with parent_path.open(encoding='utf-8') as stream:
+                with open_codex_record(parent_path, parent) as stream:
                     for line in stream:
                         row = json.loads(line)
                         payload = row.get('payload') or {}

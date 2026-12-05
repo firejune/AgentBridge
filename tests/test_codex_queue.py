@@ -188,11 +188,16 @@ class CloseHandoffQueueTests(unittest.TestCase):
         self.addCleanup(self.server.__exit__, None, None, None)
         self.operator, self.target = str(uuid.uuid4()), str(uuid.uuid4())
         self.cwd = str(Path(self.server.temp.name).resolve())
+        rollout = self.profile / 'sessions' / f'rollout-2026-01-01T00-00-00-{self.target}.jsonl'
+        rollout.parent.mkdir()
+        rollout.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': self.target}}) + '\n',
+                           encoding='utf-8')
         db_path = self.profile / codex_preview.STATE_FILE
         with closing(sqlite3.connect(db_path)) as db, db:
             db.execute('CREATE TABLE threads (id TEXT, title TEXT, cwd TEXT, updated_at INTEGER, '
-                       'archived INTEGER, archived_at INTEGER)')
-            db.execute("INSERT INTO threads VALUES (?, 'fixture', ?, 1, 0, NULL)", (self.target, self.cwd))
+                       'archived INTEGER, archived_at INTEGER, rollout_path TEXT)')
+            db.execute("INSERT INTO threads VALUES (?, 'fixture', ?, 1, 0, NULL, ?)",
+                       (self.target, self.cwd, str(rollout)))
             db.execute('CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)')
         self.server.call('register', project='work', name='worker', cwd=self.cwd,
                          transport='codex', session=self.target)

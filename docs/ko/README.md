@@ -149,9 +149,11 @@ python3 "$bridge_cli" wake claude-tower --project my-app [--timeout 30]
 
 - `self_archive`: 보관과 확인이 끝났고 라우트를 지웠다.
 - `not_archived`: 아무것도 제출하지 않았다. 라우트는 그대로이고, 이유는 `reason`에 있다.
-- `pending_self_archive`: 종료 코드 1과 `close_id`를 준다. 스레드가 아직 턴을 끝내는 중일 수 있다. Codex Desktop을 재시작한 뒤 아직 아무도 열지 않은 스레드는 Desktop에서 열어야 큐 항목을 집어 간다(#221). 나중에 `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`를 실행한다. `close --archive`를 다시 실행하지 않는다.
+- `pending_self_archive`: 종료 코드 1과 `close_id`를 준다. 최상위 `reason`에는 항상 값이 들어 있다. 스레드가 아직 턴을 끝내는 중일 수 있다. Codex Desktop을 재시작한 뒤 아직 아무도 열지 않은 스레드는 Desktop에서 열어야 큐 항목을 집어 간다(#221). 나중에 `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`를 실행한다. `close --archive`를 다시 실행하지 않는다.
 
 종료 예약과 큐 제출에는 계속 검토한 하위 트리가 정확히 일치해야 한다. 검토 목록이 저장된 대기 중 종료에서 `close --finish`는 기존 검토 구성원과 다이제스트를 보존한다. 라우트를 제거하려면 루트와 나중에 추가된 스레드를 포함한 모든 하위 스레드의 네이티브 보관 비트와 `archived_sessions`의 rollout을 확인해야 한다. 늦게 추가된 스레드의 보관이 이미 확인되면 재확인만으로 종료할 수 있다. 늦게 추가된 스레드가 보관되지 않았으면 finish는 `reason: late_descendant_not_archived`를 반환하고, `descendant`에 해당 스레드를, `finish_command`에 같은 종료 명령을 표시한다. Desktop에서 해당 스레드를 직접 보관한 뒤 출력된 명령을 다시 실행한다. 등록된 라우트나 활성 채널이 스레드를 보호하면 finish는 `reason: native_close_subtree_protected`를 반환하고 예약을 유지한다. 보호된 스레드는 그대로 둔다. 검토 목록이 없는 이전 예약에는 기존 전체 집합의 다이제스트가 계속 적용되므로 집합이 바뀌면 finish를 완료할 수 없다.
+
+Codex 종료는 스레드의 보관 비트와 `archived_sessions` 아래에 연결된 정확한 rollout을 읽기 전용으로 확인한다. Zstandard rollout은 Python의 선택 모듈 `compression.zstd`를 사용할 수 있으면 압축을 풀어 `session_meta`의 UUID를 대조한다. 모듈이 없으면 정확한 rollout 파일명의 UUID와 Zstandard 매직 바이트로 보관 대상의 식별만 확인한다. Zstandard 보관 판정은 `rollout_format: zstd`와 식별 근거(`filename` 또는 `session_meta`)를 표시한다. 스레드별 보관 판정이 제공되면 `results`에서 확인되지 않은 행마다 `reason`이 표시된다. 명령, 옵션, 종료 코드는 그대로다.
 
 종료가 거절될 때:
 
@@ -232,6 +234,8 @@ provider 파일 쓰기 없이 세션 하나를 읽는다. 라우트 없이도
 `session-usage --provider codex --id ID --json`을 사용할 수 있다. Codex는 마지막 누적
 rollout 값(캐시 포함 input, reasoning 포함 output)을 사용한다. wall 시간은 기록 전체,
 active 시간은 600초 초과 간격을 뺀 값이다. 모르는 값은 설명과 함께 null이다.
+정확히 일치하는 일반 JSONL이 없으면 Python의 선택 모듈 `compression.zstd`로
+해당 보관 `.jsonl.zst` 기록을 읽을 수 있다.
 Claude는 transcript의 중복 없는 응답을 합산하고 sub-agent는 따로 보고하며, Antigravity는 `conversations/<id>.db`(`-wal`/`-shm` 포함) 임시 사본의 `gen_metadata`를 중복 제거 후 합산한다(`input_tokens = #2 + #5 + #4`, `output_tokens = #3 = #9 + #10`). 선택적인 가격 표는
 `model id | input | cached input | output` 열, 백만 토큰당 USD이며 기본 가격은 없다.
 필드·계산식·offline 조회·reader 확장은 [사용법](usage.md#세션별-소비량-session-usage)을 참고한다.
