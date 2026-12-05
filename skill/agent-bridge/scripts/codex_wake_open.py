@@ -11,12 +11,11 @@ import stat
 import subprocess
 import time
 import uuid
+from xml.parsers.expat import ExpatError
 
 import codex_preview
 import codex_queue
 
-URL_SCHEME = 'codex'
-QUEUE_FLAGS = ('--thread', '--message', '--disable')
 APP_SIGNATURE = codex_queue.SIGNATURE.replace('identifier "codex"', 'identifier "com.openai.codex"')
 QUEUED_WAKE_TIMEOUT = 30.0  # a loaded machine spends 4-5 s per codesign; leave time for the opener
 MARKER = 'AB_WAKE_TEST_OK'
@@ -47,6 +46,8 @@ class Desktop:
     state: Path
     queue: Path
     owner: tuple[str, str, str]
+    app_version: str
+    app_build: str
 
 
 def budget(timeout):
@@ -95,47 +96,37 @@ def _owner(queue, remaining):
     return owner
 
 
-def _app_build():
-    """Informational version/build of the installed Desktop app; never a gate."""
+def _verify_wake_capabilities(remaining):
+    """Authenticate the app and its CLI, then read their queue wake declarations."""
+    app = codex_queue.APP
+    _preflight_probe('app signature check', codex_queue.verify_signature, remaining, app, APP_SIGNATURE)
     try:
-        with (codex_queue.APP / 'Contents/Info.plist').open('rb') as source:
+        with (app / 'Contents/Info.plist').open('rb') as source:
             metadata = plistlib.load(source)
-    except (OSError, ValueError, plistlib.InvalidFileException):
-        metadata = {}
-    if not isinstance(metadata, dict):
-        metadata = {}
+    except (OSError, ValueError, ExpatError, AttributeError, IndexError, OverflowError, TypeError):
+        raise WakeError('The signed Codex Desktop Info.plist could not be read') from None
+    url_types = metadata.get('CFBundleURLTypes') if isinstance(metadata, dict) else None
+    if not isinstance(url_types, list) or not any(
+            isinstance(entry, dict) and isinstance(entry.get('CFBundleURLSchemes'), list)
+            and 'codex' in entry['CFBundleURLSchemes'] for entry in url_types):
+        raise WakeError('The signed Codex Desktop app does not declare the codex URL scheme')
+
+    _preflight_probe('CLI signature check', codex_queue.verify_signature, remaining,
+                     codex_queue.CLI_BUNDLE, codex_queue.SIGNATURE)
+    queue_help = _preflight_probe('queue help check', codex_queue.checked_output, remaining,
+                                  [str(codex_queue.CLI), 'queue', '--help'])
+    # Clap renders option declarations in the Options section, at columns 2 and 6.
+    options = re.search(r'^Options:[ \t]*\n(.*?)(?=^\S|\Z)', queue_help, re.MULTILINE | re.DOTALL)
+    declarations = re.findall(r'^  (?:    |-[A-Za-z0-9], )?(--[a-z0-9-]+)(?=[ \t]|$)',
+                              options[1], re.MULTILINE) if options else ()
+    missing = [option for option in ('--thread', '--message', '--disable') if option not in declarations]
+    if missing:
+        raise WakeError('The signed Codex Desktop queue help does not advertise ' + ', '.join(missing))
+
     return tuple(
         value if isinstance(value, str) and re.fullmatch(r'[0-9][0-9A-Za-z.]{0,63}', value) else 'unknown'
         for value in (metadata.get('CFBundleShortVersionString'), metadata.get('CFBundleVersion'))
-    ), metadata
-
-
-def _url_schemes(metadata):
-    schemes = set()
-    for entry in metadata.get('CFBundleURLTypes') or ():
-        if isinstance(entry, dict):
-            schemes.update(value for value in entry.get('CFBundleURLSchemes') or () if isinstance(value, str))
-    return schemes
-
-
-def _queue_help(timeout):
-    return subprocess.run([str(codex_queue.CLI), 'queue', '--help'], stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True, timeout=timeout, check=True).stdout
-
-
-def _verify_app_build(remaining):
-    """Check only the surface the bridge uses: the wake URL scheme and the queue CLI flags."""
-    (version, build), metadata = _app_build()
-    missing = []
-    if URL_SCHEME not in _url_schemes(metadata):
-        missing.append(f'URL scheme {URL_SCHEME}')
-    usage = _preflight_probe('queue CLI check', _queue_help, remaining)
-    missing.extend(f'codex queue {flag}' for flag in QUEUE_FLAGS
-                   if not re.search(rf'(?<![\w-]){re.escape(flag)}(?![\w-])', usage))
-    if missing:
-        raise WakeError('This Codex Desktop build lacks what queue wake uses '
-                        f'(observed {version}/{build}; missing {", ".join(missing)})')
-    _preflight_probe('app signature check', codex_queue.verify_signature, remaining, codex_queue.APP, APP_SIGNATURE)
+    )
 
 
 def _open_wake_url(thread, timeout):
@@ -149,9 +140,7 @@ def prepare(timeout=10):
     remaining = budget(timeout)
     try:
         state, queue = codex_queue.default_stores()
-        _verify_app_build(remaining)
-        _preflight_probe('CLI signature check', codex_queue.verify_signature, remaining,
-                         codex_queue.CLI_BUNDLE, codex_queue.SIGNATURE)
+        version, build = _verify_wake_capabilities(remaining)
         # The existing public config reader has a bounded independent budget.
         # The config read gets its own budget, bounded by what is left of the preflight deadline.
         if codex_preview.state_path(str(codex_queue.CLI), min(remaining(), codex_preview.CONFIG_TIMEOUT)) != state:
@@ -159,7 +148,7 @@ def prepare(timeout=10):
         codex_preview.require_owned_store(state)
         owner = _owner(queue, remaining)
         remaining()
-        return Desktop(state, queue, owner)
+        return Desktop(state, queue, owner, version, build)
     except WakeError:
         raise
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
@@ -181,11 +170,11 @@ def request_queued_wake(thread, timeout=QUEUED_WAKE_TIMEOUT):
         raise WakeError('Invalid Codex Desktop wake thread identity')
     remaining = budget(timeout)
     try:
-        _verify_app_build(remaining)
+        _verify_wake_capabilities(remaining)
     except WakeError:
         raise
     except (OSError, ValueError, subprocess.SubprocessError):
-        raise WakeError('The signed Codex Desktop build could not be verified for queue wake') from None
+        raise WakeError('The signed Codex Desktop capabilities could not be verified for queue wake') from None
     try:
         _open_wake_url(thread, remaining())
     except (OSError, subprocess.SubprocessError):

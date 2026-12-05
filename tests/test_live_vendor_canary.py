@@ -3,7 +3,6 @@ from contextlib import closing, contextmanager
 from mmap import ACCESS_READ, mmap
 import os
 from pathlib import Path
-import plistlib
 import re
 import sqlite3
 import subprocess
@@ -32,12 +31,14 @@ class CodexDesktopCanary(unittest.TestCase):
         if sys.platform != 'darwin':
             self.skipTest('requires the installed macOS Codex Desktop')
 
-    def test_installed_build_has_the_surface_wake_uses(self):
-        pin = 'codex_wake_open.py URL_SCHEME / QUEUE_FLAGS'
+    def test_signed_installed_app_declares_queue_wake_capabilities(self):
+        pin = 'codex_wake_open.py _verify_wake_capabilities'
         try:
-            codex_wake_open._verify_app_build(codex_wake_open.budget(30))
+            codex_wake_open._verify_wake_capabilities(codex_wake_open.budget(codex_wake_open.QUEUED_WAKE_TIMEOUT))
         except codex_wake_open.WakeError as error:
             self.fail(f'{pin}: {error}')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.fail(f'{pin}: could not authenticate the installed app and CLI or read queue --help')
 
     def test_running_desktop_queue_owner_matches_parser(self):
         pin = 'codex_queue.py default_stores / desktop_queue_owner'

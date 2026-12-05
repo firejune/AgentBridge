@@ -59,8 +59,10 @@ Desktop running on macOS and using its default queue and state stores:
 AGENT_BRIDGE_LIVE_CANARY=1 PYTHONPATH=skill/agent-bridge/scripts:tests python3 -m unittest -v test_live_vendor_canary
 ```
 
-The canary checks the installed build, queue owner, saved-thread schema and
-bundled response templates without launching the Codex CLI or sending a message.
+The read-only canary checks the installed app's signature and `codex` URL scheme
+declaration. It invokes the bundled `codex queue --help` to check for `--thread`,
+`--message` and `--disable`. It also checks the queue owner, saved-thread schema
+and bundled response templates. The observed app version and build are diagnostic only.
 
 ## Refusals (nothing is changed)
 

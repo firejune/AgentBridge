@@ -65,13 +65,22 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.queue_id = str(uuid.uuid4())
         self.enqueue = self.patch(codex_queue, 'enqueue', return_value=self.queue_id)
         self.app = root / 'Test.app'
-        self.plist = self.app / 'Contents' / 'Info.plist'
-        self.plist.parent.mkdir(parents=True)
-        self.write_app_build('26.1117.41037', '29803')
+        plist = self.app / 'Contents' / 'Info.plist'
+        plist.parent.mkdir(parents=True)
+        plist.write_bytes(plistlib.dumps({
+            'CFBundleShortVersionString': '99.0.1', 'CFBundleVersion': '1',
+            'CFBundleURLTypes': [{'CFBundleURLSchemes': ['codex']}],
+        }))
+        cli_bundle = self.app / 'Contents/Resources/codex-cli/CodexCLI.app'
         self.patch(codex_queue, 'APP', new=self.app)
-        self.patch(codex_queue, 'verify_signature')
-        self.patch(codex_wake_open, '_queue_help',
-                   return_value='--thread <THREAD>\n--message <TEXT>\n--disable <FEATURE>\n')
+        self.patch(codex_queue, 'CLI_BUNDLE', new=cli_bundle)
+        self.patch(codex_queue, 'CLI', new=cli_bundle / 'Contents/MacOS/codex')
+        self.signatures = self.patch(codex_queue, 'verify_signature')
+        self.queue_help = ('Options:\n'
+                           '      --thread <THREAD>\n'
+                           '      --message <MESSAGE>\n'
+                           '      --disable <FEATURE>\n')
+        self.patch(codex_queue, 'checked_output', side_effect=self.read_bundled_queue_help)
         self.opener = self.patch(codex_wake_open, '_open_wake_url')
         self.args = {**self.address, 'expected_route': self.route, 'timeout': 1,
                      'native_scope': codex_archive.native_handoff_scope(self.route)[1]}
@@ -550,11 +559,13 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((closed['archive_path'], closed['route_removed']), ('self_archive', True))
         self.assert_only_root_entry()
 
-    def write_app_build(self, version, build, schemes=('codex',)):
-        self.plist.write_bytes(plistlib.dumps({
-            'CFBundleShortVersionString': version, 'CFBundleVersion': build,
-            'CFBundleURLTypes': [{'CFBundleURLSchemes': list(schemes)}],
-        }))
+    def read_bundled_queue_help(self, argv, timeout):
+        self.assertEqual(argv, [str(codex_queue.CLI), 'queue', '--help'])
+        self.assertEqual(self.signatures.call_args_list[-2:], [
+            mock.call(self.app, codex_wake_open.APP_SIGNATURE, timeout=mock.ANY),
+            mock.call(codex_queue.CLI_BUNDLE, codex_queue.SIGNATURE, timeout=mock.ANY),
+        ])
+        return self.queue_help
 
     def record_archive_bit(self, rollout):
         with closing(sqlite3.connect(self.db)) as db, db:
@@ -733,8 +744,8 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.opener.assert_not_called()
         self.assertIs(result['wake_requested'], False)
 
-    async def test_unsupported_build_keeps_accepted_entry_and_archive_readback(self):
-        self.write_app_build('99.0.1', '1', schemes=())
+    async def test_missing_wake_capability_keeps_accepted_entry_and_archive_readback(self):
+        self.queue_help = self.queue_help.replace('      --disable <FEATURE>\n', '')
 
         def submit(*_):
             self.record_native_archive()
@@ -745,8 +756,9 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assert_closed(result, 'self_archive', 'Queued self-archive verified')
         self.enqueue.assert_called_once()
         self.opener.assert_not_called()
+        self.assertIs(result['closing_self_archive_enqueued'], True)
         self.assertIs(result['wake_requested'], False)
-        self.assertIn('lacks what queue wake uses', result['wake_reason'])
+        self.assertEqual(result['wake_reason'], 'The signed Codex Desktop queue help does not advertise --disable')
 
     async def test_opener_failure_keeps_close_pending_without_a_second_open(self):
         self.opener.side_effect = OSError('fixture opener failure')

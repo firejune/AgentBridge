@@ -490,6 +490,8 @@ class NewCodexTests(unittest.TestCase):
         self.assertEqual(routes['error'], 'Codex open stopped: the broker did not return usable routes for this project')
         for result in (policy, routes):
             self.assertEqual((result['created'], result['stage']), (False, 'preflight'))
+            self.assertIsNone(result['desktop_app_version'])
+            self.assertIsNone(result['desktop_app_build'])
             self.assertNotIn('secret', json.dumps(result))
 
     def test_issue44_diagnostics_effective_permissions_and_update(self):
@@ -502,6 +504,8 @@ class NewCodexTests(unittest.TestCase):
         self.assertEqual(result['permission_settings'], expected)
         self.assertEqual(result['settings_update'], {'applied': True, 'resultType': 'success'})
         self.assertEqual(result['permission_settings_source'], 'Desktop owner latestThreadSettings')
+        self.assertIsNone(result['desktop_app_version'])
+        self.assertIsNone(result['desktop_app_build'])
         self.assertNotIn('secret', json.dumps(result))
 
     def test_issue44_diagnostics_rejected_ack_still_reads_effective_settings(self):
@@ -806,7 +810,7 @@ class NewCodexTests(unittest.TestCase):
         self.thread['historyMode'] = 'paginated'
         real_open = codex_new.open_codex
         turn_id = str(uuid.uuid4())
-        prepared = object()
+        prepared = SimpleNamespace(app_version='99.0.1', app_build='1')
         command = ['open', '--provider', 'codex', '--cwd', self.root, '--register', 'worker',
                    '--project', 'demo', '--state-dir', self.root, '--model', 'requested-model']
 
@@ -866,6 +870,8 @@ class NewCodexTests(unittest.TestCase):
             self.assertEqual(result['session']['name'], 'demo/worker')
             self.assertEqual(result['adoption_mode'], 'desktop-queue-wake')
             self.assertEqual(result['wake_turn_id'], turn_id)
+            self.assertEqual(result['desktop_app_version'], prepared.app_version)
+            self.assertEqual(result['desktop_app_build'], prepared.app_build)
             self.assertEqual(result['permission_settings'], permissions)
             self.assertEqual(result['permission_settings_source'], 'Desktop wake turn context')
             if warning_sandbox is None:
@@ -981,7 +987,8 @@ class NewCodexTests(unittest.TestCase):
             with self.subTest(opted_in=opted_in, stage=stage, observed=observed), \
                     patch.object(codex_new, 'open_codex', side_effect=create), \
                     patch.object(codex_live, 'Client', side_effect=endpoint(endpoint.DEFAULT, endpoint.MISSING)), \
-                    patch.object(codex_wake_open, 'prepare'), \
+                    patch.object(codex_wake_open, 'prepare',
+                                 return_value=SimpleNamespace(app_version='99.0.1', app_build='1')), \
                     patch.object(codex_wake_open, 'adopt', return_value={
                         'model': model, 'permission_settings': observed, 'turn_id': str(uuid.uuid4())}) as wake, \
                     patch.object(broker, 'request', side_effect=empty_registration_rpc) as rpc, \
@@ -993,6 +1000,7 @@ class NewCodexTests(unittest.TestCase):
             self.assertTrue(result['created'] and result['uncertain'])
             self.assertFalse(result['adopted'] or result['registered'])
             self.assertIsNone(result['wake_turn_id'])
+            self.assertEqual((result['desktop_app_version'], result['desktop_app_build']), ('99.0.1', '1'))
             if opted_in:
                 self.assertIn('owner policy requirements', result['error'])
             self.assertEqual([call.args[1]['op'] for call in rpc.call_args_list], ['routes'])
