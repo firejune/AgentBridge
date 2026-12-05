@@ -31,8 +31,12 @@ def rollout_path(value, *, archived):
     path = Path(value)
     home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve()
     directory = home / ('archived_sessions' if archived else 'sessions')
-    if (not path.is_absolute() or path.parent.resolve() != path.parent
-            or not path.is_relative_to(directory) or (archived and path.parent != directory)):
+    if not path.is_absolute() or path.name in ('', '.', '..'):
+        raise RolloutRefusal('rollout_location_differs')
+    # Compare resolved directories: CODEX_HOME may sit under a symlinked parent (macOS /var).
+    # The file itself is still opened with O_NOFOLLOW and must not resolve elsewhere.
+    path = path.parent.resolve() / path.name
+    if not path.is_relative_to(directory) or (archived and path.parent != directory):
         raise RolloutRefusal('rollout_location_differs')
     return path
 
