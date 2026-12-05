@@ -158,7 +158,9 @@ python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.
   - `not_archived`: 아무것도 제출하지 않았다. 라우트는 유지되며, `reason`에는 작업 폴더가 사라졌다는 안내처럼 정해진 큐 거절 사유가 표시될 수 있다.
   - `pending_self_archive`: 종료 코드 1과 `close_id`를 준다. `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`로 네이티브 보관을 확인한다. 보관이 아직 확인되지 않았고 예약에 큐 접수 확인이 기록되어 있으면, 해당 스레드를 한 번 깨우도록 요청한 뒤 보관을 다시 확인한다. 깨우기에는 별도의 30초 한도가 있다(`codex_wake_open.py`의 `QUEUED_WAKE_TIMEOUT`). 큐 접수가 불확실하거나 이전 예약에 접수 확인 기록이 없으면 보관만 확인한다. 후속 확인에는 원래 `close_id`를 쓴다.
 
-  기본 Codex 큐 종료에서만 부모의 자기 보관 큐 항목 한 건으로 Desktop이 점유한 하위 스레드까지 보관할 수 있으며, 검토한 정확한 하위 트리와 디스크에 기록된 턴 종료 상태를 읽기 전용으로 확인하고 마지막에 빈 큐 → 안정된 종료 상태의 rollout → 공통 1초 대기 → 안정된 종료 상태의 rollout → 빈 큐 순으로 확인한다. Agent Bridge는 루트와 검토한 모든 하위 스레드의 보관 비트와 `archived_sessions`의 rollout을 확인한 뒤 라우트를 제거하며, 일부만 확인되면 대기 상태를 유지하고 `--finish`는 처음 검토한 집합을 확인한다.
+  기본 Codex 큐 종료에서만 부모의 자기 보관 큐 항목 한 건으로 Desktop이 점유한 하위 스레드까지 보관할 수 있으며, 검토한 정확한 하위 트리와 디스크에 기록된 턴 종료 상태를 읽기 전용으로 확인하고 마지막에 빈 큐 → 안정된 종료 상태의 rollout → 공통 1초 대기 → 안정된 종료 상태의 rollout → 빈 큐 순으로 확인한다.
+
+  종료 예약과 큐 제출에는 계속 검토한 하위 트리가 정확히 일치해야 한다. 검토 목록이 저장된 대기 중 종료에서 `close --finish`는 기존 검토 구성원과 다이제스트를 보존한다. 라우트를 제거하려면 루트와 나중에 추가된 스레드를 포함한 모든 하위 스레드의 네이티브 보관 비트와 `archived_sessions`의 rollout을 확인해야 한다. 늦게 추가된 스레드의 보관이 이미 확인되면 재확인만으로 종료할 수 있다. 늦게 추가된 스레드가 보관되지 않았으면 finish는 `reason: late_descendant_not_archived`를 반환하고, `descendant`에 해당 스레드를, `finish_command`에 같은 종료 명령을 표시한다. Desktop에서 해당 스레드를 직접 보관한 뒤 출력된 명령을 다시 실행한다. 등록된 라우트나 활성 채널이 스레드를 보호하면 finish는 `reason: native_close_subtree_protected`를 반환하고 예약을 유지한다. 보호된 스레드는 그대로 둔다. 검토 목록이 없는 이전 예약에는 기존 전체 집합의 다이제스트가 계속 적용되므로 집합이 바뀌면 finish를 완료할 수 없다.
 
   종료가 거절될 때:
 

@@ -805,8 +805,8 @@ def close_registered_participant(args, address, route):
             if 'count' in finished:
                 observed = {row['id']: row for row in finished['results']}
                 for row in result['results']:
-                    if row['id'] in observed:
-                        readback = observed[row['id']]
+                    readback = observed.pop(row['id'], None)
+                    if readback is not None:
                         if readback['method'] == 'saved_or_previously_archived':
                             saved_status = row['status']
                             if not readback['archived']:
@@ -814,7 +814,7 @@ def close_registered_participant(args, address, route):
                             row['method'] = 'previously_archived' if saved_status == 'already_archived' else 'saved_archive'
                         else:
                             row.update(readback)
-                finished['results'] = result['results']
+                finished['results'] = [*result['results'][:-1], *observed.values(), result['results'][-1]]
                 return {**result, **finished}
             result['results'][-1].update(status='archived' if finished['archived'] else finished['status'],
                                          archived=finished['archived'], method=finished['archive_path'])

@@ -2015,7 +2015,7 @@ async def start_self_archive(state, args):
                 return {**pending_self_archive(state, route), **wake_not_requested('Root archive bit was already set')}
             return await state.serialized(refuse_self_archive, state, finish, route,
                                           'Existing archive bit has no verified native archive')
-        if readback is not None and not readback['complete']:
+        if readback is not None and not readback['complete'] and readback['late_blocker'] is None:
             if any(not row['archived'] for row in readback['results'] if row['id'] != route['session']):
                 return {**pending_self_archive(state, route, readback),
                         **wake_not_requested('Root archive bit was already set')}
@@ -2023,7 +2023,9 @@ async def start_self_archive(state, args):
                                           'Existing archive bit has no verified native archive')
         result = await commit_self_archive(state, finish, route, 'self_archive',
                                            'Thread already natively archived; archive verified')
-        return {**result, **wake_not_requested('Thread was already natively archived')}
+        wake_reason = ('Root archive bit was already set' if result['archive_path'] == 'pending_self_archive'
+                       else 'Thread was already natively archived')
+        return {**result, **wake_not_requested(wake_reason)}
     except ValueError as error:
         if isinstance(error, DeliveryError) and error.uncertain:
             note = 'Queue acceptance is uncertain; verify with --finish'
@@ -2060,9 +2062,11 @@ async def finish_self_archive(state, args, route, timeout):
             wake = wake_not_requested('Native archive precheck timed out')
             return {**pending_self_archive(state, route), **wake}
         else:
-            if readback is None or readback['complete']:
+            if readback is None or readback['complete'] or readback['late_blocker'] is not None:
                 result = await commit_self_archive(state, args, route, 'self_archive', note)
-                return {**result, **wake_not_requested('Thread was already natively archived')}
+                reason = ('Native archive verification is pending' if result['archive_path'] == 'pending_self_archive'
+                          else 'Thread was already natively archived')
+                return {**result, **wake_not_requested(reason)}
         if not readback.get('root_archived'):
             if state.closing_route(args) != route:
                 raise ValueError('Endpoint changed during archive verification')
@@ -2119,6 +2123,8 @@ def verify_self_archive_readback(route):
     report = codex_archive.self_archive_readback(route)
     if report is not None:
         report['complete'] = all(row['archived'] for row in report['results'])
+        late = [row for row in report['results'] if row['method'] == 'late_native_readback' and not row['archived']]
+        report['late_blocker'] = min(late, key=lambda row: row['status'] != 'not_archived', default=None)
     return report
 
 
@@ -2144,7 +2150,7 @@ async def verify_self_archive(state, args, route, deadline, path, note):
         except asyncio.TimeoutError:
             pass
         else:
-            if report is None or report['complete']:
+            if report is None or report['complete'] or report['late_blocker'] is not None:
                 return await commit_self_archive(state, args, route, path, note)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -2158,10 +2164,29 @@ async def commit_self_archive(state, args, route, path, note):
             result = await commit_close(state, args, route)
             state.close_archive_event(route, path, note)
             return {**result, 'archive_path': path, 'note': note}
+        if state.closing_route(args) != route:
+            raise ValueError('Endpoint changed during archive verification')
         try:
             report = await asyncio.to_thread(verify_self_archive_readback, route)
         except ValueError:
             return pending_self_archive(state, route)
+        blocker = report['late_blocker']
+        if report['complete'] or blocker is not None:
+            descendants = [row['id'] for row in report['results'][:-1]]
+            try:
+                state.check_native_routes(route, descendants)
+            except ValueError as error:
+                if len(descendants) == len(route['closing_reviewed_descendants']):
+                    raise
+                return {**pending_self_archive(state, route, report, note=f'{error}. Closing route kept.'),
+                        'reason': 'native_close_subtree_protected'}
+        if blocker is not None and blocker['status'] == 'not_archived':
+            sid = blocker['id']
+            instruction = (f'Archive Codex thread {sid} natively in Codex Desktop first, '
+                           'then run the finish command. Closing route kept.')
+            return {**pending_self_archive(state, route, report, note=instruction),
+                    'reason': 'late_descendant_not_archived', 'descendant': sid,
+                    'descendant_state': 'not_archived'}
         if not report['complete']:
             return pending_self_archive(state, route, report)
         result = await commit_close(state, args, route)
@@ -2234,11 +2259,9 @@ async def record_self_archive_retro(state, route, result):
 async def commit_close(state, args, route):
     if state.closing_route(args) != route:
         raise ValueError('Endpoint changed during archive verification')
-    if 'closing_native_scope' in route:
-        if 'closing_reviewed_descendants' in route:
-            state.check_native_routes(route, route['closing_reviewed_descendants'])
-        else:
-            state.check_native_close(route, route['closing_native_scope'])
+    # Reviewed self-archives already checked their freshly observed subtree under this lock.
+    if 'closing_native_scope' in route and 'closing_reviewed_descendants' not in route:
+        state.check_native_close(route, route['closing_native_scope'])
 
     result = {**route, 'route_removed': False}
     self_archive = route.get('closing_self_archive')

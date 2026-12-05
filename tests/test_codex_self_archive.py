@@ -165,6 +165,20 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
     async def cascade_finish(self, result, **kwargs):
         return await self.cascade_cli('--finish', result['close_id'], '--expect-session', self.sid, **kwargs)
 
+    async def restore_reviewed_reservation(self, reviewed=(), deferred=(), *, enqueued=True):
+        reviewed, deferred = sorted(reviewed), sorted(deferred)
+        snapshot = codex_archive.preview_snapshot(self.db)
+        scope = codex_archive.cascade_digest(self.db, self.route, snapshot, reviewed, deferred)
+        held = [sid for sid in deferred if not snapshot.descendants(sid).intersection(deferred)]
+        route = self.state.prepare_close({**self.args, 'native_scope': scope,
+                                          'cascade': {'reviewed': reviewed, 'deferred': deferred, 'held': held}},
+                                         self_archive=True)['route']
+        if enqueued:
+            route = await broker.confirm_self_archive_enqueue(self.state, self.finish_args(route), route)
+        self.state = broker.State(store=self.store)
+        self.assertEqual(self.state.endpoints[('p', 'target')], route)
+        return {'close_id': route['closing']}
+
     def assert_finish_command(self, result, *, socket=None, remove_worktree=False):
         socket = socket or self.cwd.parent / 'fixture.sock'
         argv = [sys.executable, str(Path(bridge.__file__).absolute()), '--socket', str(socket),
@@ -290,6 +304,168 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
                          (0, 'root_cascade', 3, True))
         methods = {row['id']: row['method'] for row in closed['results']}
         self.assertEqual((methods[child[0]], methods[previous[0]]), ('root_cascade', 'saved_or_previously_archived'))
+        self.assert_only_root_entry()
+
+    async def test_reviewed_reservation_finishes_with_verified_late_nested_child(self):
+        self.configure_cascade()
+        reviewed = self.add_cascade_child()
+        reservation = await self.restore_reviewed_reservation([reviewed[0]], [reviewed[0]])
+        late, _ = self.add_cascade_child(parent=reviewed[0], archived=True)
+        self.archive_cascade_child(reviewed)
+        self.record_native_archive()
+
+        code, result = await self.cascade_finish(reservation)
+
+        self.assertEqual((code, result['archive_path'], result['route_removed'], result['count']),
+                         (0, 'root_cascade', True, 3))
+        rows = {row['id']: row for row in result['results']}
+        self.assertEqual(rows[reviewed[0]]['method'], 'root_cascade')
+        self.assertEqual(rows[late], {'id': late, 'archived': True, 'method': 'late_native_readback',
+                                      'status': 'archived'})
+        self.opener.assert_not_called()
+        self.enqueue.assert_not_called()
+
+    async def test_reviewed_reservation_names_unarchived_late_child_without_waking(self):
+        self.configure_cascade()
+        reservation = await self.restore_reviewed_reservation()
+        late = self.add_cascade_child()
+        routing = self.store.path.read_bytes()
+
+        code, result = await self.cascade_finish(reservation)
+
+        self.assertEqual((code, result['archive_path'], result['route_removed'], result['root_archived']),
+                         (1, 'pending_self_archive', False, False))
+        self.assertEqual((result['reason'], result['descendant'], result['descendant_state']),
+                         ('late_descendant_not_archived', late[0], 'not_archived'))
+        self.assertIn(f'Archive Codex thread {late[0]} natively in Codex Desktop first', result['note'])
+        self.assertEqual(result['close_id'], reservation['close_id'])
+        argv = self.assert_finish_command(result)
+        self.assertEqual(self.store.path.read_bytes(), routing)
+        self.assertIn(self.mid, self.state.messages)
+        self.assertFalse(result['wake_requested'])
+
+        self.archive_cascade_child(late)
+        self.record_native_archive()
+        code, result = await asyncio.to_thread(run, argv)
+        self.assertEqual((code, result['archive_path'], result['route_removed'], result['count']),
+                         (0, 'self_archive', True, 2))
+        self.opener.assert_not_called()
+        self.enqueue.assert_not_called()
+
+    async def test_reviewed_reservation_late_archive_bit_needs_exact_rollout_proof(self):
+        self.configure_cascade()
+        reservation = await self.restore_reviewed_reservation(enqueued=False)
+        self.record_native_archive()
+        late = self.add_cascade_child()
+        self.archive_cascade_child(late, move=False)
+        routing = self.store.path.read_bytes()
+        for unproved in ('active_path', 'wrong_identity'):
+            with self.subTest(unproved=unproved):
+                if unproved == 'wrong_identity':
+                    self.archive_cascade_child(late)
+                    self.write_rollout(self.archived_rollout.with_name(late[1].name), self.sid)
+                code, result = await self.cascade_finish(reservation, timeout=.15)
+                self.assertEqual((code, result['route_removed'], result['root_archived'], result['count']),
+                                 (1, False, True, 1))
+                self.assertEqual(result['results'][0], {'id': late[0], 'archived': False,
+                                                       'method': 'late_native_readback',
+                                                       'status': 'archive_unverified'})
+                self.assertNotIn('descendant', result)
+                self.assert_finish_command(result)
+                self.assertEqual(self.store.path.read_bytes(), routing)
+        self.opener.assert_not_called()
+        self.enqueue.assert_not_called()
+
+    async def test_reviewed_reservation_does_not_accept_changed_original_membership_or_digest(self):
+        self.configure_cascade()
+        reviewed, _ = self.add_cascade_child(archived=True)
+        reservation = await self.restore_reviewed_reservation([reviewed], enqueued=False)
+        self.record_native_archive()
+        late, _ = self.add_cascade_child(archived=True)
+        routing = self.store.path.read_bytes()
+        for parent in (None, late):
+            with self.subTest(parent=parent):
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.execute('DELETE FROM thread_spawn_edges WHERE child_thread_id=?', (reviewed,))
+                    if parent is not None:
+                        db.execute('INSERT INTO thread_spawn_edges VALUES (?, ?)', (parent, reviewed))
+                code, result = await self.cascade_finish(reservation, timeout=.15)
+                self.assertEqual((code, result['route_removed'], result['readback']), (1, False, 'unavailable'))
+                self.assertEqual(self.store.path.read_bytes(), routing)
+        self.opener.assert_not_called()
+        self.enqueue.assert_not_called()
+
+    async def test_reviewed_reservation_rechecks_late_child_in_serialized_commit(self):
+        self.configure_cascade()
+        reservation = await self.restore_reviewed_reservation()
+        self.record_native_archive()
+        readback = broker.verify_self_archive_readback
+        late = []
+
+        def after_first_read(route):
+            report = readback(route)
+            if not late:
+                self.assertTrue(report['complete'])
+                late.append(self.add_cascade_child())
+            return report
+
+        with mock.patch.object(broker, 'verify_self_archive_readback', side_effect=after_first_read):
+            code, result = await self.cascade_finish(reservation)
+
+        self.assertEqual((code, result['reason'], result['descendant'], result['route_removed']),
+                         (1, 'late_descendant_not_archived', late[0][0], False))
+        self.assert_finish_command(result)
+        self.assertIn(self.mid, self.state.messages)
+        self.opener.assert_not_called()
+        self.enqueue.assert_not_called()
+
+    async def test_reviewed_reservation_protects_late_route_and_active_channel(self):
+        self.configure_cascade()
+        reservation = await self.restore_reviewed_reservation()
+        self.record_native_archive()
+        late = self.add_cascade_child()
+        self.state.action({'op': 'register', 'project': 'p', 'name': 'worker', 'transport': 'codex',
+                           'cwd': str(self.cwd), 'session': late[0]})
+
+        code, result = await self.cascade_finish(reservation)
+        self.assertEqual((code, result['reason'], result['route_removed']),
+                         (1, 'native_close_subtree_protected', False))
+        self.assertNotIn('descendant', result)
+        self.assertNotIn('natively', result['note'])
+        self.assert_finish_command(result)
+
+        channel = self.state.action({'op': 'channel-bind', 'project': 'p', 'name': 'work',
+                                     'owner': 'worker', 'description': 'fixture'})
+        self.state.routing_remove('endpoints', ('p', 'worker'))  # Isolate the pinned channel guard.
+        self.archive_cascade_child(late)
+        code, result = await self.cascade_finish(reservation)
+        self.assertEqual((code, result['reason'], result['route_removed'], result['count']),
+                         (1, 'native_close_subtree_protected', False, 2))
+        self.assertIn(self.mid, self.state.messages)
+
+        self.state.action({'op': 'channel-close', 'project': 'p', 'name': 'work',
+                           'expect_generation': channel['generation']})
+        code, result = await self.cascade_finish(reservation)
+        self.assertEqual((code, result['route_removed']), (0, True))
+        self.opener.assert_not_called()
+        self.enqueue.assert_not_called()
+
+    async def test_initial_close_includes_verified_late_child_in_results(self):
+        self.configure_cascade()
+        child = self.add_cascade_child()
+        late = []
+
+        def archive(*_):
+            self.record_native_archive()
+            self.archive_cascade_child(child)
+            late.append(self.add_cascade_child(parent=child[0], archived=True)[0])
+
+        self.opener.side_effect = archive
+        code, result = await self.cascade_close()
+
+        self.assertEqual((code, result['route_removed'], result['count']), (0, True, 3))
+        self.assertEqual([row['id'] for row in result['results']], [child[0], late[0], self.sid])
+        self.assertEqual(result['results'][1]['method'], 'late_native_readback')
         self.assert_only_root_entry()
 
     async def test_cli_unresponsive_close_and_existing_reservation_share_exact_finish_command(self):
@@ -543,6 +719,48 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('subtree or saved profile changed', result['reason'])
         self.sleep.assert_not_called()
         self.enqueue.assert_not_called()
+
+    async def test_cascade_reservation_requires_exact_membership_even_if_late_child_is_archived(self):
+        self.configure_cascade()
+        self.add_cascade_child(archived=True)
+        snapshot = codex_archive.preview_snapshot(self.db)
+        scope = codex_archive.cascade_digest(self.db, self.route, snapshot, [], [])
+        with self.assertRaisesRegex(ValueError, 'subtree or saved profile changed'):
+            await broker.start_self_archive(self.state, {**self.args, 'native_scope': scope,
+                                                         'cascade': {'reviewed': [], 'deferred': [], 'held': []}})
+        self.assertEqual(self.state.route('p', 'target'), self.route)
+        self.available.assert_not_called()
+        self.enqueue.assert_not_called()
+        self.opener.assert_not_called()
+
+    async def test_cascade_queue_requires_exact_membership_even_if_late_child_is_archived(self):
+        self.configure_cascade()
+        self.available.side_effect = lambda _: self.add_cascade_child(archived=True)
+
+        code, result = await self.cascade_close()
+
+        self.assertEqual((code, result['archive_path'], result['route_removed']), (1, 'not_archived', False))
+        self.assertIn('subtree or saved profile changed', result['reason'])
+        self.assertEqual(self.state.route('p', 'target'), self.route)
+        self.enqueue.assert_not_called()
+        self.opener.assert_not_called()
+
+    async def test_legacy_reservation_refuses_even_verified_late_child_after_restart(self):
+        child, _ = self.add_cascade_child(archived=True)
+        _, scope = codex_archive.native_handoff_scope(self.route)
+        reservation = self.state.prepare_close({**self.args, 'native_scope': scope}, self_archive=True)['route']
+        self.assertEqual(json.loads(self.store.path.read_text())['version'], 4)
+        self.state = broker.State(store=self.store)
+        self.add_cascade_child(parent=child, archived=True)
+        self.record_native_archive()
+
+        result = await broker.finish_close(self.state, {**self.finish_args(reservation), 'timeout': .15})
+
+        self.assertEqual((result['archive_path'], result['route_removed']), ('pending_self_archive', False))
+        self.assertEqual(self.state.endpoints[('p', 'target')], reservation)
+        self.assertIn(self.mid, self.state.messages)
+        self.enqueue.assert_not_called()
+        self.opener.assert_not_called()
 
     async def test_legacy_pending_descendant_must_match_exact_archive_after_restart(self):
         child, path = self.add_cascade_child(archived=True)
