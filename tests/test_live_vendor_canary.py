@@ -32,15 +32,12 @@ class CodexDesktopCanary(unittest.TestCase):
         if sys.platform != 'darwin':
             self.skipTest('requires the installed macOS Codex Desktop')
 
-    def test_installed_build_is_verified_for_wake(self):
-        pin = 'codex_wake_open.py VERIFIED_APP_BUILDS'
+    def test_installed_build_has_the_surface_wake_uses(self):
+        pin = 'codex_wake_open.py URL_SCHEME / QUEUE_FLAGS'
         try:
-            with (codex_queue.APP / 'Contents/Info.plist').open('rb') as source:
-                metadata = plistlib.load(source)
-        except (OSError, ValueError, plistlib.InvalidFileException):
-            self.fail(f'{pin}: could not read the installed app Info.plist')
-        observed = metadata.get('CFBundleShortVersionString'), metadata.get('CFBundleVersion')
-        self.assertIn(observed, codex_wake_open.VERIFIED_APP_BUILDS, f'{pin}: installed version/build drifted')
+            codex_wake_open._verify_app_build(codex_wake_open.budget(30))
+        except codex_wake_open.WakeError as error:
+            self.fail(f'{pin}: {error}')
 
     def test_running_desktop_queue_owner_matches_parser(self):
         pin = 'codex_queue.py default_stores / desktop_queue_owner'

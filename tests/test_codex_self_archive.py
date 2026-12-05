@@ -70,6 +70,8 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.write_app_build('26.1117.41037', '29803')
         self.patch(codex_queue, 'APP', new=self.app)
         self.patch(codex_queue, 'verify_signature')
+        self.patch(codex_wake_open, '_queue_help',
+                   return_value='--thread <THREAD>\n--message <TEXT>\n--disable <FEATURE>\n')
         self.opener = self.patch(codex_wake_open, '_open_wake_url')
         self.args = {**self.address, 'expected_route': self.route, 'timeout': 1,
                      'native_scope': codex_archive.native_handoff_scope(self.route)[1]}
@@ -548,9 +550,10 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((closed['archive_path'], closed['route_removed']), ('self_archive', True))
         self.assert_only_root_entry()
 
-    def write_app_build(self, version, build):
+    def write_app_build(self, version, build, schemes=('codex',)):
         self.plist.write_bytes(plistlib.dumps({
             'CFBundleShortVersionString': version, 'CFBundleVersion': build,
+            'CFBundleURLTypes': [{'CFBundleURLSchemes': list(schemes)}],
         }))
 
     def record_archive_bit(self, rollout):
@@ -731,7 +734,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result['wake_requested'], False)
 
     async def test_unsupported_build_keeps_accepted_entry_and_archive_readback(self):
-        self.write_app_build('99.0.1', '1')
+        self.write_app_build('99.0.1', '1', schemes=())
 
         def submit(*_):
             self.record_native_archive()
@@ -743,7 +746,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.enqueue.assert_called_once()
         self.opener.assert_not_called()
         self.assertIs(result['wake_requested'], False)
-        self.assertIn('build has not been verified', result['wake_reason'])
+        self.assertIn('lacks what queue wake uses', result['wake_reason'])
 
     async def test_opener_failure_keeps_close_pending_without_a_second_open(self):
         self.opener.side_effect = OSError('fixture opener failure')

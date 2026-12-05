@@ -317,7 +317,7 @@ class DeliveryMatrixTests(unittest.TestCase):
         self.open_wake.assert_not_called()
 
     def test_queue_acceptance_survives_wake_refusal_and_opener_failure(self):
-        unsupported = 'This Codex Desktop build has not been verified for queue wake'
+        unsupported = 'This Codex Desktop build lacks what queue wake uses'
         opener_failed = 'The Codex Desktop wake request could not be confirmed'
         self.open_wake.side_effect = OSError('private opener diagnostics')
         for reason in (unsupported, opener_failed):

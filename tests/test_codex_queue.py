@@ -606,17 +606,23 @@ class WakePreflightTests(DefaultDesktopFixture):
         patcher = patch.object(codex_queue, 'APP', self.app)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.queue_usage = 'Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>\n' \
+            '      --thread <THREAD>\n      --message <TEXT>\n      --disable <FEATURE>\n'
+        helper = patch.object(codex_wake_open, '_queue_help', lambda timeout: self.queue_usage)
+        helper.start()
+        self.addCleanup(helper.stop)
 
-    def write_build(self, version, build):
+    def write_build(self, version, build, schemes=('codex',)):
         with (self.app / 'Contents/Info.plist').open('wb') as output:
-            plistlib.dump({'CFBundleShortVersionString': version, 'CFBundleVersion': build}, output)
+            plistlib.dump({'CFBundleShortVersionString': version, 'CFBundleVersion': build,
+                           'CFBundleURLTypes': [{'CFBundleURLSchemes': list(schemes)}]}, output)
 
-    def test_verified_build_signatures_and_stores_return_the_owner(self):
+    def test_any_build_with_the_used_surface_returns_the_owner(self):
         for build in (
             ('26.1117.41037', '29803'),
-            ('26.1120.50957', '30866'),
-            ('26.1123.92249', '32874'),
             ('26.1123.101703', '33106'),
+            ('26.1201.41126', '33981'),
+            ('99.0.1', '1'),
         ):
             with self.subTest(build=build):
                 self.write_build(*build)
@@ -628,16 +634,22 @@ class WakePreflightTests(DefaultDesktopFixture):
                                                ('-R=' + codex_queue.SIGNATURE, str(codex_queue.CLI_BUNDLE))])
                 self.assertEqual(self.owned, [self.state, self.queue])
 
-    def test_an_unverified_app_build_is_named_before_any_signature_check(self):
+    def test_a_missing_url_scheme_is_named_before_any_signature_check(self):
+        self.write_build('99.0.1', '1', schemes=('chatgpt',))
+        self.assertEqual(self.refusal(), 'This Codex Desktop build lacks what queue wake uses '
+                         '(observed 99.0.1/1; missing URL scheme codex)')
+        self.assertEqual(self.signed, [])
+
+    def test_missing_queue_flags_are_named_before_any_signature_check(self):
         self.write_build('99.0.1', '1')
-        self.assertEqual(self.refusal(), 'This Codex Desktop build has not been verified for queue wake '
-                         '(observed 99.0.1/1; accepted 26.1117.41037/29803, '
-                         '26.1120.50957/30866, 26.1123.101703/33106, 26.1123.92249/32874)')
+        self.queue_usage = 'Usage: codex queue --thread <THREAD> --text <TEXT> --disable-all\n'
+        self.assertEqual(self.refusal(), 'This Codex Desktop build lacks what queue wake uses '
+                         '(observed 99.0.1/1; missing codex queue --message, codex queue --disable)')
         self.assertEqual(self.signed, [])
 
     def test_unusable_bundle_fields_cannot_disclose_paths(self):
-        self.write_build(str(self.app), {'value': str(self.cwd)})
-        self.assertIn('observed unknown/unknown; accepted', self.refusal())
+        self.write_build(str(self.app), {'value': str(self.cwd)}, schemes=())
+        self.assertIn('observed unknown/unknown; missing URL scheme codex', self.refusal())
         self.assertNotIn(str(self.cwd), self.refusal())
 
     def test_slow_signatures_and_owner_probe_share_the_preflight_deadline(self):

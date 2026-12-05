@@ -15,12 +15,8 @@ import uuid
 import codex_preview
 import codex_queue
 
-VERIFIED_APP_BUILDS = frozenset({
-    ('26.1117.41037', '29803'),
-    ('26.1120.50957', '30866'),
-    ('26.1123.92249', '32874'),
-    ('26.1123.101703', '33106'),
-})
+URL_SCHEME = 'codex'
+QUEUE_FLAGS = ('--thread', '--message', '--disable')
 APP_SIGNATURE = codex_queue.SIGNATURE.replace('identifier "codex"', 'identifier "com.openai.codex"')
 QUEUED_WAKE_TIMEOUT = 30.0  # a loaded machine spends 4-5 s per codesign; leave time for the opener
 MARKER = 'AB_WAKE_TEST_OK'
@@ -99,21 +95,47 @@ def _owner(queue, remaining):
     return owner
 
 
-def _verify_app_build(remaining):
-    app = codex_queue.APP
-    with (app / 'Contents/Info.plist').open('rb') as source:
-        metadata = plistlib.load(source)
+def _app_build():
+    """Informational version/build of the installed Desktop app; never a gate."""
+    try:
+        with (codex_queue.APP / 'Contents/Info.plist').open('rb') as source:
+            metadata = plistlib.load(source)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        metadata = {}
     if not isinstance(metadata, dict):
         metadata = {}
-    observed = tuple(
+    return tuple(
         value if isinstance(value, str) and re.fullmatch(r'[0-9][0-9A-Za-z.]{0,63}', value) else 'unknown'
         for value in (metadata.get('CFBundleShortVersionString'), metadata.get('CFBundleVersion'))
-    )
-    if observed not in VERIFIED_APP_BUILDS:
-        accepted = ', '.join(f'{version}/{build}' for version, build in sorted(VERIFIED_APP_BUILDS))
-        raise WakeError('This Codex Desktop build has not been verified for queue wake '
-                        f'(observed {observed[0]}/{observed[1]}; accepted {accepted})')
-    _preflight_probe('app signature check', codex_queue.verify_signature, remaining, app, APP_SIGNATURE)
+    ), metadata
+
+
+def _url_schemes(metadata):
+    schemes = set()
+    for entry in metadata.get('CFBundleURLTypes') or ():
+        if isinstance(entry, dict):
+            schemes.update(value for value in entry.get('CFBundleURLSchemes') or () if isinstance(value, str))
+    return schemes
+
+
+def _queue_help(timeout):
+    return subprocess.run([str(codex_queue.CLI), 'queue', '--help'], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=timeout, check=True).stdout
+
+
+def _verify_app_build(remaining):
+    """Check only the surface the bridge uses: the wake URL scheme and the queue CLI flags."""
+    (version, build), metadata = _app_build()
+    missing = []
+    if URL_SCHEME not in _url_schemes(metadata):
+        missing.append(f'URL scheme {URL_SCHEME}')
+    usage = _preflight_probe('queue CLI check', _queue_help, remaining)
+    missing.extend(f'codex queue {flag}' for flag in QUEUE_FLAGS
+                   if not re.search(rf'(?<![\w-]){re.escape(flag)}(?![\w-])', usage))
+    if missing:
+        raise WakeError('This Codex Desktop build lacks what queue wake uses '
+                        f'(observed {version}/{build}; missing {", ".join(missing)})')
+    _preflight_probe('app signature check', codex_queue.verify_signature, remaining, codex_queue.APP, APP_SIGNATURE)
 
 
 def _open_wake_url(thread, timeout):
