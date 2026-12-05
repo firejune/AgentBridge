@@ -90,6 +90,17 @@ class WorktreeTests(unittest.TestCase):
         self.assertTrue(Path(created['path']).is_dir())
         self.assertEqual(run(self.repo, 'branch', '--list', created['branch']).strip(), '+ ' + created['branch'])
 
+    def retained_refs(self):
+        return run(self.repo, 'for-each-ref', '--format=%(refname) %(objectname)', wt.CLOSED_REFS).splitlines()
+
+    def assert_retained(self, result, created, tip):
+        retained_ref = wt.CLOSED_REFS + tip
+        self.assertEqual(result['retained_ref'], retained_ref)
+        self.assertEqual(result['retained_tip'], tip)
+        self.assertIn(f'{retained_ref} {tip}', self.retained_refs())
+        self.assertFalse(Path(created['path']).exists())
+        self.assertEqual(run(self.repo, 'branch', '--list', created['branch']), '')
+
     def test_close_removes_landed_tree_from_nested_route_cwd(self):
         sid = str(uuid.uuid4())
         created = self.new(session=sid)
@@ -106,16 +117,33 @@ class WorktreeTests(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertNotIn(str(path), run(self.repo, 'worktree', 'list', '--porcelain'))
         self.assertEqual(run(self.repo, 'branch', '--list', created['branch']), '')
+        self.assertEqual(self.retained_refs(), [])
 
-    def test_close_keeps_dirty_unlanded_and_unowned_trees_and_main(self):
+    def test_close_retains_unproven_tip_and_its_ancestors(self):
+        sid = str(uuid.uuid4())
+        created = self.new(session=sid)
+        path = created['path']
+        self.commit(path)
+        parent = run(path, 'rev-parse', 'HEAD')
+        self.commit(path, 'c.txt')
+        tip = run(path, 'rev-parse', 'HEAD')
+        self.mock_worktree_probes()
+        with mock.patch.object(bridge.sessions, 'close_claude', return_value={'closed': True, 'session': sid}):
+            code, result = self.close_runner(path, sid=sid, transport='claude-peer')
+        self.assertEqual((code, result['closed'], result['route_removed'], result['worktree']['removed']),
+                         (0, True, True, True))
+        self.assertEqual(result['worktree']['retention_reason'], 'changed paths differ from origin/main')
+        self.assert_retained(result['worktree'], created, tip)
+        run(self.repo, 'merge-base', '--is-ancestor', parent, result['worktree']['retained_ref'])
+
+    def test_close_keeps_dirty_and_unowned_trees_and_main(self):
         self.mock_worktree_probes()
         dirty = self.new(issue='dirty')
+        self.commit(dirty['path'])
         (Path(dirty['path']) / 'dirty.txt').touch()
-        unlanded = self.new(issue='unlanded')
-        self.commit(unlanded['path'])
         unowned = self.new(issue='unowned')
         wt.owner_path(unowned['path']).unlink()
-        cases = [(dirty['path'], 'dirty', dirty), (unlanded['path'], 'not landed', unlanded),
+        cases = [(dirty['path'], 'dirty', dirty),
                  (unowned['path'], 'no OWNER.json', unowned), (self.repo, 'main checkout', None)]
         for cwd, reason, created in cases:
             with self.subTest(reason=reason):
@@ -125,6 +153,7 @@ class WorktreeTests(unittest.TestCase):
                 self.assertIn(reason, result['worktree']['reason'])
                 if created:
                     self.assert_worktree_kept(created)
+        self.assertEqual(self.retained_refs(), [])
 
     def test_close_exempts_live_owner_when_it_is_the_calling_session(self):
         caller, runner = str(uuid.uuid4()), str(uuid.uuid4())
@@ -434,6 +463,95 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(row['action'],'keep')
         self.assertIn('not landed: changed paths differ from origin/main',row['reasons'])
         self.assertTrue(path.exists())
+        self.assertEqual(self.retained_refs(), [])
+
+    def test_sweep_expires_only_exact_origin_ancestors_without_linked_worktrees(self):
+        self.mock_worktree_probes()
+        created = self.new()
+        self.commit(created['path'])
+        _, removed, _ = self.wt_remove_cli(created['path'])
+        ref, tip = removed['retained_ref'], removed['retained_tip']
+        self.land_squash(created['path'])
+        run(self.repo, 'merge', '--no-ff', '-qm', 'merge retained history', ref)
+        local_main = run(self.repo, 'rev-parse', 'main')
+        self.assertEqual([e['path'] for e in wt.worktrees(self.repo)], [str(self.repo)])
+        row, = self.sweep(apply=True)['retained_refs']
+        self.assertEqual((row['action'], row['reason']), ('keep', 'tip is not reachable from the origin base'))
+        run(self.repo, 'push', '-q', 'origin', 'main')
+        row, = self.sweep(apply=True, base='missing')['retained_refs']
+        self.assertEqual((row['action'], row['reason']), ('keep', 'no configured origin base'))
+        report = self.sweep()
+        row, = report['retained_refs']
+        self.assertEqual((row['action'], row['base'], row['base_tip'], row['result']),
+                         ('expire', 'refs/remotes/origin/main', local_main, {'expired': False, 'reason': 'dry run'}))
+        self.assertEqual(self.retained_refs(), [f'{ref} {tip}'])
+        self.assertIn(ref, wt.text(report, sweep_mode=True))
+
+        report = self.sweep(apply=True, base='main')
+        self.assertEqual(report['summary']['retention_expired'], 1)
+        self.assertEqual(report['retained_refs'][0]['result'], {'expired': True})
+        self.assertEqual(self.retained_refs(), [])
+        run(self.repo, 'merge-base', '--is-ancestor', tip, 'origin/main')
+
+    def test_sweep_keeps_foreign_and_symbolic_refs(self):
+        tip = run(self.repo, 'rev-parse', 'origin/main')
+        foreign = wt.CLOSED_REFS + 'external'
+        symbolic = wt.CLOSED_REFS + tip
+        run(self.repo, 'update-ref', foreign, tip)
+        run(self.repo, 'symbolic-ref', symbolic, 'refs/remotes/origin/main')
+        report = self.sweep(apply=True)
+        self.assertEqual({row['ref']: row['action'] for row in report['retained_refs']},
+                         {foreign: 'keep', symbolic: 'keep'})
+        self.assertEqual(run(self.repo, 'symbolic-ref', symbolic), 'refs/remotes/origin/main')
+        self.assertEqual(run(self.repo, 'rev-parse', foreign), tip)
+
+    def test_sweep_ignores_replacement_history_and_non_origin_base(self):
+        self.mock_worktree_probes()
+        created = self.new()
+        self.commit(created['path'])
+        _, removed, _ = self.wt_remove_cli(created['path'])
+        ref, tip = removed['retained_ref'], removed['retained_tip']
+        base = run(self.repo, 'rev-parse', 'origin/main')
+        replacement = run(self.repo, 'commit-tree', 'main^{tree}', '-p', tip, '-m', 'fake ancestry')
+        run(self.repo, 'replace', base, replacement)
+        run(self.repo, 'merge-base', '--is-ancestor', tip, base)
+        row, = self.sweep(apply=True)['retained_refs']
+        self.assertEqual(row['action'], 'keep')
+        run(self.repo, 'update-ref', 'refs/heads/other', tip)
+        run(self.repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/heads/other')
+        row, = self.sweep(apply=True)['retained_refs']
+        self.assertEqual((row['action'], row['base']), ('keep', 'refs/remotes/origin/main'))
+        self.assertEqual(self.retained_refs(), [f'{ref} {tip}'])
+
+    def test_sweep_expiry_cas_refuses_base_rewind_or_retained_tip_change(self):
+        self.mock_worktree_probes()
+        created = self.new()
+        old_base = run(self.repo, 'rev-parse', 'origin/main')
+        self.commit(created['path'])
+        _, removed, _ = self.wt_remove_cli(created['path'])
+        ref, tip = removed['retained_ref'], removed['retained_tip']
+        origin_main = 'refs/remotes/origin/main'
+        run(self.repo, 'update-ref', origin_main, tip, old_base)
+        real_expire = wt.expire_retention
+
+        def sweep_with_race(moved_ref):
+            def move_ref(row):
+                run(self.repo, 'update-ref', moved_ref, old_base, tip)
+                return real_expire(row)
+
+            buffer = io.StringIO()
+            with mock.patch.object(wt, 'expire_retention', side_effect=move_ref), contextlib.redirect_stdout(buffer):
+                code = bridge.main(['wt', 'sweep', '--workspace', str(self.ws), '--apply'])
+            report = json.loads(buffer.getvalue())
+            row, = report['retained_refs']
+            self.assertEqual((code, row['action'], row['result']['expired']), (1, 'expire', False))
+            self.assertIn(moved_ref, row['result']['reason'])
+
+        sweep_with_race(origin_main)
+        self.assertEqual(self.retained_refs(), [f'{ref} {tip}'])
+        run(self.repo, 'update-ref', origin_main, tip, old_base)
+        sweep_with_race(ref)
+        self.assertEqual(self.retained_refs(), [f'{ref} {old_base}'])
 
     def test_keeps_open_and_closed_unmerged_prs(self):
         path = Path(self.new()['path'])
@@ -530,8 +648,9 @@ class WorktreeTests(unittest.TestCase):
         path = Path(self.new()['path'])
         row = self.row(self.sweep(),path)
         self.assertEqual(row['action'],'remove')
+        entry = next(e for e in wt.worktrees(self.repo) if e['path'] == str(path))
         (path/'late.txt').write_text('x')
-        self.assertEqual(wt.remove(row),{'removed':False,'reason':'became dirty'})
+        self.assertEqual(wt.remove(row, expected_entry=entry), {'removed': False, 'reason': 'became dirty'})
         self.assertTrue(path.exists())
 
     def test_bridge_cli_routes_wt(self):
@@ -568,6 +687,131 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(result, {'path': str(path), 'branch': created['branch'], 'removed': True})
         self.assertFalse(path.exists())
         self.assertEqual(run(self.repo, 'branch', '--list', created['branch']), '')
+        self.assertEqual(self.retained_refs(), [])
+
+    def test_wt_remove_reuses_exact_retention_ref(self):
+        self.mock_worktree_probes()
+        first = self.new()
+        self.commit(first['path'])
+        tip = run(first['path'], 'rev-parse', 'HEAD')
+        second = self.new(issue='same-tip')
+        run(second['path'], 'reset', '--hard', tip)
+        for created in (first, second):
+            code, result, err = self.wt_remove_cli(created['path'])
+            self.assertEqual((code, result['removed'], err), (0, True, ''))
+            self.assert_retained(result, created, tip)
+        self.assertEqual(self.retained_refs(), [f'{wt.CLOSED_REFS}{tip} {tip}'])
+
+    def test_unproven_removal_keeps_closed_pr_live_discovery_and_held_trees(self):
+        self.mock_worktree_probes()
+        created = self.new()
+        self.commit(created['path'])
+        branch = created['branch']
+        path = created['path']
+        closed = {'number': 19, 'state': 'CLOSED', 'url': 'u', 'headRefName': branch}
+        for probe, value, reason in (
+            (wt.gh_pulls, {branch: [closed]}, 'closed without merging'),
+            (wt.gh_pulls, 'lookup failed', 'PR lookup failed'),
+            (wt.live_sessions, ([], {'codex': 'probe unavailable'}), 'codex session discovery failed'),
+            (wt.open_files, [(42, 'worker', path)], 'processes have files or cwd inside'),
+        ):
+            with self.subTest(reason=reason):
+                previous = probe.return_value
+                probe.return_value = value
+                code, result, _ = self.wt_remove_cli(path)
+                probe.return_value = previous
+                self.assertEqual((code, result['removed']), (1, False))
+                self.assertIn(reason, result['reason'])
+                self.assert_worktree_kept(created)
+                self.assertEqual(self.retained_refs(), [])
+
+    def test_detached_pin_with_unique_history_is_kept_even_with_equal_content(self):
+        self.mock_worktree_probes()
+        created = self.new(issue='pin', detach='origin/main')
+        path = created['path']
+        run(path, 'commit', '--allow-empty', '-qm', 'detached checkpoint')
+        code, result, _ = self.wt_remove_cli(path)
+        self.assertEqual((code, result['removed']), (1, False))
+        self.assertIn('detached HEAD is not reachable', result['reason'])
+        self.assertTrue(Path(path).is_dir())
+        self.assertEqual(self.retained_refs(), [])
+
+    def test_retention_ref_collision_never_overwrites_ref_or_removes_worktree(self):
+        self.mock_worktree_probes()
+        created = self.new()
+        self.commit(created['path'])
+        tip = run(created['path'], 'rev-parse', 'HEAD')
+        ref = wt.CLOSED_REFS + tip
+        base = run(self.repo, 'rev-parse', 'origin/main')
+        run(self.repo, 'update-ref', ref, base)
+        code, result, _ = self.wt_remove_cli(created['path'])
+        self.assertEqual((code, result['removed']), (1, False))
+        self.assertIn('retention ref collision', result['reason'])
+        self.assertEqual(self.retained_refs(), [f'{ref} {base}'])
+        self.assert_worktree_kept(created)
+
+    def test_retention_survives_late_dirty_worktree_refusal(self):
+        self.mock_worktree_probes()
+        created = self.new()
+        path = Path(created['path'])
+        self.commit(path)
+        tip = run(path, 'rev-parse', 'HEAD')
+        real_git = wt.git
+
+        def dirty_at_remove(cwd, *args, **kwargs):
+            if args[:2] == ('worktree', 'remove'):
+                (path / 'late.txt').touch()
+            return real_git(cwd, *args, **kwargs)
+
+        with mock.patch.object(wt, 'git', side_effect=dirty_at_remove):
+            code, result, _ = self.wt_remove_cli(path)
+        self.assertEqual((code, result['removed'], result['retained_tip']), (1, False, tip))
+        self.assertIn(f'{result["retained_ref"]} {tip}', self.retained_refs())
+        self.assert_worktree_kept(created)
+        self.assertTrue((path / 'late.txt').exists())
+
+    def test_branch_tip_move_at_deletion_leaves_branch_and_retention(self):
+        self.mock_worktree_probes()
+        created = self.new()
+        path = created['path']
+        self.commit(path)
+        tip = run(path, 'rev-parse', 'HEAD')
+        late = run(path, 'commit-tree', 'HEAD^{tree}', '-p', tip, '-m', 'late commit')
+        branch_ref = f'refs/heads/{created["branch"]}'
+        real_transaction = wt.ref_transaction
+
+        def advance_at_delete(repo, *operations):
+            if f'delete {branch_ref} {tip}' in operations:
+                run(repo, 'update-ref', branch_ref, late, tip)
+            return real_transaction(repo, *operations)
+
+        with mock.patch.object(wt, 'ref_transaction', side_effect=advance_at_delete):
+            code, result, _ = self.wt_remove_cli(path)
+        self.assertEqual((code, result['removed'], result['worktree_removed']), (1, False, True))
+        self.assertIn('branch deletion failed', result['reason'])
+        self.assertFalse(Path(path).exists())
+        self.assertEqual(run(self.repo, 'rev-parse', branch_ref), late)
+        self.assertEqual(self.retained_refs(), [f'{result["retained_ref"]} {tip}'])
+
+    def test_symbolic_retention_swap_at_deletion_keeps_branch(self):
+        self.mock_worktree_probes()
+        created = self.new()
+        self.commit(created['path'])
+        tip = run(created['path'], 'rev-parse', 'HEAD')
+        retained_ref = wt.CLOSED_REFS + tip
+        branch_ref = f'refs/heads/{created["branch"]}'
+        real_transaction = wt.ref_transaction
+
+        def replace_at_delete(repo, *operations):
+            if f'delete {branch_ref} {tip}' in operations:
+                run(repo, 'symbolic-ref', retained_ref, branch_ref)
+            return real_transaction(repo, *operations)
+
+        with mock.patch.object(wt, 'ref_transaction', side_effect=replace_at_delete):
+            code, result, _ = self.wt_remove_cli(created['path'])
+        self.assertEqual((code, result['removed'], result['worktree_removed']), (1, False, True))
+        self.assertIn(f'expected a direct ref: {retained_ref}', result['reason'])
+        self.assertEqual(run(self.repo, 'rev-parse', branch_ref), tip)
 
     def test_wt_remove_refuses_open_pr_dirty_and_unowned_with_stderr_line(self):
         pr_wt = self.new(issue='pr')
@@ -630,6 +874,8 @@ class WorktreeTests(unittest.TestCase):
     def test_wt_remove_name_form_resolves_same_worktree_as_path_form(self):
         created = self.new(agent='claude', issue='42')
         self.commit(created['path'])
+        dirty = Path(created['path']) / 'dirty.txt'
+        dirty.touch()
         self.mock_worktree_probes()
         by_path = self.wt_remove_cli(created['path'])
         by_flags = self.wt_remove_cli('proj/claude-42', '--workspace', str(self.ws), '--root', str(self.root))
@@ -640,6 +886,7 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(by_path, by_env)
         self.assertEqual(by_flags[1]['path'], created['path'])
 
+        dirty.unlink()
         self.land_squash(created['path'])
         with mock.patch.dict(os.environ, {wt.WORKSPACE_ENV: str(self.ws)}):
             code, result, err = self.wt_remove_cli('proj/claude-42')
@@ -761,11 +1008,12 @@ class WorktreeTests(unittest.TestCase):
         pulls = {'train/batch': [merged_train_pr]}
         self.mock_worktree_probes(pulls=pulls)
 
-        code, result = self.close_runner(unmerged['path'])
+        code, result = self.close_runner(unmerged['path'], '--landed-in', '40')
         self.assertEqual((code, result['closed'], result['route_removed'], result['worktree']['removed']),
                          (1, True, True, False))
-        self.assertEqual(result['worktree']['reason'], 'not landed: changed paths differ from origin/main')
+        self.assertIn('is not an ancestor of PR #40 head', result['worktree']['reason'])
         self.assert_worktree_kept(unmerged)
+        self.assertEqual(self.retained_refs(), [])
 
         # A train PR that is still OPEN, CLOSED without merging, or merged into a non-base branch never lands a runner.
         for number, state, base_branch, expected in [
@@ -777,17 +1025,13 @@ class WorktreeTests(unittest.TestCase):
                 created, runner_head, train_head, _, pr_row = self.squashed_train_setup(
                     pr_number=number, state=state, base_branch=base_branch)
                 self.mock_worktree_probes(pulls={'train/batch': [pr_row]})
-                auto_code, auto_res = self.close_runner(created['path'])
-                self.assertEqual((auto_code, auto_res['worktree']['removed']), (1, False))
-                self.assertEqual(auto_res['worktree']['reason'], 'not landed: changed paths differ from origin/main')
-                self.assert_worktree_kept(created)
-
                 named_code, named_res = self.close_runner(created['path'], '--landed-in', str(number))
                 self.assertEqual((named_code, named_res['worktree']['removed']), (1, False))
                 self.assertIn(expected, named_res['worktree']['reason'])
                 self.assertIn(runner_head, named_res['worktree']['reason'])
                 self.assertIn(train_head, named_res['worktree']['reason'])
                 self.assert_worktree_kept(created)
+                self.assertEqual(self.retained_refs(), [])
 
     def test_runner_head_not_in_named_pr_is_refused_naming_both_shas(self):
         _, _, train_head, squash_sha, train_pr = self.squashed_train_setup(pr_number=50)

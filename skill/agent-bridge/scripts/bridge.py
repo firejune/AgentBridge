@@ -1151,7 +1151,7 @@ def add_session_commands(sub):
                    help='Removed (#212): Agent Bridge never writes Codex state; the flag only reports that')
     p.add_argument('--keep-route',action='store_true',help='Close the session but keep the route registered')
     p.add_argument('--remove-worktree', action='store_true',
-                   help='After verified close and route removal, remove the eligible linked worktree and branch')
+                   help='After verified close, remove the eligible linked worktree and retain unproven commits locally')
     p.add_argument('--landed-in', metavar='PR_OR_SHA',
                    help='With --remove-worktree, verify HEAD is an ancestor of this merged PR (#N, N, URL, or squash/head SHA)')
     p.add_argument('--timeout',type=float,default=10)

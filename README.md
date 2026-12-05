@@ -250,18 +250,20 @@ Keep the main repository checkout clean on `main` and isolate every agent's work
 ```bash
 python3 "$bridge_cli" wt new . agy-worker 42 --slug fix-bug --provider agy --session UUID
 python3 "$bridge_cli" wt list --text
-python3 "$bridge_cli" wt remove my-app/agy-worker-42  # Remove one closed runner's worktree after a late merge
-python3 "$bridge_cli" wt sweep          # Dry-run cleanup of merged worktrees whose owner session is gone
-python3 "$bridge_cli" wt sweep --apply  # Remove eligible worktrees and branches
+python3 "$bridge_cli" wt remove my-app/agy-worker-42  # Remove one closed runner's eligible worktree
+python3 "$bridge_cli" wt sweep          # Preview worktree removal and retention ref expiry
+python3 "$bridge_cli" wt sweep --apply  # Remove eligible worktrees and expire reachable refs
 ```
 
-After landing, run this from outside the runner's worktree to archive the session, remove its route, and remove the eligible worktree and branch:
+Run this from outside the runner's worktree to archive the session, remove its route, and remove the eligible worktree and branch:
 
 ```bash
 python3 "$bridge_cli" close agy-worker --project my-app --archive --remove-worktree --retro-file /absolute/retro.txt
 ```
 
-The worktree must be clean, landed, unused, and have an `OWNER.json` record in the managed worktree root. A runner merged into a squash-merged train whose later commits edited the same files still counts as landed when a merged PR head contains the runner `HEAD`; you can also pass `--landed-in PR_OR_SHA` (`#N`, `N`, URL, or squash/PR-head SHA) on `close --remove-worktree` or `wt remove` to verify a specific merged PR (refused naming both SHAs when `HEAD` is not an ancestor; there is no `--force`). If close succeeds but removal is refused, the command exits 1 and reports `worktree.reason`. When the PR merges after the session was already closed, run `wt remove PATH` (a worktree path or `<repo>/<agent>-<issue>`); any refusal exits 1 and prints `refused: <path>: <reason>` on stderr. For a pending Codex archive, add `--remove-worktree` to the follow-up `--finish` command.
+The worktree must be clean, unused, and have an `OWNER.json` record in the managed root. If automatic landing proof is the only missing check for a branched worktree, explicit `close --remove-worktree` and `wt remove PATH` first save its exact tip under `refs/bridge/closed/<tip>` in local Git. The result identifies the ref and tip. Pass `--landed-in PR_OR_SHA` (`#N`, `N`, URL, or squash/PR-head SHA) to require proof from the named merged PR. Detached worktrees require ancestry on the origin base. A removal refusal exits 1 and reports `worktree.reason` on close or `refused: <path>: <reason>` on `wt remove`. For a pending Codex archive, add `--remove-worktree` to the follow-up `--finish` command.
+
+`wt sweep` keeps unproven worktrees and previews retained refs even after their worktrees are gone. `--apply` expires a retained ref only when the exact commit is an ancestor of the configured local `origin` base. [Removal and recovery details](skill/agent-bridge/references/usage.md#removing-worktrees).
 
 ### 5. Broker Persistence & Optional `launchd` Supervision
 

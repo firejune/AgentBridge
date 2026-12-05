@@ -4,6 +4,8 @@
 Git state cannot tell whether a worktree is in use, so sweep removes a worktree
 only when it is clean, its work has landed on the base branch, its owner
 session is not alive, and no live session cwd and no open file is inside it.
+Explicit removal can retain an unproven branch tip in a local Git ref. Sweep
+expires that ref only after the exact commit is reachable from the origin base.
 Landing checks base content and merged PR heads (exact tip, rebase patch-id twin,
 or ancestor of a squash-merged train head): squash merges never make the branch
 an ancestor of the base. This module depends on sessions.py only for live
@@ -15,13 +17,20 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import subprocess
 import sys
+import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sessions
 
 OWNER_FILE = 'OWNER.json'
+CLOSED_REFS = 'refs/bridge/closed/'
+ORIGIN_REFS = 'refs/remotes/origin/'
+EXACT_HISTORY_ENV = {'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_GRAFT_FILE': os.devnull,
+                     'GIT_NO_LAZY_FETCH': '1'}
 ROOT_ENV = 'AGENT_BRIDGE_WT_ROOT'
 WORKSPACE_ENV = 'AGENT_BRIDGE_WORKSPACE'
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
@@ -43,9 +52,10 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 
-def git(cwd, *args, check=True):
+def git(cwd, *args, check=True, env=None):
     result = subprocess.run(['git', '-C', str(cwd), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            stdin=subprocess.DEVNULL, text=True, timeout=60)
+                            stdin=subprocess.DEVNULL, env={**os.environ, **env} if env else None,
+                            text=True, timeout=60)
     if check and result.returncode:
         raise WorktreeError(f'git {" ".join(args)} failed in {cwd}: {result.stderr.strip()[-500:]}')
     return result
@@ -537,28 +547,132 @@ def pr_state(pulls, branch, head=None):
 
 def base_ref(repo, base=None):
     names = [f'origin/{base}'] if base else []
-    head = git(repo, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD', check=False).stdout.strip()
+    head = git(repo, 'symbolic-ref', '--quiet', '--no-recurse', ORIGIN_REFS + 'HEAD', check=False).stdout.strip()
+    head = head.removeprefix('refs/remotes/') if head.startswith(ORIGIN_REFS) else None
     names += [n for n in (head, 'origin/main', 'origin/master') if n]
     return next((n for n in names if git(repo, 'rev-parse', '--verify', '--quiet', f'{n}^{{commit}}',
                                          check=False).returncode == 0), None)
 
 
-def content_landed(path, base):
+def ref_rows(repo, prefix):
+    result = git(repo, 'for-each-ref', '--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)',
+                 prefix, env=EXACT_HISTORY_ENV)
+    return [line.split('\0') for line in result.stdout.split('\n') if line]
+
+
+def origin_base(repo, base):
+    if base is not None:
+        candidates = [ORIGIN_REFS + base]
+    else:
+        head = git(repo, 'symbolic-ref', '--quiet', '--no-recurse', ORIGIN_REFS + 'HEAD', check=False).stdout.strip()
+        candidates = [head, ORIGIN_REFS + 'main', ORIGIN_REFS + 'master']
+    for name in candidates:
+        if name.startswith(ORIGIN_REFS):
+            for ref, oid, kind, symref in ref_rows(repo, name):
+                if ref == name and kind == 'commit' and not symref:
+                    return ref, oid
+    return None, None
+
+
+def exact_ancestor(repo, tip, base_oid):
+    result = git(repo, 'merge-base', '--is-ancestor', tip, base_oid, check=False, env=EXACT_HISTORY_ENV)
+    if result.returncode not in (0, 1):
+        raise WorktreeError('could not verify Git ancestry')
+    return result.returncode == 0
+
+
+def ref_transaction(repo, *operations):
+    """Check ref types under Git's transaction locks, since oid CAS also accepts symrefs."""
+    commands = ''.join(f'option no-deref\n{operation}\n' for operation in operations)
+    expected = b'start: ok\nprepare: ok\n'
+    args = ['git', '-C', str(repo), 'update-ref', '--stdin']
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+            env={**os.environ, **EXACT_HISTORY_ENV}) as proc:
+        try:
+            proc.stdin.write(f'start\n{commands}prepare\n'.encode())
+            proc.stdin.flush()
+            deadline = time.monotonic() + 60
+            response = b''
+            with selectors.DefaultSelector() as ready:
+                ready.register(proc.stdout, selectors.EVENT_READ)
+                while len(response) < len(expected):
+                    if not ready.select(max(0, deadline - time.monotonic())):
+                        raise WorktreeError('Git ref transaction prepare timed out')
+                    chunk = proc.stdout.read1(len(expected) - len(response))
+                    if not chunk:
+                        break
+                    response += chunk
+            if response == expected:
+                for operation in operations:
+                    ref = operation.split()[1]
+                    symbolic = git(repo, 'symbolic-ref', '--quiet', '--no-recurse', ref, check=False)
+                    if symbolic.returncode != 1:
+                        raise WorktreeError(f'expected a direct ref: {ref}')
+                proc.communicate(b'commit\n', timeout=60)
+                if proc.returncode == 0:
+                    return
+            errors.seek(0)
+            detail = errors.read().decode(errors='replace').strip()[-500:]
+            raise WorktreeError(f'Git ref transaction failed: {detail or "prepare was not confirmed"}')
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.communicate(timeout=1)  # EOF aborts an uncommitted transaction.
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+
+
+def retention_candidates(repo, base):
+    refs = ref_rows(repo, CLOSED_REFS)
+    if not refs:
+        return []
+    base_name, base_oid = origin_base(repo, base)
+    rows = []
+    for ref, tip, kind, symref in refs:
+        row = {'repo': str(repo), 'ref': ref, 'tip': tip, 'base': base_name, 'base_tip': base_oid, 'action': 'keep'}
+        if ref != CLOSED_REFS + tip or kind != 'commit' or symref:
+            row['reason'] = 'not a direct retained tip matching its ref name'
+        elif not base_oid:
+            row['reason'] = 'no configured origin base'
+        else:
+            try:
+                if exact_ancestor(repo, tip, base_oid):
+                    row['action'] = 'expire'
+                else:
+                    row['reason'] = 'tip is not reachable from the origin base'
+            except WorktreeError as error:
+                row['reason'] = str(error)
+        rows.append(row)
+    return rows
+
+
+def expire_retention(row):
+    try:
+        ref_transaction(row['repo'], f'verify {row["base"]} {row["base_tip"]}',
+                        f'delete {row["ref"]} {row["tip"]}')
+    except (WorktreeError, OSError, subprocess.SubprocessError) as error:
+        return {'expired': False, 'reason': str(error)}
+    return {'expired': True}
+
+
+def content_landed(path, base, head='HEAD'):
     """Every path the branch changed (merge-base to tip) is identical on base."""
-    fork = git(path, 'merge-base', base, 'HEAD', check=False)
+    fork = git(path, 'merge-base', base, head, check=False)
     if fork.returncode:
         return False, f'no merge-base with {base}'
     # -z: names arrive verbatim (no C-quoting of non-ASCII, spaces or quotes); :(literal) stops glob magic.
-    names = git(path, 'diff', '-z', '--no-renames', '--name-only', fork.stdout.strip(), 'HEAD').stdout
+    names = git(path, 'diff', '-z', '--no-renames', '--name-only', fork.stdout.strip(), head).stdout
     changed = [p for p in names.split('\0') if p]
     if not changed:
         return True, 'no changes beyond the merge-base'
-    same = git(path, 'diff', '--quiet', '--no-renames', 'HEAD', base, '--',
+    same = git(path, 'diff', '--quiet', '--no-renames', head, base, '--',
                *(f':(literal){p}' for p in changed), check=False).returncode == 0
     return same, (f'{len(changed)} changed paths equal {base}' if same else f'changed paths differ from {base}')
 
 
-def rebase_twin_landed(path, base, pr):
+def rebase_twin_landed(path, base, pr, head='HEAD'):
     """True when a merged PR's head has the same non-empty branch-diff patch-id against base as HEAD."""
     oid, number = pr.get('head'), pr.get('number')
     try:
@@ -582,7 +696,7 @@ def rebase_twin_landed(path, base, pr):
             parts = patched.stdout.decode('ascii', 'replace').split()
             return parts[0] if parts else None
 
-        head_id = branch_patch_id('HEAD')
+        head_id = branch_patch_id(head)
         return bool(head_id and head_id == branch_patch_id(oid))
     except (OSError, subprocess.SubprocessError):
         return False
@@ -603,10 +717,12 @@ def last_touched(path):
     return datetime.fromtimestamp(max(stamps), timezone.utc).isoformat(timespec='seconds') if stamps else None
 
 
-def assess(repo, entry, root, live, holders, pulls, base, blockers, *, owner_exemption=None, landed_in=None):
+def assess(repo, entry, root, live, holders, pulls, base, blockers, *, owner_exemption=None, landed_in=None,
+           retain_unlanded=False):
     path = Path(entry['path'])
     resolved = path.resolve() if path.exists() else path
     branch = entry['branch'].removeprefix('refs/heads/') if isinstance(entry.get('branch'), str) else None
+    head = entry.get('HEAD')
     row = {'path': str(path), 'repo': repo.name, 'location': location(resolved, repo, root),
            'branch': branch, 'detached': bool(entry.get('detached')), 'head': (entry.get('HEAD') or '')[:12]}
     reasons = []
@@ -631,11 +747,12 @@ def assess(repo, entry, root, live, holders, pulls, base, blockers, *, owner_exe
         reasons.append('git status failed')
     elif row['dirty']:
         reasons.append(f'dirty: {row["dirty"]} modified or untracked files')
-    row['pr'] = pr_state(pulls, branch, entry.get('HEAD')) if branch else {'state': 'none'}
+    row['pr'] = pr_state(pulls, branch, head) if branch else {'state': 'none'}
+    landing_failure = False
     if row['pr']['state'] == 'open':
         reasons.append(f'PR #{row["pr"]["number"]} is open')
     if landed_in is not None:
-        row['landed'], row['landed_by'] = verify_landed_in(path, entry.get('HEAD'), pulls, base, landed_in)
+        row['landed'], row['landed_by'] = verify_landed_in(path, head, pulls, base, landed_in)
         if not row['landed']:
             reasons.append(f'not landed: {row["landed_by"]}')
             if row['pr']['state'] == 'closed':
@@ -643,23 +760,24 @@ def assess(repo, entry, root, live, holders, pulls, base, blockers, *, owner_exe
     else:
         if row['pr']['state'] == 'closed':
             reasons.append(f'PR #{row["pr"]["number"]} was closed without merging')
-        merged_here = row['pr']['state'] == 'merged' and row['pr'].get('head') == entry.get('HEAD')
+        merged_here = row['pr']['state'] == 'merged' and head and row['pr'].get('head') == head
         if merged_here:
             row['landed'], row['landed_by'] = True, f'PR #{row["pr"]["number"]} merged at this HEAD'
-        elif row['pr']['state'] == 'merged' and base and rebase_twin_landed(path, base, row['pr']):
+        elif row['pr']['state'] == 'merged' and base and rebase_twin_landed(path, base, row['pr'], head):
             row['landed'], row['landed_by'] = True, f'PR #{row["pr"]["number"]} merged a rebase of this HEAD (same patch-id)'
         elif row['pr']['state'] in ('none', 'unknown', 'merged'):
             # A merged PR whose head is neither HEAD nor a rebase twin falls back to the content test,
             # then checks whether any merged PR head (such as a squash-merged train) contains HEAD.
             if base:
-                row['landed'], row['landed_by'] = content_landed(path, base)
+                row['landed'], row['landed_by'] = content_landed(path, base, head)
                 if not row['landed']:
-                    covering = merged_pr_ancestor_landed(path, entry.get('HEAD'), pulls, base)
+                    covering = merged_pr_ancestor_landed(path, head, pulls, base)
                     if covering is not None:
                         row['landed'], row['landed_by'] = True, covering
             else:
                 row['landed'], row['landed_by'] = False, 'no origin base branch to compare with'
             if not row['landed']:
+                landing_failure = True
                 reasons.append(f'not landed: {row["landed_by"]}')
         else:
             row['landed'] = False
@@ -679,12 +797,20 @@ def assess(repo, entry, root, live, holders, pulls, base, blockers, *, owner_exe
     if row['open_by']:
         reasons.append(f'{len(row["open_by"])} processes have files or cwd inside')
     reasons.extend(blockers)
+    if not reasons and row['detached']:
+        _, base_oid = origin_base(repo, expected_base_branch(base))
+        if not head or not base_oid or not exact_ancestor(repo, head, base_oid):
+            reasons.append('detached HEAD is not reachable from the origin base')
     row['last_touched'] = last_touched(path)
-    return {**row, 'action': 'keep' if reasons else 'remove', 'reasons': reasons}
+    action = 'keep' if reasons else 'remove'
+    if (retain_unlanded and landing_failure and len(reasons) == 1 and row['location'] == 'root'
+            and branch and not row['detached'] and owner and owner.get('purpose') != 'pin'):
+        action = 'retain'
+    return {**row, 'action': action, 'reasons': reasons}
 
 
 def survey(workspace=None, root=None, repo_filter=None, base=None, providers=PROVIDERS,
-           live=None, holders=None, pulls_for=None):
+           live=None, holders=None, pulls_for=None, *, sweep_mode=False):
     pulls_for = pulls_for or gh_pulls
     workspace = Path(workspace).resolve() if workspace else workspace_default()
     root = Path(root).resolve() if root else root_default(workspace)
@@ -702,17 +828,29 @@ def survey(workspace=None, root=None, repo_filter=None, base=None, providers=PRO
         except (WorktreeError, OSError, subprocess.SubprocessError) as error:
             holders, errors['lsof'] = [], str(error)
             blockers.append('open-file check (lsof) failed')
-    rows = []
+    rows, retained = [], []
     for repo in repos:
+        if sweep_mode:
+            try:
+                retained.extend(retention_candidates(repo, base))
+            except (WorktreeError, OSError, subprocess.SubprocessError) as error:
+                errors[f'retention {repo.name}'] = str(error)
         try:  # Repositories can move while the workspace is scanned; report, keep going.
             entries = worktrees(repo)
             pulls = pulls_for(repo) if len(entries) > 1 else {}
             ref = base_ref(repo, base)
-            rows.extend(assess(repo, entry, root, live, holders, pulls, ref, blockers) for entry in entries)
+            for entry in entries:
+                row = assess(repo, entry, root, live, holders, pulls, ref, blockers)
+                if sweep_mode:
+                    row['_entry'] = entry
+                rows.append(row)
         except (WorktreeError, OSError, subprocess.SubprocessError) as error:
             errors[f'repo {repo.name}'] = str(error)
-    return {'workspace': str(workspace), 'root': str(root), 'worktrees': rows, 'clones': clones,
-            'errors': errors, 'providers': list(providers)}
+    report = {'workspace': str(workspace), 'root': str(root), 'worktrees': rows, 'clones': clones,
+              'errors': errors, 'providers': list(providers)}
+    if sweep_mode:
+        report['retained_refs'] = retained
+    return report
 
 
 def resolve_target(spec, workspace=None, root=None):
@@ -778,52 +916,83 @@ def remove_closed(cwd, provider=None, sid=None, *, root=None, landed_in=None):
         if isinstance(pulls, str):
             blockers.append('PR lookup failed')
         row = assess(repo, entry, managed_root, live, holders, pulls, base_ref(repo), blockers,
-                     owner_exemption=calling_session(), landed_in=landed_in)
-        if row['action'] != 'remove':
+                     owner_exemption=calling_session(), landed_in=landed_in, retain_unlanded=landed_in is None)
+        if row['action'] == 'keep':
             return {**result, 'reason': '; '.join(row['reasons'])}
         outcome = remove(row, expected_entry=entry)
-        result['removed'] = outcome['removed']
-        if 'reason' in outcome:
-            result['reason'] = outcome['reason']
-        return result
+        outcome.pop('branch_deleted', None)
+        return {**result, **outcome}
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         return {**result, 'reason': str(error)}
 
 
-def remove(row, *, expected_entry=None):
-    """Remove one assessed worktree after re-checking that it is clean and unused."""
+def retain_tip(repo, branch_ref, tip):
+    retained_ref = CLOSED_REFS + tip
+    existing = ref_rows(repo, retained_ref)
+    if existing and existing != [[retained_ref, tip, 'commit', '']]:
+        raise WorktreeError(f'retention ref collision: {retained_ref}')
+    retain = f'verify {retained_ref} {tip}' if existing else f'create {retained_ref} {tip}'
+    ref_transaction(repo, f'verify {branch_ref} {tip}', retain)
+    return retained_ref
+
+
+def remove(row, *, expected_entry):
+    """Remove one assessed worktree and CAS-delete its branch at the assessed tip."""
     path = Path(row['path'])
-    if dirty_count(path) != 0:
-        return {'removed': False, 'reason': 'became dirty'}
-    if any(inside(name, path.resolve()) for _, _, name in open_files(skip={os.getpid()})):
-        return {'removed': False, 'reason': 'a process opened it'}
-    repo = main_checkout(path)
-    if expected_entry is not None and (expected_entry not in worktrees(repo) or read_owner(path) != row['owner']):
-        return {'removed': False, 'reason': 'worktree registration, HEAD or owner changed'}
-    git(repo, 'worktree', 'remove', str(path))  # No --force: git refuses a dirty tree too.
-    if row['branch']:
+    result = {'removed': False}
+    try:
+        if dirty_count(path) != 0:
+            raise WorktreeError('became dirty')
+        if any(inside(name, path.resolve()) for _, _, name in open_files(skip={os.getpid()})):
+            raise WorktreeError('a process opened it')
+        repo = main_checkout(path)
+        branch_ref = expected_entry.get('branch')
+        if branch_ref and not branch_ref.startswith('refs/heads/'):
+            raise WorktreeError('worktree branch is outside refs/heads')
+        tip = expected_entry['HEAD']
+
+        def check_entry():
+            if expected_entry not in worktrees(repo) or read_owner(path) != row['owner']:
+                raise WorktreeError('worktree registration, HEAD or owner changed')
+
+        check_entry()
+        retained_ref = None
+        if row['action'] == 'retain':
+            retained_ref = retain_tip(repo, branch_ref, tip)
+            result.update(retained_ref=retained_ref, retained_tip=tip, retention_reason=row['landed_by'])
+            check_entry()
+        git(repo, 'worktree', 'remove', str(path))  # Git rechecks cleanliness and locks.
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        return {**result, 'reason': str(error)}
+
+    if branch_ref:
         try:
-            branch = row['branch']
-            if expected_entry is not None and out(repo, 'rev-parse', f'refs/heads/{branch}') != expected_entry['HEAD']:
-                raise WorktreeError('branch tip changed')
-            git(repo, 'branch', '-D', '--', branch)  # -D: a squash-merged branch is never "merged".
+            if any(entry.get('branch') == branch_ref for entry in worktrees(repo)):
+                raise WorktreeError('branch is checked out')
+            verify = [f'verify {retained_ref} {tip}'] if retained_ref else []
+            ref_transaction(repo, *verify, f'delete {branch_ref} {tip}')
         except (WorktreeError, OSError, subprocess.SubprocessError) as error:
-            if expected_entry is None:
-                raise
-            return {'removed': False, 'reason': f'worktree removed; branch deletion failed: {error}'}
-    return {'removed': True, 'branch_deleted': row['branch']}
+            return {**result, 'worktree_removed': True, 'reason': f'worktree removed; branch deletion failed: {error}'}
+    return {**result, 'removed': True, 'branch_deleted': row['branch']}
 
 
 def sweep(apply=False, **kwargs):
-    report = survey(**kwargs)
+    report = survey(**kwargs, sweep_mode=True)
     for row in report['worktrees']:
+        entry = row.pop('_entry')
         if row['action'] == 'remove':
-            row['result'] = remove(row) if apply else {'removed': False, 'reason': 'dry run'}
+            row['result'] = remove(row, expected_entry=entry) if apply else {'removed': False, 'reason': 'dry run'}
+    expirable = [r for r in report['retained_refs'] if r['action'] == 'expire']
+    for row in expirable:
+        row['result'] = expire_retention(row) if apply else {'expired': False, 'reason': 'dry run'}
     linked = [r for r in report['worktrees'] if r['location'] != 'main']
     removable = [r for r in linked if r['action'] == 'remove']
     report['applied'] = apply
     report['summary'] = {'removable': len(removable), 'removed': sum(r['result']['removed'] for r in removable),
-                         'keep': len(linked) - len(removable), 'clones': len(report['clones'])}
+                         'keep': len(linked) - len(removable), 'clones': len(report['clones']),
+                         'retention_expirable': len(expirable),
+                         'retention_expired': sum(r['result']['expired'] for r in expirable),
+                         'retention_keep': len(report['retained_refs']) - len(expirable)}
     return report
 
 
@@ -848,8 +1017,17 @@ def text(report, sweep_mode=False):
         shown = row['reasons'][1:] if row['location'] == 'main' else row['reasons']
         if shown:
             lines.append('       - ' + '; '.join(shown))
+        if row.get('result', {}).get('reason'):
+            lines.append('       - ' + row['result']['reason'])
     for clone in report['clones']:
         lines.append(f'clone  {clone["path"]}  (same origin as {clone["of"]}; reported, never removed)')
+    for row in report.get('retained_refs', []):
+        result = row.get('result', {})
+        action = 'expired' if result.get('expired') else row['action']
+        lines.append(f'{action:7} {row["repo"]}  {row["ref"]}')
+        reason = row.get('reason') or result.get('reason')
+        if reason:
+            lines.append(f'       - {reason}')
     if 'summary' in report:
         lines.append(json.dumps(report['summary']))
     return '\n'.join(lines)
@@ -881,21 +1059,22 @@ def main(argv=None, prog='wt'):
     p.add_argument('--provider', choices=PROVIDERS)
     p.add_argument('--force', action='store_true', help='Replace an existing owner record')
     p = sub.add_parser('remove', parents=[places],
-                       help='Remove one clean, landed, unused worktree and its branch')
+                       help='Remove one eligible worktree and keep unproven commits in a local Git ref')
     p.add_argument('path', help='Worktree path or <repo>/<agent>-<issue> under the root')
     p.add_argument('--landed-in', metavar='PR_OR_SHA',
                    help='Verify HEAD is an ancestor of this merged PR (#N, N, URL, or squash/head SHA)')
     for cmd in ('list', 'sweep'):
         p = sub.add_parser(cmd, parents=[places], help='List worktrees with owner, PR, state and live use' if cmd == 'list'
-                           else 'Dry run of what would be removed; --apply removes')
+                           else 'Preview landed worktree removal and reachable retention ref expiry')
         p.add_argument('--repo', help='Only this repository (name or path)')
         p.add_argument('--base', help='Base branch on origin (default: origin/HEAD, then main, master)')
         p.add_argument('--providers', default=','.join(PROVIDERS),
                        help='Session providers to consult; a failing one blocks removal (default: all)')
         p.add_argument('--text', action='store_true', help='One line per worktree instead of JSON')
         if cmd == 'sweep':
-            p.add_argument('--apply', action='store_true', help='Remove the worktrees judged removable')
+            p.add_argument('--apply', action='store_true', help='Remove eligible worktrees and expire reachable refs')
     args = parser.parse_args(argv)
+    exit_code = 0
     try:
         if args.cmd == 'new':
             result = new(args.repo, args.agent, args.issue, args.base, args.detach, args.slug, args.session,
@@ -923,14 +1102,18 @@ def main(argv=None, prog='wt'):
             kwargs = dict(workspace=args.workspace, root=args.root, repo_filter=args.repo, base=args.base,
                           providers=providers)
             result = sweep(args.apply, **kwargs) if args.cmd == 'sweep' else survey(**kwargs)
+            if args.cmd == 'sweep' and args.apply:
+                summary = result['summary']
+                exit_code = int(summary['removed'] != summary['removable'] or
+                                summary['retention_expired'] != summary['retention_expirable'])
             if args.text:
                 print(text(result, args.cmd == 'sweep'), flush=True)
-                return 0
+                return exit_code
     except (WorktreeError, OSError, subprocess.SubprocessError) as error:
         print(json.dumps({'error': str(error)}, ensure_ascii=False), flush=True)
         return 1
     print(json.dumps(result, ensure_ascii=False), flush=True)
-    return 0
+    return exit_code
 
 
 if __name__ == '__main__':
