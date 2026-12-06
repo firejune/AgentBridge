@@ -1706,6 +1706,8 @@ class Engine:
                     message = error.message
                     if isinstance(error, delivery.QueuePushFailed) and message['state'] == 'pending':
                         detail = str(error)
+                    elif message['state'] == 'pending':
+                        detail = 'Delivery stopped before submission'
                 except Exception:
                     # Fixed text only: never ids, routes or bodies (the facade's stderr is its log).
                     print(json.dumps({'event': 'inbox_reply_push_failed'}), file=sys.stderr, flush=True)

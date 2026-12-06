@@ -49,7 +49,8 @@ class ArchiveCorrespondenceTests(unittest.TestCase):
         # Alias can be registered in another project and frozen into a message.
         self.call('register', project='q', name='peer', session=str(uuid.uuid4()), cwd=self.temp.name, transport='codex')
         alias = self.call('send', project='q', sender='peer', recipient='alias', body='alias', key='alias')
-        survivor = self.send('keep', 'other', 'third')
+        survivor_id = self.send('keep', 'other', 'third')['id']
+        survivor = self.state.messages[survivor_id]
         # Model an older reply whose original parent can be archived separately.
         del survivor['mcp_operation_send']
         survivor['reply_to'] = outgoing['id']
@@ -107,7 +108,8 @@ class ArchiveCorrespondenceTests(unittest.TestCase):
             self.call('unregister-archived', project='p', name='worker', expected_route=self.route, archived=True)
 
     def test_uncertain_retained_and_active_claim_wait_and_retry_protected(self):
-        uncertain = self.send('unknown')
+        uncertain_id = self.send('unknown')['id']
+        uncertain = self.state.messages[uncertain_id]
         uncertain['state'] = 'uncertain'
         pending = self.send('pending')
         self.assertEqual(self.purge(check_only=True)['retained'], 1)
@@ -120,7 +122,8 @@ class ArchiveCorrespondenceTests(unittest.TestCase):
         self.assertNotIn(pending['id'], self.state.messages)
         for mode in ('claim', 'wait', 'reply-wait', 'reserved'):
             with self.subTest(mode=mode):
-                msg = self.send(mode)
+                mid = self.send(mode)['id']
+                msg = self.state.messages[mid]
                 if mode == 'claim':
                     msg['state'] = 'dispatching'
                 elif mode == 'wait':

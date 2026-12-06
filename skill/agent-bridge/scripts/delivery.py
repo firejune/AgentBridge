@@ -167,7 +167,7 @@ def legacy_claim_confirmed(claimed, mid):
     return claimed.get('id') == mid and claimed.get('state') == 'dispatching'
 
 
-def claim_peer(path, m, deadline):
+def claim_peer(path, m, deadline, *, auto_instance=None):
     """Claim `m` for one claude-peer write with a caller token (#118); release it once if the reply is lost."""
     def rpc(op, rpc_deadline, **fields):
         return broker.request(path, {'op':op, 'id':m['id'], **fields}, deadline=rpc_deadline)
@@ -176,9 +176,10 @@ def claim_peer(path, m, deadline):
     claim_fields = {'claim_token':str(uuid.uuid4()), 'admit_until':claim_deadline}
     try:
         try:
-            claimed = rpc('claim-guarded', claim_deadline, **claim_fields)
+            auto = {} if auto_instance is None else {'auto_delivery_instance': auto_instance}
+            claimed = rpc('claim-guarded', claim_deadline, **claim_fields, **auto)
         except ValueError as error:
-            if str(error) != 'Unknown operation':
+            if str(error) != 'Unknown operation' or auto_instance is not None:
                 raise
             # An older broker rejects the new operation before any mutation.
             claim_fields = None
@@ -207,7 +208,7 @@ def claim_peer(path, m, deadline):
     return claimed
 
 
-def push(path, m, dry_run=False, *, deadline=None, wake_timeout=sessions.WAKE_TIMEOUT):
+def push(path, m, dry_run=False, *, deadline=None, wake_timeout=sessions.WAKE_TIMEOUT, auto_instance=None):
     """Push one pending claude-peer message once. Success = submitted.
 
     A closed target is woken once in its own host first (issue #115), inside the same delivery
@@ -225,7 +226,10 @@ def push(path, m, dry_run=False, *, deadline=None, wake_timeout=sessions.WAKE_TI
     def rpc(op, rpc_deadline, **fields):
         return broker.request(path, {'op':op, 'id':m['id'], **fields}, deadline=rpc_deadline)
 
-    claimed, behind = claim_behind(path, m, deadline, wake_timeout)
+    if auto_instance is None:
+        claimed, behind = claim_behind(path, m, deadline, wake_timeout)
+    else:
+        claimed, behind = claim_peer(path, m, deadline, auto_instance=auto_instance), None
 
     woke = None
 
@@ -417,14 +421,15 @@ def codex_prewrite_detail(message):
     return None
 
 
-def push_if_peer(path, m):
+def push_if_peer(path, m, *, auto_instance=None):
+    auto = {} if auto_instance is None else {'auto_instance': auto_instance}
     if m['state'] == 'pending':
         if m['route']['transport'] == 'claude-peer':
-            return push(path, m)
+            return push(path, m, **auto)
         if m['route']['transport'] == 'codex':
-            return push_codex(path, m)
+            return push_codex(path, m, **auto)
         if m['route']['transport'] == 'agy':
-            return push_agy(path, m)
+            return push_agy(path, m, **auto)
     if m.get('reason') == ARCHIVED_REASON:
         raise PushFailed(codex_live.ThreadArchived.MESSAGE, m)
     return m
@@ -439,7 +444,8 @@ def settle_submission(rpc, note, **fields):
     return result
 
 
-def push_codex(path, m, timeout=10, dry_run=False, *, close_dispatch=False, guarded_close=False):
+def push_codex(path, m, timeout=10, dry_run=False, *, close_dispatch=False, guarded_close=False,
+               auto_instance=None):
     def rpc(op, **fields):
         return broker.request(path, {'op':op, 'id':m['id'], **fields})
 
@@ -463,7 +469,10 @@ def push_codex(path, m, timeout=10, dry_run=False, *, close_dispatch=False, guar
     if not dry_run:
         if m['state'] != 'pending':
             raise ValueError('Only pending messages may be delivered')
-        rpc('claim', **({'close_id': close_request['close_id']} if close_request else {}))
+        claim = {'close_id': close_request['close_id']} if close_request else {}
+        if auto_instance is not None:
+            claim['auto_delivery_instance'] = auto_instance
+        rpc('claim', **claim)
     allow_queue = Path(path).expanduser() == broker.DEFAULT_SOCKET and (close_request is None or guarded_close)
     preparation = {'before_queue': arm_queue} if allow_queue and not dry_run and close_request is None else {}
     try:
@@ -516,14 +525,14 @@ def push_codex(path, m, timeout=10, dry_run=False, *, close_dispatch=False, guar
     return result
 
 
-def push_agy(path, m, timeout=10, dry_run=False):
+def push_agy(path, m, timeout=10, dry_run=False, *, auto_instance=None):
     def rpc(op, **fields):
         return broker.request(path, {'op':op, 'id':m['id'], **fields})
     text = peer_text(m, path, escape_peer=False)
     if dry_run:
         return dict(state=m['state'], **agy_live.deliver(
             m['route'], m['id'], text, m['sender'], m['project'], timeout, dry_run=True))
-    rpc('claim')
+    rpc('claim', **({} if auto_instance is None else {'auto_delivery_instance': auto_instance}))
     try:
         receipt = agy_live.deliver(m['route'], m['id'], text, m['sender'], m['project'], timeout)
     except agy_live.DeliveryError as error:

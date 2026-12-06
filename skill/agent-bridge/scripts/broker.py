@@ -63,7 +63,7 @@ CODEX_READ_NO_MATCH = 'No correspondence matches this Codex thread and message I
 CODEX_READ_BEFORE_SETTLEMENT = 'Codex retrieved the message before queue settlement'
 CODEX_READ_FROM_QUEUE = 'Codex received the message from the queue notice'
 READ_ONLY_OPS = ('ping', 'routes', 'channels', 'show', 'conversation', 'inbox', 'retention-plan',
-                 'close-operator-status')
+                 'close-operator-status', 'delivery-state')
 TIMED_CLAIM_OPS = ('claim', 'claim-guarded', 'release-claim')
 # Operations that only mutate staged correspondence. Routing, archive, wait
 # registration and callbacks that inspect live state remain ordering barriers.
@@ -147,6 +147,8 @@ DISPATCH_CHECK_INTERVAL = 30
 DISPATCH_EXPIRED_NOTE = (f'Dispatch outcome was not reported within {DISPATCH_LIMIT} s; '
                          'check the receiving session before resolving')
 PENDING_ATTENTION_SECONDS = 3600
+AUTO_DELIVERY_GRACE = 60
+STALE_DELIVERY_LIMIT = 20
 ARCHIVE_BLOCKED_ERROR = 'Archive cleanup blocked by an active delivery, provider continuation or wait'
 SELF_ARCHIVE_TIMEOUT = 120
 
@@ -184,12 +186,23 @@ def guarded_claim_fields(args):
     return token, admit_until
 
 
+def post_intent(args, reply_to):
+    intent = {key: args.get(key) for key in
+              ('project', 'sender', 'recipient', 'channel', 'sender_channel', 'body', 'key')}
+    intent['reply_to'] = reply_to
+    if args.get('one_way') is True:
+        intent['one_way'] = True
+    if args.get('reply_deadline_seconds') is not None:
+        intent['reply_deadline_seconds'] = args['reply_deadline_seconds']
+    return intent
+
+
 def public_message(message):
     if ('dispatch_claim' not in message and 'dispatch_claim_deadline' not in message
-            and 'reply_deadline_at' not in message):
+            and 'reply_deadline_at' not in message and 'auto_delivery' not in message):
         return message
     result = {key:value for key,value in message.items()
-              if key not in ('dispatch_claim', 'dispatch_claim_deadline')}
+              if key not in ('dispatch_claim', 'dispatch_claim_deadline', 'auto_delivery')}
     result.update(retention.request_status(message, time.time()))
     return result
 
@@ -637,6 +650,8 @@ class State:
                     sub['overflow'] = True
 
     def status(self, m, state, note=None, event=None, reason=None):
+        if state != 'pending' or m.get('state') != 'pending':
+            m.pop('auto_delivery', None)
         m.update(state=state,note=note)
         entry = {'state':state,'note':note,'at':now()}
         m.pop('reason', None)
@@ -705,8 +720,6 @@ class State:
             raise ValueError('Idempotency key prefix is reserved for MCP inbox replies')
         if key.startswith(codex_turn_errors.KEY_PREFIX):
             raise ValueError('Idempotency key prefix is reserved for Codex error notices')
-        intent = {k:args.get(k) for k in ('project','sender','recipient','channel','sender_channel','body','key')}
-        intent['reply_to'] = reply_to
         one_way = args.get('one_way', False)
         deadline = args.get('reply_deadline_seconds')
         if type(one_way) is not bool:
@@ -718,10 +731,7 @@ class State:
         mcp_operation_send = args.get('mcp_operation_send', False)
         if type(mcp_operation_send) is not bool or (mcp_operation_send and reply_to):
             raise ValueError('Invalid MCP operation send')
-        if one_way:
-            intent['one_way'] = True
-        if deadline is not None:
-            intent['reply_deadline_seconds'] = deadline
+        intent = post_intent(args, reply_to)
         if key in self.keys:
             original_intent, mid = self.keys[key]
             if not retention.matches(original_intent, intent):
@@ -744,9 +754,11 @@ class State:
             if route_key(destination)==route_key(origin):
                 raise ValueError('Sender and recipient addresses must differ')
             conversation = str(uuid.uuid4())
+        mid = args['message_id'] if 'message_id' in args else str(uuid.uuid4())
+        if not valid_claim_token(mid) or mid in self.messages or mid in self.compact_messages:
+            raise ValueError('Invalid or already used message ID')
         # Validate both addresses and the reply parent before removing history.
         self.make_room(reply_to)
-        mid = str(uuid.uuid4())
         m = {'id':mid,'conversation':conversation,'project':destination['project'],
              'sender':origin['name'],'recipient':destination['name'],'route':destination,
              'return_route':origin,'channel':destination.get('channel'),
@@ -754,6 +766,8 @@ class State:
              'state':'pending','created':now(),'events':[],'note':None}
         if close_request is not None:
             m['close_request'] = close_request
+        elif closing_origin is None and destination['transport'] in retention.PUSH_TRANSPORTS:
+            m['auto_delivery'] = 'ready'
         if reply_to:
             if self.independent_reply_parent(parent):
                 m['independent_reply'] = True
@@ -1470,6 +1484,10 @@ class State:
         if op in ('send','send-with-retention','reply'):
             result = public_message(self.post(args, args.get('id') if op=='reply' else None))
             route = result['route']
+            if args.get('warn_unwatched') is True:
+                stale = self.stale_deliveries(result)
+                if stale:
+                    result = {**result, 'stale_deliveries': stale}
             if (args.get('warn_unwatched') is True and route['transport'] == 'realtime'
                     and route.get('session') is None and self.route_subscribers(route) == 0):
                 return {**result, 'warning': (f"no watcher attached to {route['project']}/{route['name']}; "
@@ -1485,6 +1503,17 @@ class State:
                 row = self.get(entry[1])
                 message = {field: row[field] for field in ('id', 'route', 'body', 'state')}
             return {'instance': self.instance, 'message': message}
+        if op == 'delivery-state':
+            mid = args['id']
+            post = args.get('post')
+            if post is not None:
+                entry = self.keys.get(post['key'])
+                reply_to = post.get('id') if post['op'] == 'reply' else None
+                if entry is None or not retention.matches(entry[0], post_intent(post, reply_to)):
+                    return {'id': mid, 'state': 'unknown'}
+                mid = entry[1]
+            message = self.get(mid)
+            return {'id': message['id'], 'state': message['state']}
         if op == 'show':
             message = public_message(self.get(args['id']))
             message = self.message_with_turn_error(message)
@@ -1552,6 +1581,52 @@ class State:
                                          if age is not None and age > PENDING_ATTENTION_SECONDS),
                 'oldest_pending_seconds': oldest(pending), 'dispatching': len(dispatching),
                 'oldest_dispatching_seconds': oldest(dispatching), 'uncertain': uncertain}
+
+    def stale_deliveries(self, sent):
+        current = time.time()
+        origin = route_key(sent['return_route'])
+        rows = []
+        for message in reversed(self.messages.values()):
+            if (message['id'] == sent['id'] or route_key(message['return_route']) != origin
+                    or message['route']['transport'] not in retention.PUSH_TRANSPORTS
+                    or message['state'] not in ('pending', 'uncertain')):
+                continue
+            since = (message.get('dispatch_started_at') if message['state'] == 'uncertain' else None)
+            age = seconds_since(since or message['created'], current)
+            if age is not None and age >= PENDING_ATTENTION_SECONDS:
+                rows.append({'id': message['id'], 'state': message['state']})
+                if len(rows) == STALE_DELIVERY_LIMIT:
+                    break
+        return rows
+
+    def auto_delivery_ready(self, message, current):
+        age = seconds_since(message['created'], current)
+        return (message['state'] == 'pending' and message.get('auto_delivery') == 'ready'
+                and age is not None and AUTO_DELIVERY_GRACE <= age < PENDING_ATTENTION_SECONDS
+                and not message.get('codex_hook_offer_recorded')
+                and not message.get('delivered_at')
+                and self.auto_delivery_route_current(message['route'])
+                and self.auto_delivery_route_current(message['return_route'])
+                and retention.request_status(message, current).get('request_status') != 'expired')
+
+    def auto_delivery_route_current(self, route):
+        if route.get('channel') is not None:
+            channel = self.channels.get((route['project'], route['channel']))
+            current = channel['route'] if channel and channel.get('active') else None
+        else:
+            current = self.endpoints.get((route['project'], route['name']))
+        return (current is not None and route_key(current) == route_key(route)
+                and current.get('executable') == route.get('executable')
+                and 'closing' not in self.endpoints.get((route['project'], route['name']), {}))
+
+    def next_auto_delivery(self):
+        current = time.time()
+        blocked = set(self.delivery_blockers())
+        blocked.update(delivery_destination(message['return_route']) for message in self.messages.values()
+                       if message.get('provider_retry', {}).get('status') == 'reserved')
+        return next((public_message(message) for message in self.messages.values()
+                     if self.auto_delivery_ready(message, current)
+                     and delivery_destination(message['route']) not in blocked), None)
 
     def register_route(self, args):
         project, name = identifier(args['project']), identifier(args['name'])
@@ -1622,6 +1697,7 @@ class State:
         """Point each listed pending message at `route`. Nothing is pushed; `deliver ID` sends it."""
         for mid in ids:
             message = self.messages[mid]
+            message.pop('auto_delivery', None)
             previous = message['route']['session']
             message['route'] = deepcopy(route)
             # The kept wakes describe the previous session. Clearing them keeps the guard per
@@ -1765,11 +1841,18 @@ class State:
         if (m['state'] != 'dispatching' or m.get('dispatch_claim') != token
                 or m.get('dispatch_claim_deadline') != admit_until):
             return {'released':False}
+        rearm = m.get('auto_delivery') == 'claiming'
         self.status(m, 'pending', CLAIM_RELEASE_NOTE, 'push_failed')
+        if rearm:
+            m['auto_delivery'] = 'ready'
         return {'released':True}
 
     def claim_message(self, m, args):
         op = args['op']
+        auto_instance = args.get('auto_delivery_instance')
+        if auto_instance is not None and (auto_instance != self.instance
+                                          or not self.auto_delivery_ready(m, time.time())):
+            raise ValueError('Automatic delivery is no longer eligible')
         if retention.request_status(m, time.time()).get('request_status') == 'expired':
             raise ValueError('Request reply deadline expired; delivery is not retried')
         if m['state']!='pending':
@@ -1799,7 +1882,10 @@ class State:
                 raise ValueError('Delivery claim admission expired')
             if m.get('codex_error_notice') == 'new':
                 m['codex_error_notice'] = 'attempted'
+            rearm_on_release = auto_instance is None and m.get('auto_delivery') == 'ready'
             self.status(m, 'dispatching')
+            if rearm_on_release:
+                m['auto_delivery'] = 'claiming'
             m.update(dispatch_claim=token, dispatch_claim_deadline=admit_until)
             return {'dispatch_claim':token}
         if m.get('codex_error_notice') == 'new':
@@ -2582,6 +2668,27 @@ async def dispatch_loop(state, interval=DISPATCH_CHECK_INTERVAL):
         except (ValueError, OSError):
             # Fixed count-only diagnostic; never reveal routes, bodies or IDs.
             print(json.dumps({'event': 'dispatch_expire_failed'}), file=sys.stderr, flush=True)
+        message = state.next_auto_delivery()
+        if message is not None:
+            await auto_delivery(state, message)
+
+
+async def auto_delivery(state, message):
+    # Use the same delivery entry point as the CLI, with the broker instance and
+    # eligibility checked atomically at claim. Do not hold the checkpoint lock over I/O.
+    from delivery import push_if_peer
+    worker = asyncio.create_task(asyncio.to_thread(
+        push_if_peer, state.socket_path, message, auto_instance=state.instance))
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
+    except (ValueError, OSError, TimeoutExpired):
+        # Delivery already owns settlement. Leave any ambiguous claim fenced.
+        pass
+    except Exception:
+        print(json.dumps({'event': 'auto_delivery_failed'}), file=sys.stderr, flush=True)
 
 
 async def serve(path, max_messages=2048, state_dir=None, usage_interval=usage.DEFAULT_INTERVAL_MINUTES,
