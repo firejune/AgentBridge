@@ -89,6 +89,13 @@ class CheckpointSocketTests(unittest.IsolatedAsyncioTestCase):
     def saved_messages(self):
         return json.loads(self.checkpoint.read_bytes())['messages']
 
+    async def wait_for_queued_mutations(self, count):
+        async def queued():
+            while (await self.call('ping'))['queued_mutations'] < count:
+                await asyncio.sleep(.01)
+
+        await asyncio.wait_for(queued(), 5)
+
     @contextmanager
     def pause_next_write(self, *, delay=0, fail=False):
         loop = asyncio.get_running_loop()
@@ -185,6 +192,63 @@ class CheckpointSocketTests(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
             await worker
+
+    async def test_coalesced_replies_wait_for_their_own_durable_save(self):
+        loop = asyncio.get_running_loop()
+        first_started = asyncio.Event()
+        group_started = asyncio.Event()
+        release_first = threading.Event()
+        release_group = threading.Event()
+        write = message_store.atomic_write
+        ping = broker.State.ping_result
+        payloads = []
+
+        def ping_with_queue(state):
+            return dict(ping(state), queued_mutations=len(state.mutation_queue))
+
+        def pause(target, data, *, measure=None):
+            if target == self.checkpoint:
+                bodies = [item['body'] for item in json.loads(data)['messages']]
+                payloads.append(bodies)
+                gates = {('first',): (first_started, release_first),
+                         ('first', 'second', 'third'): (group_started, release_group)}
+                if tuple(bodies) in gates:
+                    started, release = gates[tuple(bodies)]
+                    loop.call_soon_threadsafe(started.set)
+                    if not release.wait(8):
+                        raise AssertionError('Test did not release checkpoint')
+            write(target, data, measure=measure)
+
+        with (patch.object(broker.State, 'ping_result', ping_with_queue),
+              patch.object(message_store, 'atomic_write', pause)):
+            await self.start()
+            await self.register()
+            try:
+                first = self.queue('send', **self.send_fields('first'))
+                await asyncio.wait_for(first_started.wait(), 5)
+                second = self.queue('send', **self.send_fields('second'))
+                await self.wait_for_queued_mutations(1)
+                refused = self.queue('send', **dict(self.send_fields('refused'), body=''))
+                await self.wait_for_queued_mutations(2)
+                third = self.queue('send', **self.send_fields('third'))
+                await self.wait_for_queued_mutations(3)
+                release_first.set()
+                accepted = await first
+                await asyncio.wait_for(group_started.wait(), 5)
+                done, _ = await asyncio.wait((second, third), timeout=.05)
+                self.assertFalse(done, 'coalesced RPC acknowledged before its durable save')
+                self.assertEqual([m['id'] for m in self.saved_messages()], [accepted['id']])
+                self.assertEqual((await self.call('ping'))['messages'], 1)
+                release_group.set()
+                accepted_group = await asyncio.gather(second, third)
+                with self.assertRaisesRegex(ValueError, 'Message must contain'):
+                    await refused
+                self.assertEqual([m['id'] for m in self.saved_messages()],
+                                 [accepted['id'], *(m['id'] for m in accepted_group)])
+                self.assertEqual(payloads, [[], ['first'], ['first', 'second', 'third']])
+            finally:
+                release_first.set()
+                release_group.set()
 
     async def test_failed_checkpoint_has_no_ack_event_or_memory_publication(self):
         await self.start()
@@ -313,3 +377,75 @@ asyncio.run(broker.serve(path, state_dir=state, usage_interval=0,
         self.assertEqual((await self.call('ping'))['messages'], 1)
         interrupted = await self.call('send', **self.send_fields('interrupted'))
         self.assertEqual([m['id'] for m in self.saved_messages()], [accepted['id'], interrupted['id']])
+
+    async def test_crash_during_coalesced_save_preserves_acknowledged_mutations(self):
+        script = """
+import asyncio, json, pathlib, sys, threading
+import broker, message_store
+
+path, state = map(pathlib.Path, sys.argv[1:])
+write = message_store.atomic_write
+action = broker.State.action_async
+release = threading.Event()
+
+async def control(self, args, **kwargs):
+    if args['op'] == 'ping':
+        result = await action(self, args, **kwargs)
+        return dict(result, queued_mutations=len(self.mutation_queue))
+    if args['op'] == 'release-test-write':
+        release.set()
+        return {}
+    return await action(self, args, **kwargs)
+
+def pause(target, data, *, measure=None):
+    if target.name == 'correspondence.json':
+        bodies = {item['body'] for item in json.loads(data)['messages']}
+        if {'interrupted-a', 'interrupted-b'} <= bodies:
+            print('coalesced payload paused', flush=True)
+            if not threading.Event().wait(15):
+                raise OSError('test checkpoint was never interrupted')
+        elif 'gate' in bodies and not release.is_set():
+            print('first payload paused', flush=True)
+            if not release.wait(15):
+                raise OSError('test checkpoint was never released')
+    write(target, data, measure=measure)
+
+broker.State.action_async = control
+message_store.atomic_write = pause
+asyncio.run(broker.serve(path, state_dir=state, usage_interval=0,
+                         codex_failure_interval=0, agy_failure_interval=0))
+"""
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, '-c', script, str(self.path), str(self.state_dir),
+            cwd=str(Path(broker.__file__).parent), stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        try:
+            ready = json.loads(await asyncio.wait_for(process.stdout.readline(), 5))
+            self.assertTrue(ready['ready'])
+            await self.register()
+            accepted = await self.call('send', **self.send_fields('accepted'))
+            gate = self.queue('send', **self.send_fields('gate'))
+            self.assertEqual(await asyncio.wait_for(process.stdout.readline(), 5), b'first payload paused\n')
+            async with self.open_request('send', **self.send_fields('interrupted-a')) as left:
+                await self.wait_for_queued_mutations(1)
+                async with self.open_request('send', **self.send_fields('interrupted-b')) as right:
+                    await self.wait_for_queued_mutations(2)
+                    await self.call('release-test-write')
+                    committed = [accepted['id'], (await gate)['id']]
+                    self.assertEqual(await asyncio.wait_for(process.stdout.readline(), 5),
+                                     b'coalesced payload paused\n')
+                    self.assertEqual([m['id'] for m in self.saved_messages()], committed)
+                    process.kill()
+                    self.assertEqual(await asyncio.wait_for(left.readline(), 5), b'')
+                    self.assertEqual(await asyncio.wait_for(right.readline(), 5), b'')
+        finally:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await asyncio.wait_for(process.communicate(), 5)
+        await self.start()
+        self.assertEqual([m['id'] for m in self.saved_messages()], committed)
+        for key in ('interrupted-a', 'interrupted-b'):
+            self.assertIsNone((await self.call('lookup-message-key', key=key))['message'])

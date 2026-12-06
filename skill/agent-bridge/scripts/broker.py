@@ -2,7 +2,6 @@
 import asyncio
 from collections import deque, namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from copy import copy, deepcopy
 from datetime import datetime, timezone
 import fcntl
@@ -66,6 +65,12 @@ CODEX_READ_FROM_QUEUE = 'Codex received the message from the queue notice'
 READ_ONLY_OPS = ('ping', 'routes', 'channels', 'show', 'conversation', 'inbox', 'retention-plan',
                  'close-operator-status')
 TIMED_CLAIM_OPS = ('claim', 'claim-guarded', 'release-claim')
+# Operations that only mutate staged correspondence. Routing, archive, wait
+# registration and callbacks that inspect live state remain ordering barriers.
+GROUPED_MUTATIONS = (*TIMED_CLAIM_OPS, 'send', 'send-with-retention', 'reply',
+                     'ack', 'progress', 'resolve', 'finish', 'note-pending')
+MAX_COMMIT_GROUP = 64
+Mutation = namedtuple('Mutation', 'future operation args admit grouped queued_at')
 CHECKPOINT_FIELDS = ('messages', 'compact_messages', 'keys', 'inbox_receipts', 'inbox_snapshots')
 Checkpoint = namedtuple('Checkpoint', CHECKPOINT_FIELDS)
 
@@ -240,7 +245,7 @@ class State:
         self.waiters = {}
         self.inbox_snapshots = {}
         self.inbox_receipts = {}
-        self.mutation_lock = asyncio.Lock()
+        self.mutation_queue = deque()
         self.active_mutation = None
         self.claim_log = None
         self.mutations_closed = False
@@ -1067,86 +1072,129 @@ class State:
         return result
 
     async def action_async(self, args, *, admit=None):
-        if args['op'] == 'lookup-message-key':
-            # A miss must include any send already queued for durable commit.
-            async with self.mutation_lock:
-                return self.apply_action(args)
         if args['op'] in READ_ONLY_OPS:
             return self.apply_action(args)
-        if args['op'] in TIMED_CLAIM_OPS:
-            queued_at = time.monotonic()
-
-            async def commit_claim():
-                return await self.commit_action(args, queued_at=queued_at)
-
-            return await self.serialized(commit_claim, admit=admit)
+        if admit is None and self.correspondence is not None and args['op'] in GROUPED_MUTATIONS:
+            return await self.enqueue_mutation(self.commit_action, (args,), grouped=True)
+        # Key lookups join this FIFO so a miss includes earlier durable sends.
         return await self.serialized(self.commit_action, args, admit=admit)
 
     async def serialized(self, operation, *args, admit=None):
-        async def run_admitted():
-            if admit is not None:
-                admit()
-            return await operation(*args)
+        return await self.enqueue_mutation(operation, args, admit=admit)
 
-        await self.mutation_lock.acquire()
+    async def enqueue_mutation(self, operation, args, *, admit=None, grouped=False):
+        if self.mutations_closed:
+            raise ValueError('Broker is stopping')
+        future = asyncio.get_running_loop().create_future()
+        self.mutation_queue.append(Mutation(future, operation, args, admit, grouped, time.monotonic()))
+        if self.active_mutation is None:
+            self.active_mutation = asyncio.create_task(self.run_mutations())
+        # Cancelling a queued caller withdraws it. Once admitted, the runner
+        # owns the operation and must finish it even if the caller disconnects.
+        return await future
+
+    async def run_mutations(self):
         try:
-            if self.mutations_closed:
-                raise ValueError('Broker is stopping')
-            task = asyncio.create_task(run_admitted())
-        except BaseException:
-            self.mutation_lock.release()
-            raise
-        self.active_mutation = task
-        task.add_done_callback(self.finish_mutation)
-        # The admitted task owns the lock. A disconnected or cancelled caller
-        # cannot release it while a worker can still replace the checkpoint.
-        return await asyncio.shield(task)
-
-    def finish_mutation(self, task):
-        self.active_mutation = None
-        self.mutation_lock.release()
-        if not task.cancelled():
-            task.exception()  # The caller may have disconnected.
+            while self.mutation_queue and not self.mutations_closed:
+                first = self.mutation_queue.popleft()
+                if first.future.cancelled():
+                    continue
+                group = [first]
+                if first.grouped:
+                    while (self.mutation_queue and self.mutation_queue[0].grouped
+                           and len(group) < MAX_COMMIT_GROUP):
+                        request = self.mutation_queue.popleft()
+                        if not request.future.cancelled():
+                            group.append(request)
+                try:
+                    if first.grouped:
+                        outcomes = await self.commit_group(group)
+                    else:
+                        if first.admit is not None:
+                            first.admit()
+                        outcomes = [(await first.operation(*first.args), None)]
+                except Exception as error:
+                    outcomes = [(None, error)] * len(group)
+                for request, (result, error) in zip(group, outcomes):
+                    if not request.future.done():
+                        if error is None:
+                            request.future.set_result(result)
+                        else:
+                            request.future.set_exception(error)
+                if self.mutation_queue:
+                    await asyncio.sleep(0)  # Let completed RPCs send their responses.
+        finally:
+            self.active_mutation = None
 
     async def drain_mutations(self):
         self.mutations_closed = True
+        while self.mutation_queue:
+            future = self.mutation_queue.popleft().future
+            if not future.done():
+                future.set_exception(ValueError('Broker is stopping'))
         if self.active_mutation is not None:
             await asyncio.gather(asyncio.shield(self.active_mutation), return_exceptions=True)
 
-    async def commit_action(self, args, *, verified_close=False, queued_at=None):
-        measure = nullcontext
-        profile_claim = queued_at is not None and args['op'] in TIMED_CLAIM_OPS
-        if profile_claim:
-            timings = dict(queue_wait=time.monotonic() - queued_at, stage_prepare=0.0,
-                           durable_save=0.0)
-
-            def measure(stage):
-                return message_store.measure_stage(timings, stage)
-
-        outcome = 'failed'
+    async def save_staged(self, staged):
+        checkpoint = Checkpoint(*(getattr(staged, field) for field in CHECKPOINT_FIELDS))
+        store = copy(self.correspondence)
         try:
-            with measure('stage_prepare'):
-                result, staged = self.stage_action(args, verified_close=verified_close)
-                if staged is not None:
-                    # These maps are private to the stage. Give the worker the
-                    # checkpoint data and a store copy, with no live asyncio objects.
-                    checkpoint = Checkpoint(*(getattr(staged, field) for field in CHECKPOINT_FIELDS))
-                    store = copy(self.correspondence)
-            if staged is not None:
-                with measure('durable_save'):
-                    try:
-                        await asyncio.get_running_loop().run_in_executor(
-                            self.checkpoint_executor, store.save, checkpoint)
-                    finally:
-                        self.correspondence.update_save_status(store)
-                self.publish_action(staged, args['op'])
-            outcome = 'saved' if staged is not None else 'no_save'
-            return result
+            await asyncio.get_running_loop().run_in_executor(
+                self.checkpoint_executor, store.save, checkpoint)
         finally:
-            if profile_claim:
-                elapsed = time.monotonic() - queued_at
-                if elapsed > message_store.SLOW_SECONDS:
-                    self.log_claim_timing(args['op'], outcome, elapsed, timings)
+            self.correspondence.update_save_status(store)
+
+    async def commit_action(self, args, *, verified_close=False):
+        result, staged = self.stage_action(args, verified_close=verified_close)
+        if staged is not None:
+            await self.save_staged(staged)
+            self.publish_action(staged, args['op'])
+        return result
+
+    async def commit_group(self, group):
+        base = self
+        outcomes = []
+        publications = []
+        stage_starts = []
+        changed = []
+        for request in group:
+            stage_starts.append(time.monotonic())
+            args, = request.args
+            try:
+                result, staged = base.stage_action(args)
+            except (ValueError, KeyError, TypeError, OSError) as error:
+                outcomes.append((None, error))
+                changed.append(False)
+                continue
+            outcomes.append((result, None))
+            changed.append(staged is not None)
+            if staged is not None:
+                publications.extend(self.staged_events(staged))
+                base = staged
+
+        save_started = time.monotonic()
+        if base is not self:
+            try:
+                await self.save_staged(base)
+            except Exception as error:
+                # Later outcomes may depend on staged changes that failed to
+                # commit. Fail the group and never replay the write here.
+                outcomes = [(None, error)] * len(group)
+            else:
+                self.install_checkpoint(base)
+                self.publish_staged_events(publications)
+
+        finished = time.monotonic()
+        for request, started, did_change, (_, error) in zip(group, stage_starts, changed, outcomes):
+            args, = request.args
+            elapsed = finished - request.queued_at
+            if args['op'] in TIMED_CLAIM_OPS and elapsed > message_store.SLOW_SECONDS:
+                self.log_claim_timing(
+                    args['op'], 'failed' if error else ('saved' if did_change else 'no_save'),
+                    elapsed, dict(queue_wait=started - request.queued_at,
+                                  stage_prepare=save_started - started,
+                                  durable_save=finished - save_started if base is not self else 0.0))
+        return outcomes
 
     def log_claim_timing(self, operation, outcome, elapsed, timings):
         # Stderr can block. Keep one outstanding diagnostic off the broker
@@ -1213,9 +1261,17 @@ class State:
                 self.purge_archive_events(archive_before - (self.messages.keys() | self.compact_messages.keys()))
             return result, None
         staged = copy(self)
-        for field in CHECKPOINT_FIELDS:
-            setattr(staged, field, deepcopy(getattr(self, field)))
-        staged.answers = self.answers.copy()
+        if args['op'] in TIMED_CLAIM_OPS:
+            # These three operations only write their target message. Share
+            # untouched records and copy the target before editing or logging it.
+            staged.messages = self.messages.copy()
+            mid = args['id']
+            if mid in staged.messages:
+                staged.messages[mid] = deepcopy(staged.messages[mid])
+        else:
+            for field in CHECKPOINT_FIELDS:
+                setattr(staged, field, deepcopy(getattr(self, field)))
+            staged.answers = self.answers.copy()
         staged.pending_publications = []
         result = ({'changed': staged.sweep_retention(planned_at, planned=planned)}
                   if planned is not None else staged.apply_action(args, verified_close=verified_close))
@@ -1232,17 +1288,32 @@ class State:
             return result, None
         return result, staged
 
+    def install_checkpoint(self, staged):
+        for field in (*CHECKPOINT_FIELDS, 'answers'):
+            setattr(self, field, getattr(staged, field))
+
+    @staticmethod
+    def staged_events(staged):
+        for message, kind in staged.pending_publications:
+            answer = None
+            if message['state'] == 'answered' or ('close_request' in message and message['state'] == 'done'):
+                # A later stage can evict this message before the group commits.
+                answer = staged.answers[message['id']]
+            yield message, kind, answer
+
+    def publish_staged_events(self, publications):
+        for message, kind, answer in publications:
+            self.publish(message, kind)
+            if answer is not None:
+                answer.set()
+
     def publish_action(self, staged, op):
         archive = op == 'archive-correspondence'
         archive_before = (self.messages.keys() | self.compact_messages.keys()) if archive else set()
-        for field in (*CHECKPOINT_FIELDS, 'answers'):
-            setattr(self, field, getattr(staged, field))
+        self.install_checkpoint(staged)
         if archive:
             self.purge_archive_events(archive_before - (self.messages.keys() | self.compact_messages.keys()))
-        for message, kind in staged.pending_publications:
-            self.publish(message, kind)
-            if message['state'] == 'answered' or ('close_request' in message and message['state'] == 'done'):
-                self.answers[message['id']].set()
+        self.publish_staged_events(self.staged_events(staged))
 
     def provider_failure(self, origin, source_message_id, failure):
         key = (origin['project'], origin['name'])
@@ -2409,14 +2480,27 @@ async def write(writer, payload):
 
 async def wait_answer(state, args, reader):
     mid = args['id']
-    async with state.mutation_lock:
+    pending = []
+
+    def register_wait():
         message = state.get(mid)
         timeout = args.get('timeout',60)
         if not 0 < timeout <= 3600:
             raise ValueError('Timeout must be between 0 and 3600 seconds')
         state.waiters[mid] = state.waiters.get(mid, 0) + 1
-        pending = [asyncio.create_task(state.answers[mid].wait()),asyncio.create_task(reader.read(1))]
+        pending.extend((asyncio.create_task(state.answers[mid].wait()), asyncio.create_task(reader.read(1))))
+        return message, timeout
+
+    async def queued_registration():
+        return register_wait()
+
     try:
+        # Register immediately when idle so protection starts in this turn.
+        # An active or stopping writer must still enforce the FIFO boundary.
+        if state.active_mutation is None and not state.mutations_closed:
+            message, timeout = register_wait()
+        else:
+            message, timeout = await state.serialized(queued_registration)
         done,_ = await asyncio.wait(pending,timeout=timeout,return_when=asyncio.FIRST_COMPLETED)
         if pending[1] in done:
             return None
@@ -2427,12 +2511,13 @@ async def wait_answer(state, args, reader):
         return ({'id':mid,'timed_out':not bool(replies),'replies':replies}
                 | ({'body_expired': True} if message.get('body_expired') else {}))
     finally:
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending,return_exceptions=True)
-        state.waiters[mid] -= 1
-        if not state.waiters[mid]:
-            del state.waiters[mid]
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending,return_exceptions=True)
+            state.waiters[mid] -= 1
+            if not state.waiters[mid]:
+                del state.waiters[mid]
 
 
 async def watch(state, args, reader, writer):
