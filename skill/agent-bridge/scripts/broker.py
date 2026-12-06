@@ -642,6 +642,7 @@ class State:
             m.setdefault('delivered_at', time.time())
         if state == 'pending':
             m.pop('delivered_at', None)
+            m.pop('codex_turn_id', None)
             if m.get('codex_queue_read') == 'ready':
                 m.pop('codex_queue_read')
         if m.get('body_expired'):

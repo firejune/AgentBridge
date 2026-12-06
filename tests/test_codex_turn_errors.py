@@ -1,5 +1,6 @@
 import json
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import sqlite3
@@ -10,11 +11,13 @@ from unittest.mock import patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/agent-bridge/scripts'))
+import bridge
 import broker
 import codex_failures
 import codex_queue
 import codex_rollout
 import codex_turn_errors as errors
+import delivery
 import route_store
 import usage
 
@@ -172,6 +175,48 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.last_error())
         self.assertIsNone(self.last_error(mid))
         self.push.assert_not_called()
+
+    async def test_resolve_pending_clears_ipc_receipt_and_fences_legacy_redelivery(self):
+        mid = self.send('recovery')
+        socket = self.home / 'bridge.sock'
+        note = 'Confirmed prior delivery can be retried'
+
+        def request(_path, args):
+            return self.state.action(args)
+
+        response = StringIO()
+        with patch.object(broker, 'request', side_effect=request), \
+                patch.object(delivery.codex_live, 'deliver',
+                             return_value={'delivery_mode': 'active', 'turn_id': TURN}), \
+                redirect_stdout(response):
+            accepted = delivery.push_codex(socket, self.state.action(dict(op='show', id=mid)))
+            self.assertEqual(accepted['codex_turn_id'], TURN)
+            code = bridge.main(['--socket', str(socket), 'resolve', mid, '--state', 'pending', '--note', note])
+        self.assertEqual(code, 0, response.getvalue())
+        self.assertEqual(json.loads(response.getvalue())['note'], note)
+
+        saved, = json.loads(self.state.correspondence.path.read_text())['messages']
+        for record in (self.state.messages[mid], saved):
+            self.assertEqual((record['id'], record['state']), (mid, 'pending'))
+            self.assertNotIn('codex_turn_id', record)
+            self.assertNotIn('delivered_at', record)
+        self.assertIn(accepted['events'][-1], self.state.messages[mid]['events'])
+
+        # An older sender records the new IPC receipt in the event note only.
+        next_turn = 'next-turn'
+        self.state.action(dict(op='claim', id=mid))
+        self.state.action(dict(op='finish', id=mid, state='submitted', event='pushed',
+                               note=f'Codex idle tool output accepted by turn {next_turn}'))
+        self.write(failed())
+        await self.observe()
+        self.assertEqual(self.last_error()['turn_id'], TURN)
+        self.assertIsNone(self.last_error(mid))
+        self.push.assert_not_called()
+
+        self.write(failed(turn=next_turn, at='2026-12-01T00:00:13+00:00'))
+        await self.observe()
+        self.assertEqual(self.last_error(mid)['turn_id'], next_turn)
+        self.push.assert_called_once()
 
     async def test_push_failure_and_restart_do_not_replay(self):
         mid = self.send('direct')

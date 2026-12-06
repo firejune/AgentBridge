@@ -257,9 +257,13 @@ def served_candidates(state, route, observation):
         if accepted is None:
             # Older running brokers kept the fixed IPC receipt only in events.
             suffix = f" tool output accepted by turn {error['turn_id']}"
-            if any(event.get('state') == 'submitted' and event.get('note') in
-                   ('Codex active' + suffix, 'Codex idle' + suffix) for event in message['events']):
-                accepted = error['turn_id']
+            for event in reversed(message['events']):
+                if event.get('state') == 'pending':
+                    break  # A pending transition ends the previous delivery attempt.
+                if event.get('state') == 'submitted' and event.get('note') in (
+                        'Codex active' + suffix, 'Codex idle' + suffix):
+                    accepted = error['turn_id']
+                    break
         if accepted == error['turn_id']:
             at = timestamp(message.get('delivered_at'))
         elif message.get('codex_queue_accepted') or message.get('codex_queue_read') == 'retrieved':
