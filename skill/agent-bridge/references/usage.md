@@ -389,7 +389,7 @@ its notices through the Desktop queue. [Codex PreToolUse behavior](https://githu
 ## Closing a Session
 
 ```bash
-python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.txt [--archive] [--keep-route] [--timeout 10]
+python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.txt [--archive] [--keep-route] [--timeout SECONDS]
 python3 "$bridge_cli" close --archive --session UUID --provider agy [--timeout 10]
 python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.txt --archive --handoff
 python3 "$bridge_cli" close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID
@@ -438,6 +438,8 @@ The default command reads the broker routing snapshot and queries an owner-priva
 Sweep starts with an unarchived root whose working directory is missing or which has an archived spawn ancestor. A qualifying root authorizes its reviewed descendants even if their working directories still exist. Explicit Codex `close --archive` supplies the same working-directory exemption for its exact root and its recorded descendants. Only the exact closing route is exempt from route protection. Other registered endpoints, active channel bindings, and current process working directories inside the thread workspace block archival. Sweep also refuses unarchived threads with activity less than 24 hours old. Explicit close exempts its exact root and recorded descendants from that age check. A candidate is refused if any descendant is protected, outside the prefix or missing from the reviewed set. Sweep leaves broker routes and correspondence alone.
 
 An explicit Codex `close --archive` exempts the verified Desktop app-server's bundled `node_repl` helpers from the workspace process check. Other processes still block close, and sweep grants no exemption. Direct close normally queues one fixed self-archive instruction for the exact registered root after reviewing the subtree. A busy thread can take the entry after its active turn. The broker reserves the route before submission and removes it only after native archive readback confirms the exact UUID, workspace, archive bit, and rollout in `archived_sessions`. In the #211 measurement on Desktop 26.1117.41037 (29803), the queued turn called the native archive tool on itself, its rollout moved to `archived_sessions`, and the sidebar entry disappeared without a restart.
+
+Queued Codex self-archive defaults to 120 seconds for the broker reservation, queue checks, submission, and archive verification. Other close paths, including `--finish`, default to 10 seconds. An explicit `--timeout` overrides the default. If the close reports that the deadline expired before queue submission, retry with `--timeout 120`. No queue entry was submitted.
 
 Only the default queued Codex close can archive Desktop-held descendants with the parent’s single self-archive queue entry, after read-only checks of the exact reviewed subtree and its on-disk terminal lifecycle, ending with an empty queue check, a stable terminal rollout check, a shared one-second settle, then a repeat check of the stable terminal rollout followed by a final empty queue check.
 

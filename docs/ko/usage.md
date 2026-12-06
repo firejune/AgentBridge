@@ -384,7 +384,7 @@ Desktop 큐로 알림을 받는다. [Codex PreToolUse 동작](https://github.com
 ## 세션 닫기
 
 ```bash
-python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.txt [--archive] [--keep-route] [--timeout 10]
+python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.txt [--archive] [--keep-route] [--timeout SECONDS]
 python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.txt --archive --handoff
 python3 "$bridge_cli" close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID
 ```
@@ -434,6 +434,8 @@ python3 "$bridge_cli" archive-sweep --apply --manifest archive-manifest.json
 직접 종료와 일괄 보관은 검토된 하위 집합을 말단부터 처리하고 보호 조건과 하위 집합을 다시 확인한다. 저장 모드 경로에서는 번들 Codex 앱 서버의 `thread/archive`를 호출한다. `count`는 보관 비트를 다시 읽어 판정한다. 라우트의 스레드는 `verify_archive`가 네이티브 보관(보관 비트와 `archived_sessions` 아래의 정확한 rollout)을 확인해야만 종료로 본다. 보관 비트만 있고 rollout이 `sessions/`에 남아 있으면 `not_archived`(`reason: "rollout_not_archived"`)로 알리고 라우트를 유지한다. RPC 거부나 응답 불확실성은 `provider_error`에 별도로 담는다. 일부가 `not_archived`면 종료 코드는 1이며 독립 후보는 계속 처리할 수 있다. 저장 앱 서버 경로에서는 실패한 하위 스레드의 조상을 연쇄 보관으로 재시도하지 않도록 건너뛴다. 이 경로의 직접 종료는 루트의 네이티브 보관이 확인된 뒤 기존 서신·라우트 검사를 거쳐 일치하는 라우트를 제거한다.
 
 직접 종료(`close --archive`)는 검증된 Desktop 앱 서버가 띄운 번들 `node_repl`을 작업 폴더의 점유 검사에서 제외한다. 다른 프로세스가 있으면 종료를 거부하며 일괄 보관에는 예외가 없다. 직접 종료는 하위 스레드를 검사한 뒤 등록된 루트 스레드에 자기 보관 지시 한 건을 큐에 넣는다. 턴이 진행 중이면 그 턴 뒤에 처리할 수 있다. 브로커는 제출 전에 라우트를 예약하고, UUID와 작업 경로가 일치하고 보관 비트와 `archived_sessions`의 rollout이 모두 확인되면 라우트를 제거한다. #211에서 Desktop 26.1117.41037 (29803)으로 측정했을 때, 큐 턴이 자기 스레드에 네이티브 보관 도구를 호출했고 rollout이 `archived_sessions`로 이동했다. Desktop 사이드바에서도 재시작 없이 대화가 사라졌다.
+
+Codex 자기 보관의 큐 경로에서는 브로커 예약, 큐 검사, 제출, 보관 확인에 기본 120초를 사용한다. `--finish`를 포함한 다른 종료 경로의 기본값은 10초다. `--timeout`을 지정하면 해당 값을 사용한다. 큐 제출 전에 기한이 만료됐다는 결과가 나오면, 제출된 큐 항목이 없으므로 `--timeout 120`으로 다시 실행할 수 있다.
 
 기본 Codex 큐 종료에서만 부모의 자기 보관 큐 항목 한 건으로 Desktop이 점유한 하위 스레드까지 보관할 수 있으며, 검토한 정확한 하위 트리와 디스크에 기록된 턴 종료 상태를 읽기 전용으로 확인하고 마지막에 빈 큐 → 안정된 종료 상태의 rollout → 공통 1초 대기 → 안정된 종료 상태의 rollout → 빈 큐 순으로 확인한다.
 

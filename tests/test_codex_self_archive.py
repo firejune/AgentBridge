@@ -155,9 +155,10 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def cascade_cli(self, *flags, timeout=2, socket=None):
         socket = socket or self.cwd.parent / 'fixture.sock'
+        timeout_flags = [] if timeout is None else ['--timeout', str(timeout)]
         return await asyncio.to_thread(run, ['--socket', str(socket), 'close', 'target',
                                              '--project', 'p', '--state-dir', str(self.store.directory),
-                                             '--timeout', str(timeout), *flags])
+                                             *timeout_flags, *flags])
 
     async def cascade_close(self, *flags, **kwargs):
         return await self.cascade_cli('--archive', '--no-retro', 'fixture', *flags, **kwargs)
@@ -230,6 +231,23 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.saved.assert_called_once_with('thread/archive', {'threadId': child[0]})
         self.sleep.assert_called_once_with(1)
         self.assert_only_root_entry()
+
+    async def test_cli_default_enqueues_after_slow_preflight(self):
+        self.configure_cascade()
+        self.wake_archiving()
+        with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
+            clock.monotonic.return_value = 100
+
+            def slow_queue_check(_route):
+                clock.monotonic.return_value = 112
+
+            self.available.side_effect = slow_queue_check
+            code, result = await self.cascade_close(timeout=None)
+        self.assertEqual(code, 0, result.get('reason'))
+        self.assertEqual(result['archive_path'], 'self_archive')
+        self.assertTrue(result['route_removed'])
+        self.assert_only_root_entry()
+        self.assertEqual(self.enqueue.call_args.args[2], 108)
 
     async def test_cascade_mixed_saved_previous_and_multiple_nested_workers(self):
         self.configure_cascade()
@@ -1024,9 +1042,26 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
 
             self.available.side_effect = expire_after_preflight
             result = await broker.start_self_archive(self.state, {**self.args, 'retro': retro})
-        self.assert_refused_keeps_open_route(result, 'Codex self-archive deadline expired before queue submission')
+        self.assert_refused_keeps_open_route(
+            result, 'Codex self-archive deadline expired before queue submission; retry with --timeout 120')
         self.assert_retro_discarded(retro)
         self.enqueue.assert_not_called()
+        self.opener.assert_not_called()
+
+    async def test_broker_default_enqueues_after_slow_preflight(self):
+        args = {key: value for key, value in self.args.items() if key != 'timeout'}
+        self.wake_archiving()
+        with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
+            clock.monotonic.return_value = 100
+
+            def slow_queue_check(_route):
+                clock.monotonic.return_value = 112
+
+            self.available.side_effect = slow_queue_check
+            result = await broker.start_self_archive(self.state, args)
+        self.assert_closed(result, 'self_archive', 'Queued self-archive verified')
+        self.assert_only_root_entry()
+        self.assertEqual(self.enqueue.call_args.args[2], 108)
 
     async def test_confirmed_enqueue_that_consumes_close_deadline_still_wakes(self):
         with mock.patch.object(broker, 'time', wraps=broker.time) as clock:

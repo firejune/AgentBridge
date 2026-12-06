@@ -615,6 +615,9 @@ def require_unrouted_agy_session(args, sid):
 
 
 def close_participant(args):
+    self_archive_timeout = broker.SELF_ARCHIVE_TIMEOUT if args.timeout is None else args.timeout
+    if args.timeout is None:
+        args.timeout = 10
     if not 0 < args.timeout <= 600:
         raise ValueError('Timeout must be between 0 and 600 seconds')
     if args.saved_state:
@@ -673,7 +676,7 @@ def close_participant(args):
     route = registered_route(args)
     if args.expect_session and str(uuid.UUID(args.expect_session)) != route['session']:
         raise ValueError('Endpoint does not match --expect-session')
-    result = close_registered_participant(args, address, route)
+    result = close_registered_participant(args, address, route, self_archive_timeout=self_archive_timeout)
     return close_worktree(args, result, route)
 
 
@@ -719,7 +722,7 @@ def close_with_idle_wait(args, route, **options):
                 raise
 
 
-def close_registered_participant(args, address, route):
+def close_registered_participant(args, address, route, *, self_archive_timeout):
     archive = args.archive
     if route.get('closing_self_archive'):
         if archive and not (args.handoff or args.keep_route):
@@ -793,10 +796,10 @@ def close_registered_participant(args, address, route):
                 raise
             path, row, target = retro
             request = {'op': 'close-self-archive', **address, 'expected_route': route,
-                       'native_scope': scope, 'cascade': cascade, 'timeout': args.timeout,
+                       'native_scope': scope, 'cascade': cascade, 'timeout': self_archive_timeout,
                        'retro': {'store': str(path.absolute()), 'row': row, 'target': target}}
             try:
-                closed = broker.request(args.socket, request, timeout=args.timeout + QUEUED_WAKE_TIMEOUT + 10)
+                closed = broker.request(args.socket, request, timeout=self_archive_timeout + QUEUED_WAKE_TIMEOUT + 10)
             except (ValueError, OSError):
                 reserved = find_self_archive_reservation(args, route)
                 if reserved is None:
@@ -1176,7 +1179,9 @@ def add_session_commands(sub):
                    help='After verified close, remove the eligible linked worktree and retain unproven commits locally')
     p.add_argument('--landed-in', metavar='PR_OR_SHA',
                    help='With --remove-worktree, verify HEAD is an ancestor of this merged PR (#N, N, URL, or squash/head SHA)')
-    p.add_argument('--timeout',type=float,default=10)
+    p.add_argument('--timeout', type=float,
+                   help=f'Seconds to wait (default: {broker.SELF_ARCHIVE_TIMEOUT} for queued Codex self-archive, '
+                        '10 for other close paths)')
     g = p.add_mutually_exclusive_group()
     g.add_argument('--retro-file')
     g.add_argument('--no-retro',metavar='REASON')

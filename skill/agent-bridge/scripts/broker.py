@@ -143,6 +143,7 @@ DISPATCH_EXPIRED_NOTE = (f'Dispatch outcome was not reported within {DISPATCH_LI
                          'check the receiving session before resolving')
 PENDING_ATTENTION_SECONDS = 3600
 ARCHIVE_BLOCKED_ERROR = 'Archive cleanup blocked by an active delivery, provider continuation or wait'
+SELF_ARCHIVE_TIMEOUT = 120
 
 
 def delivery_destination(route):
@@ -2034,7 +2035,7 @@ async def finish_close(state, args):
 
 
 async def start_self_archive(state, args):
-    timeout = args.get('timeout', 10)
+    timeout = args.get('timeout', SELF_ARCHIVE_TIMEOUT)
     if not 0 < timeout <= 600:
         raise ValueError('Timeout must be between 0 and 600 seconds')
     deadline = time.monotonic() + timeout
@@ -2169,7 +2170,8 @@ def queue_self_archive(route, deadline):
             raise ValueError('Codex native close subtree or saved profile changed before queue submission')
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ValueError('Codex self-archive deadline expired before queue submission')
+        raise ValueError('Codex self-archive deadline expired before queue submission; '
+                         f'retry with --timeout {SELF_ARCHIVE_TIMEOUT}')
     codex_queue.enqueue_self_archive(route, remaining)
 
 
