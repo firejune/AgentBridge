@@ -103,7 +103,7 @@ The three in-flight checks apply only when the broker or the facade moves.
 5. Stop the broker: `launchctl bootout gui/<uid>/<broker label>`. The broker handles the
    signal by writing its checkpoint. Both stop steps succeed once launchd no longer lists
    the service, including when it was already stopped.
-6. Rewrite the release id in the broker plist. Every other key is kept.
+6. Rewrite the release id in the broker plist and apply the installer's `ProcessType` (`Interactive`). All other keys are kept.
 7. Start the broker: `launchctl bootstrap gui/<uid> <plist>`, then wait for `ping`.
 8. Move the three pins (each replaced atomically).
 9. Rewrite the release id in the tunnel profile and start the facade.

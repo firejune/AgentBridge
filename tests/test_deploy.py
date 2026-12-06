@@ -307,6 +307,7 @@ class RealRunTests(DeployFixture):
         self.assertEqual([os.readlink(pin) for pin in self.layout.pins], [target] * 3)
         config = plistlib.loads(self.layout.broker_plist.read_bytes())
         self.assertEqual(config['ProgramArguments'], [value.replace(OLD, NEW) for value in self.broker_arguments])
+        self.assertEqual(config.get('ProcessType'), 'Interactive')
         self.assertEqual((config['KeepAlive'], config['Umask']), (True, 63))
         profile = self.layout.tunnel_profile.read_text()
         self.assertIn(f'{self.layout.release("facade", NEW)}/skill', profile)
@@ -316,8 +317,9 @@ class RealRunTests(DeployFixture):
         self.assertLessEqual({'cli-pins.json', 'routes.json', 'correspondence.json', 'policy.json', 'facade.json',
                               'events.json', self.layout.broker_plist.name, self.facade_plist.name, 'result.json'},
                              {path.name for path in folder.iterdir()})
-        self.assertEqual(plistlib.loads((folder / self.layout.broker_plist.name).read_bytes())['ProgramArguments'],
-                         self.broker_arguments)
+        previous_config = plistlib.loads((folder / self.layout.broker_plist.name).read_bytes())
+        self.assertEqual(previous_config['ProgramArguments'], self.broker_arguments)
+        self.assertNotIn('ProcessType', previous_config)
         result = json.loads((folder / 'result.json').read_text())
         self.assertEqual((result['sha'], result['cli_sha'], result['broker_sha'], result['facade_sha']), (NEW,) * 4)
         self.assertEqual(result['previous'], {'cli': OLD, 'broker': OLD, 'facade': OLD})

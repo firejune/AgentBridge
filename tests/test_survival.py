@@ -1422,6 +1422,15 @@ class ServiceTests(unittest.TestCase):
             else:
                 self.assertTrue(plistlib.loads(Path(path).read_bytes())['Label'].startswith(service.LABEL+'.'))
 
+    def test_cli_generated_service_uses_interactive_process_type(self):
+        with tempfile.TemporaryDirectory(prefix='ab-plist-policy-', dir='/tmp') as root:
+            path = Path(root) / 'agent.plist'
+            with patch.object(service, 'launchctl', side_effect=AssertionError('No service calls')):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(bridge.main(['--socket', root + '/b.sock', 'install-service',
+                                                  '--plist', str(path), '--generate-only']), 0)
+            self.assertEqual(plistlib.loads(path.read_bytes()).get('ProcessType'), 'Interactive')
+
 
 if __name__ == '__main__':
     unittest.main()
