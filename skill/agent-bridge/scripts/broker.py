@@ -1606,6 +1606,7 @@ class State:
         age = seconds_since(message['created'], current)
         return (message['state'] == 'pending' and message.get('auto_delivery') == 'ready'
                 and age is not None and AUTO_DELIVERY_GRACE <= age < PENDING_ATTENTION_SECONDS
+                and not message.get('body_expired')
                 and not message.get('codex_hook_offer_recorded')
                 and not message.get('delivered_at')
                 and self.auto_delivery_route_current(message['route'])
@@ -1622,14 +1623,24 @@ class State:
                 and current.get('executable') == route.get('executable')
                 and not self.route_is_closing(route))
 
+    def reserved_delivery_destinations(self):
+        return {delivery_destination(message['return_route']) for message in self.messages.values()
+                if message.get('provider_retry', {}).get('status') == 'reserved'}
+
     def next_auto_delivery(self):
         current = time.time()
-        blocked = set(self.delivery_blockers())
-        blocked.update(delivery_destination(message['return_route']) for message in self.messages.values()
-                       if message.get('provider_retry', {}).get('status') == 'reserved')
-        return next((public_message(message) for message in self.messages.values()
-                     if self.auto_delivery_ready(message, current)
-                     and delivery_destination(message['route']) not in blocked), None)
+        blockers = self.delivery_blockers()
+        reserved = self.reserved_delivery_destinations()
+        args = {'auto_delivery_instance': self.instance}
+        for message in self.messages.values():
+            if message.get('auto_delivery') != 'ready':
+                continue
+            try:
+                self.check_delivery_claim(message, args, current=current, blockers=blockers, reserved=reserved)
+            except ValueError:
+                continue
+            return public_message(message)
+        return None
 
     def register_route(self, args):
         project, name = identifier(args['project']), identifier(args['name'])
@@ -1850,13 +1861,12 @@ class State:
             m['auto_delivery'] = 'ready'
         return {'released':True}
 
-    def claim_message(self, m, args):
-        op = args['op']
+    def check_delivery_claim(self, m, args, *, current, blockers, reserved):
         auto_instance = args.get('auto_delivery_instance')
         if auto_instance is not None and (auto_instance != self.instance
-                                          or not self.auto_delivery_ready(m, time.time())):
+                                          or not self.auto_delivery_ready(m, current)):
             raise ValueError('Automatic delivery is no longer eligible')
-        if retention.request_status(m, time.time()).get('request_status') == 'expired':
+        if retention.request_status(m, current).get('request_status') == 'expired':
             raise ValueError('Request reply deadline expired; delivery is not retried')
         if m['state']!='pending':
             raise ValueError('Only pending messages may be delivered')
@@ -1871,14 +1881,18 @@ class State:
                 raise ValueError('A close handoff cannot be delivered manually')
             self.check_close_operator(m)
         destination = delivery_destination(m['route'])
-        for other in self.messages.values():
-            if (other.get('provider_retry', {}).get('status') == 'reserved'
-                    and delivery_destination(other['return_route']) == destination):
-                raise ValueError('Recipient has a reserved provider continuation')
-        blocker = self.delivery_blockers().get(destination)
+        if destination in reserved:
+            raise ValueError('Recipient has a reserved provider continuation')
+        blocker = blockers.get(destination)
         if blocker:
             note = self.delivery_wait(blocker)['note']
             raise ValueError(f"Recipient has an active or uncertain delivery. Message {m['id']} {note}")
+
+    def claim_message(self, m, args):
+        self.check_delivery_claim(m, args, current=time.time(), blockers=self.delivery_blockers(),
+                                  reserved=self.reserved_delivery_destinations())
+        op = args['op']
+        auto_instance = args.get('auto_delivery_instance')
         if op == 'claim-guarded':
             token, admit_until = guarded_claim_fields(args)
             if time.monotonic() >= admit_until:

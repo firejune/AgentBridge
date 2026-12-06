@@ -162,6 +162,51 @@ class DeliveryRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.state.action({'op': 'claim', 'id': blocked['id'], 'auto_delivery_instance': self.state.instance})
             self.assertEqual(blocked['state'], 'pending')
 
+    async def test_first_auto_tick_delivers_past_refused_candidates(self):
+        shared = str(uuid.uuid4())
+        for name, transport, session in (('closing', 'codex', shared), ('alias', 'codex', shared),
+                                         ('notice-sender', 'codex', str(uuid.uuid4())),
+                                         ('unrelated', 'agy', str(uuid.uuid4()))):
+            self.state.action({'op': 'register', 'project': 'demo', 'name': name,
+                               'transport': transport, 'session': session, 'cwd': str(Path.cwd())})
+        age = broker.AUTO_DELIVERY_GRACE + 1
+        alias = self.post('closing recipient', recipient='alias', age=age)
+        refused = self.post('attempted notice', sender='notice-sender', recipient='unrelated', age=age)
+        refused.update(codex_error_notice='attempted', one_way=True)
+        eligible = self.post('eligible', recipient='unrelated', age=age)
+        self.state.endpoints['demo', 'closing']['closing'] = True
+
+        loop = asyncio.get_running_loop()
+        completed = asyncio.Event()
+        chosen = []
+        select = self.state.next_auto_delivery
+
+        def observe_selection():
+            message = select()
+            chosen.append(message['id'] if message is not None else None)
+            return message
+
+        def request(path, fields, **kwargs):
+            result = asyncio.run_coroutine_threadsafe(self.state.action_async(fields), loop).result(2)
+            if fields['op'] == 'finish' and fields['id'] == eligible['id']:
+                loop.call_soon_threadsafe(completed.set)
+            return result
+
+        provider_receipt = {'pid': 1, 'session': eligible['route']['session']}
+        with patch.object(self.state, 'next_auto_delivery', side_effect=observe_selection), \
+             patch.object(broker, 'request', side_effect=request), \
+             patch.object(delivery.agy_live, 'deliver', return_value=provider_receipt) as write:
+            scheduler = asyncio.create_task(broker.auto_delivery_loop(self.state, interval=0.05))
+            try:
+                await asyncio.wait_for(completed.wait(), 1)
+                self.assertEqual(chosen, [eligible['id']])
+                self.assertEqual(eligible['state'], 'submitted')
+                self.assertEqual((alias['state'], refused['state']), ('pending', 'pending'))
+                write.assert_called_once()
+            finally:
+                scheduler.cancel()
+                await asyncio.gather(scheduler, return_exceptions=True)
+
     async def test_slow_auto_delivery_does_not_hold_expiry_tick(self):
         self.state.action({'op': 'register', 'project': 'demo', 'name': 'other-peer',
                            'transport': 'agy', 'session': str(uuid.uuid4()), 'cwd': str(Path.cwd())})
