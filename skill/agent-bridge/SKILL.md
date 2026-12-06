@@ -150,7 +150,7 @@ python3 "$bridge_cli" ask --project PROJECT --from-channel logic --channel view 
 python3 "$bridge_cli" reply REQUEST_ID --key UNIQUE_REPLY_KEY --file /absolute/answer.txt
 
 # Close a finished worker session and remove its route (add --archive to archive):
-python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.txt [--archive] [--keep-route] [--timeout 10]
+python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.txt [--archive] [--keep-route] [--timeout SECONDS]
 ```
 
 - 📬 **Always report results back on the channel the task came in on** via `bridge.py reply`, including when blocked. Issue or PR comments do not replace the bridge reply.
@@ -161,6 +161,8 @@ python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.
 - When Claude or Antigravity refuses a close because the session is still running, plain `close` and `close --archive` exit nonzero with an `error` field and keep the route, so `close ... && <cleanup>` skips cleanup on that refusal.
 - On a Claude Desktop session, `close --archive` writes `isArchived: true` to the session metadata and re-reads it for 5 s, because the running app rewrites that file from its own copy. If the flag is gone or unreadable, the result says `archived: false` and `status: archive_unconfirmed`, exits nonzero and keeps the route. Archive that session in the app.
 - After archive is confirmed, the broker removes eligible retained correspondence for the exact session, including aliases, and expires inbox snapshots affected by removal. Provider transcripts remain available. Ordinary close preserves correspondence. Direct archive with `--keep-route` still cleans correspondence.
+- Queued Codex self-archive defaults to 120 seconds for the broker reservation, queue checks, submission, and archive verification. Other close paths, including `--finish`, default to 10 seconds. An explicit `--timeout` overrides the default. If the close reports that the deadline expired before queue submission, retry with `--timeout 120`. No queue entry was submitted.
+
 - By default, direct Codex `close --archive` queues one fixed self-archive entry for the exact thread. The thread archives itself with the native Desktop tool, and the sidebar entry disappears without a restart. The route is removed only after Agent Bridge reads back the archive bit and the rollout under `archived_sessions`. Agent Bridge only reads Codex state and never writes it. The result's `archive_path` says what happened:
 
   - `self_archive`: archived and verified, route removed.
