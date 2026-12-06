@@ -365,6 +365,7 @@ class DefaultDesktopFixture(unittest.TestCase):
         self.state = Path.home() / '.codex' / codex_preview.STATE_FILE
         self.queue = Path.home() / '.codex' / 'queue_1.sqlite'
         self.signed, self.owned = [], []
+        self.real_checked_output = codex_queue.checked_output
         self.real_state_path = codex_preview.state_path
         self.real_owner = codex_queue.desktop_queue_owner
         env = patch.dict(os.environ)
@@ -472,6 +473,40 @@ class QueueRouteTests(DefaultDesktopFixture):
         with redirect_stdout(io.StringIO()) as stdout, patch('sys.stdin', io.StringIO('private body')):
             code = bridge.main(['--socket', server.path, *args])
         return code, json.loads(stdout.getvalue())
+
+    def test_signature_failure_causes_reach_send_deliver_and_pending_note(self):
+        summary = 'Codex Desktop queue CLI signature check failed.'
+        endpoint = codex_live.EndpointUnavailable
+        private = 'private diagnostic'
+        cases = (
+            (subprocess.TimeoutExpired([private], 10, stderr=private),
+             'timeout. Safe to retry because no queue entry was submitted.'),
+            (subprocess.CalledProcessError(1, [private], stderr=private), 'requirement_not_met.'),
+            (OSError(private), 'probe_error.'),
+        )
+        with (RunningBroker() as server,
+              patch.object(bridge.broker, 'DEFAULT_SOCKET', Path(server.path)),
+              patch.object(codex_live, 'exact_saved_workspace', return_value=(None, None)),
+              patch.object(codex_live.Client, 'connect', side_effect=endpoint(endpoint.DEFAULT, endpoint.REFUSED)),
+              patch.object(codex_queue, 'enqueue') as enqueue):
+            server.call('register', project='p', name='sender', transport='realtime', cwd=str(self.cwd))
+            server.call('register', project='p', name='desktop', **self.route)
+            for key, (failure, suffix) in enumerate(cases):
+                with (self.subTest(cause=suffix),
+                      patch.object(codex_queue.subprocess, 'run', side_effect=failure) as probe,
+                      patch.object(codex_queue, 'checked_output', self.real_checked_output)):
+                    code, result = self.cli(server, 'send', '--project', 'p', '--from', 'sender',
+                                            '--to', 'desktop', '--key', str(key), '--file', '-')
+                    mid = result['message']['id']
+                    expected = f'{summary} {suffix}'
+                    self.assertEqual((code, result['error']), (1, expected))
+                    stored = server.call('show', id=mid)
+                    self.assertEqual((stored['state'], stored['note']), ('pending', expected))
+                    code, result = self.cli(server, 'deliver', mid)
+                    self.assertEqual((code, result['error']), (1, expected))
+                    self.assertEqual(probe.call_count, 2)
+                    self.assertEqual(probe.call_args.args[0][0], '/usr/bin/codesign')
+            enqueue.assert_not_called()
 
     def test_queue_causes_reach_send_deliver_and_the_stored_note(self):
         endpoint = codex_live.EndpointUnavailable

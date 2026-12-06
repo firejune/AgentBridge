@@ -176,6 +176,29 @@ class RealMcpDeliveryTests(unittest.TestCase):
         stored = self.engine.operation(operation_id, 'test-owner')
         self.assertEqual(stored['failure']['message'], summary)
 
+    def test_queue_signature_timeout_reaches_mcp_preflight_and_delivery(self):
+        summary = 'Codex Desktop queue CLI signature check failed.'
+        detail = f'{summary} timeout. Safe to retry because no queue entry was submitted.'
+        timeout = subprocess.TimeoutExpired(['private diagnostic'], 10)
+        live = {'id': self.codex_sid, 'cwd': self.root, 'status': 'idle'}
+        with (self.offline_codex() as (enqueue, wake),
+              patch.object(phase.codex_live, 'exact_saved_workspace', return_value=(None, None)),
+              patch.object(codex_queue, 'verify_signature', side_effect=timeout)):
+            refused = self.send_fixture(self.codex_pin, 'signature-timeout-offline')
+            self.assertEqual(refused['error']['message'], detail)
+            self.assertEqual(self.engine.rows(), [])
+            with patch.object(sessions, 'resolve_codex_peer', return_value=live):
+                accepted = self.send_fixture(self.codex_pin, 'signature-timeout-online')
+                self.assertTrue(accepted['ok'], accepted)
+                self.engine.tick()
+            enqueue.assert_not_called()
+            wake.assert_not_called()
+        operation_id = accepted['data']['operation_id']
+        operation = self.data('bridge_operation_get', operation_id=operation_id)
+        self.assertEqual((operation['backend_message_state'], operation['failure']['message']), ('pending', detail))
+        stored = self.engine.operation(operation_id, 'test-owner')
+        self.assertEqual(stored['failure']['message'], summary)
+
     def idle_claude(self, *, cwd=None, archived=False, host='local_a1b2c3d4'):
         self.fake_claude(pid=dead_pid(), listen=False,
                          extra={'entrypoint': 'claude-desktop', 'hostSessionId': host})
