@@ -1822,6 +1822,8 @@ class State:
             if state == 'received' and (message.get('one_way') or is_reply):
                 continue
             recipient, sender = message['route'], message['return_route']
+            if message.get('codex_error_notice') and same_archive_endpoint(current, sender):
+                continue  # Informational notice about this route; active deliveries were checked above.
             # These transports submit the reply body to the live session itself.
             if (state == 'submitted' and is_reply and recipient['transport'] in ('claude-peer', 'agy')
                     and same_archive_endpoint(current, sender)):

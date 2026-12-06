@@ -142,7 +142,8 @@ def collab_error(event, sid):
 
 def scan(value, sid, *, archived=False):
     """Return bounded observations in file order, without retaining raw diagnostics."""
-    latest = active = collab = snapshot = clean_at = None
+    # A running collaborator can update status before it can supersede a completed turn.
+    latest = completed = active = collab = snapshot = clean_at = None
     pointers = {}
     pointer_turns = {}
     errors = deque(maxlen=MAX_TURNS)
@@ -189,9 +190,10 @@ def scan(value, sid, *, archived=False):
                 latest = (collab, dict(pointers), False)
             elif kind == 'task_complete' and active in (None, turn):
                 error = error_record(payload, at, snapshot)
+                completed = None
                 if error is not None or collab is not None:
-                    latest = (error or collab, dict(pointers), True)
-                    errors.append(latest)
+                    completed = latest = (error or collab, dict(pointers), True)
+                    errors.append(completed)
                 elif payload.get('error') is None:
                     latest = None
                     clean_at = at
@@ -205,7 +207,7 @@ def scan(value, sid, *, archived=False):
         for mid in tuple(exact):
             if pointer_turns[mid] is None:
                 del exact[mid]
-    return latest, tuple(errors), clean_at
+    return latest, completed, tuple(errors), clean_at
 
 
 def snapshot_reset_value(payload):
@@ -349,12 +351,16 @@ class Monitor:
         if self.state.endpoints.get(key) is not route:
             return
         self.cache[key] = (route, binding)
-        latest, errors, clean_at = binding[1]
-        if latest is not None and latest[0]['code'] == 'usage_limit_exceeded' and 'resets_at' not in latest[0]:
-            if self.state.store is not None:
-                reset = await asyncio.to_thread(saved_usage_reset, self.state.store.directory / 'usage', latest[0]['at'])
-                if reset:
-                    latest = ({**latest[0], 'resets_at': reset}, *latest[1:])
+        latest, completed, errors, clean_at = binding[1]
+        if (self.state.store is not None and completed is not None and completed[0]['code'] == 'usage_limit_exceeded'
+                and 'resets_at' not in completed[0]):
+            reset = await asyncio.to_thread(saved_usage_reset, self.state.store.directory / 'usage',
+                                            completed[0]['at'])
+            if reset:
+                enriched = ({**completed[0], 'resets_at': reset}, *completed[1:])
+                if latest is completed:
+                    latest = enriched
+                completed = enriched
         if self.state.endpoints.get(key) is not route:
             return
         previous_route, previous = self.state.codex_turn_errors.get(key, (None, None))
@@ -365,18 +371,15 @@ class Monitor:
         if (latest is not None and (previous_at is None or latest[0]['at'] >= previous_at)
                 or latest is None and clean_after_previous):
             self.state.codex_turn_errors[key] = (route, latest)
-        for observation in errors:
-            if latest is not None and latest[0]['turn_id'] == observation[0]['turn_id']:
-                observation = latest
-            if error_key(route['session'], observation[0]['turn_id']) in self.state.keys:
-                continue
-            source = served_message(self.state, route, observation)
-            if source is None or source.get('codex_error_notified'):
-                continue
-            try:
-                notice = await self.state.action_async(dict(op=EVENT, route=route, observation=observation))
-                if notice is not None:
-                    await asyncio.to_thread(push_if_peer, self.state.socket_path, notice)
-            except (OSError, ValueError):
-                # The durable receipt is authoritative even when the push fails.
-                continue
+        if completed is None or error_key(route['session'], completed[0]['turn_id']) in self.state.keys:
+            return
+        source = served_message(self.state, route, completed)
+        if source is None or source.get('codex_error_notified'):
+            return
+        try:
+            notice = await self.state.action_async(dict(op=EVENT, route=route, observation=completed))
+            if notice is not None:
+                await asyncio.to_thread(push_if_peer, self.state.socket_path, notice)
+        except (OSError, ValueError):
+            # The durable receipt is authoritative even when the push fails.
+            pass
