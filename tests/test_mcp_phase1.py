@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import uuid
@@ -25,6 +26,18 @@ try:
     import jsonschema
 except ImportError:
     jsonschema = None
+
+
+def setUpModule():
+    # Keep the real creation lock shared by this module's engines, but give each
+    # suite process its own namespace. A single manual tick assumes no other suite
+    # is holding the production per-user lock.
+    lock_dir = tempfile.TemporaryDirectory(prefix='mcp-create-lock-', dir='/tmp')
+    unittest.addModuleCleanup(lock_dir.cleanup)
+    # Scope the override to the engine; leave stdlib tempfile and broker sockets alone.
+    override = patch.object(phase, 'tempfile', SimpleNamespace(gettempdir=lambda: lock_dir.name))
+    override.start()
+    unittest.addModuleCleanup(override.stop)
 
 
 def tick_observation(engine, operation_id):
