@@ -2075,6 +2075,10 @@ async def start_self_archive(state, args):
     except codex_queue.QueueOwnerUnavailable as error:
         return await state.serialized(refuse_self_archive, state, finish, route,
                                       f'{error} No self-archive entry was submitted.')
+    except codex_queue.QueueSignatureUnavailable as error:
+        reason = f'{error.summary} No self-archive entry was submitted.'
+        return await state.serialized(refuse_self_archive, state, finish, route, reason,
+                                      {'note': f'{reason} {error.explanation}'})
     except codex_queue.QueueUnavailable as error:
         # The queue adapter supplies a fixed summary. Details can include the route path.
         return await state.serialized(refuse_self_archive, state, finish, route,

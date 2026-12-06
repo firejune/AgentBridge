@@ -56,6 +56,16 @@ class QueueOwnerUnavailable(QueueUnavailable):
         super().__init__(self.SUMMARY, detail=f'{self.SUMMARY} {detail}')
 
 
+class QueueSignatureUnavailable(QueueUnavailable):
+    SUMMARY = 'Codex Desktop queue CLI signature check failed.'
+
+    def __init__(self, cause):
+        self.explanation = f'{cause}.'
+        if cause == 'timeout':
+            self.explanation += ' Safe to retry because no queue entry was submitted.'
+        super().__init__(self.SUMMARY, detail=f'{self.SUMMARY} {self.explanation}')
+
+
 class OwnerProbeTimeout(subprocess.SubprocessError):
     def __init__(self, stage, budget, elapsed):
         if stage == 'lsof':
@@ -265,6 +275,9 @@ def verify_signature(bundle=CLI_BUNDLE, requirement=SIGNATURE, timeout=PROBE_TIM
     checked_output(['/usr/bin/codesign', '--verify', '--strict', '-R=' + requirement, str(bundle)], timeout=timeout)
 
 
+PROBE_ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError, TypeError)
+
+
 @contextmanager
 def queue_check(summary):
     """Normalize provider failures at the check that observed them."""
@@ -272,8 +285,21 @@ def queue_check(summary):
         yield
     except (ThreadArchived, QueueUnavailable):
         raise
-    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError, TypeError):
+    except PROBE_ERRORS:
         raise QueueUnavailable(summary) from None
+
+
+def check_cli_signature():
+    try:
+        verify_signature()
+    except subprocess.TimeoutExpired:
+        raise QueueSignatureUnavailable('timeout') from None
+    except subprocess.CalledProcessError:
+        raise QueueSignatureUnavailable('requirement_not_met') from None
+    except (ThreadArchived, QueueUnavailable):
+        raise
+    except PROBE_ERRORS:
+        raise QueueSignatureUnavailable('probe_error') from None
 
 
 def check_route(route, *, message_id='MESSAGE_ID'):
@@ -281,8 +307,7 @@ def check_route(route, *, message_id='MESSAGE_ID'):
         raise QueueUnavailable('Codex Desktop queue requires the default route executable.')
     with queue_check('Codex Desktop queue requires the default Desktop configuration.'):
         state, queue = default_stores()
-    with queue_check('Codex Desktop queue CLI signature check failed.'):
-        verify_signature()
+    check_cli_signature()
     # Cross-check where the signed CLI itself would locate the store, including
     # configuration and requirements. Verify the saved target in that same store.
     config_failure = 'Codex Desktop queue could not verify the native state store configuration.'

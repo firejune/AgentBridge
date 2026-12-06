@@ -1021,6 +1021,20 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.enqueue.assert_not_called()
         self.opener.assert_not_called()
 
+    async def test_cli_close_signature_timeout_keeps_reason_and_explains_retry_in_note(self):
+        self.configure_cascade()
+        self.available.side_effect = self.real_check_available
+        self.signatures.side_effect = codex_queue.subprocess.TimeoutExpired(['private diagnostic'], 10)
+
+        code, result = await self.cascade_close()
+
+        reason = 'Codex Desktop queue CLI signature check failed. No self-archive entry was submitted.'
+        self.assertEqual((code, result['archive_path'], result['reason']), (1, 'not_archived', reason))
+        self.assertEqual(result['note'], f'{reason} timeout. Safe to retry because no queue entry was submitted.')
+        self.assertEqual(self.state.route('p', 'target'), self.route)
+        self.enqueue.assert_not_called()
+        self.opener.assert_not_called()
+
     async def test_subtree_recheck_error_releases_route_and_staged_retro(self):
         retro = self.prepare_stop_retro()
         reason = 'Codex native close has an unarchived descendant'
