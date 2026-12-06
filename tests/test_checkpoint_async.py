@@ -2,6 +2,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
+from copy import deepcopy
 import fcntl
 import json
 from pathlib import Path
@@ -11,10 +12,97 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+import uuid
 
 import broker
 import message_store
 import route_store
+
+
+class ClaimStagingTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory(prefix='ab-claim-stage-', dir='/tmp')
+        self.addCleanup(root.cleanup)
+        store = route_store.RouteStore(Path(root.name) / 'state')
+        self.addCleanup(store.close)
+        self.state = broker.State(store=store)
+        for name, transport in (('sender', 'realtime'), ('recipient', 'claude-peer')):
+            self.state.action(dict(op='register', project='demo', name=name, transport=transport,
+                                   session=str(uuid.uuid4()) if transport == 'claude-peer' else None,
+                                   cwd=root.name))
+        self.target = self.post('target')
+        self.other = self.post('other')
+        # Seed the tables that claim staging shares. These sentinels stay in
+        # memory: the guard exercises stage_action before any durable save.
+        self.state.compact_messages['compact'] = {'body_expired': True, 'route': {'name': 'recipient'}}
+        self.state.inbox_receipts[('fixture',)] = {'result': {'state': 'received'}}
+        self.state.inbox_snapshots['snapshot'] = {'items': [{'id': self.other}]}
+        self.state.waiters[self.other] = 1
+
+    def post(self, key):
+        return self.state.action(dict(op='send', project='demo', sender='sender', recipient='recipient',
+                                      key=key, body=key))['id']
+
+    @staticmethod
+    def claim_footprint(state, *, omit=None):
+        result = {}
+        fields = (*broker.CHECKPOINT_FIELDS, 'endpoints', 'channels', 'waiters',
+                  'codex_stops', 'codex_mail_claims', 'codex_turn_errors')
+        for field in fields:
+            records = getattr(state, field)
+            result[field] = {key: (id(record), deepcopy(record)) for key, record in records.items()
+                             if field != 'messages' or key != omit}
+        result['answers'] = {key: (id(event), event.is_set()) for key, event in state.answers.items()}
+        result['events'] = deepcopy(state.events)
+        result['sequence'] = state.sequence
+        return result
+
+    def stage_target_only(self, base, op, **fields):
+        live = self.claim_footprint(self.state)
+        before = self.claim_footprint(base)
+        off_target = self.claim_footprint(base, omit=self.target)
+        prior_publications = deepcopy(base.pending_publications)
+        result, staged = base.stage_action(dict(op=op, id=self.target, **fields))
+        self.assertEqual(self.claim_footprint(self.state), live, f'{op} changed live state')
+        self.assertEqual(self.claim_footprint(base), before, f'{op} changed its base')
+        self.assertEqual(base.pending_publications, prior_publications, f'{op} published through its base')
+        self.assertIsNotNone(staged)
+        self.assertEqual(self.claim_footprint(staged, omit=self.target), off_target,
+                         f'{op} changed records outside its staged target')
+        original, target = base.messages[self.target], staged.messages[self.target]
+        self.assertIsNot(target, original)
+        self.assertIsNot(target['events'], original['events'])
+        self.assertIsNot(target['route'], original['route'])
+        self.assertEqual(len(staged.pending_publications), 1)
+        publication, kind = staged.pending_publications[0]
+        self.assertEqual((publication['id'], publication['state'], kind), (self.target, target['state'], 'status'))
+        return result, staged
+
+    def test_claim_stages_only_its_target(self):
+        result, staged = self.stage_target_only(self.state, 'claim')
+        self.assertEqual(result['state'], 'dispatching')
+        self.assertNotIn('auto_delivery', staged.messages[self.target])
+
+    def test_automatic_claim_stages_only_its_target(self):
+        eligible_at = time.time() + broker.AUTO_DELIVERY_GRACE + 1
+        with patch.object(broker.time, 'time', return_value=eligible_at):
+            result, staged = self.stage_target_only(self.state, 'claim', auto_delivery_instance=self.state.instance)
+        self.assertEqual(result['state'], 'dispatching')
+        self.assertNotIn('auto_delivery', staged.messages[self.target])
+
+    def test_guarded_claim_and_release_stage_only_their_target(self):
+        token, deadline = str(uuid.uuid4()), time.monotonic() + 1
+        fields = dict(claim_token=token, admit_until=deadline)
+        result, claimed = self.stage_target_only(self.state, 'claim-guarded', **fields)
+        self.assertEqual(result, {'dispatch_claim': token})
+        self.assertEqual(claimed.messages[self.target]['auto_delivery'], 'claiming')
+        # A grouped release may stage over an earlier staged claim.
+        with patch.object(broker.time, 'monotonic', return_value=deadline + 0.001):
+            result, released = self.stage_target_only(claimed, 'release-claim', **fields)
+        self.assertEqual(result, {'released': True})
+        self.assertEqual(released.messages[self.target]['auto_delivery'], 'ready')
+        self.assertEqual(released.messages[self.target]['state'], 'pending')
+        self.assertNotIn('dispatch_claim', released.messages[self.target])
 
 
 class CheckpointSocketTests(unittest.IsolatedAsyncioTestCase):
