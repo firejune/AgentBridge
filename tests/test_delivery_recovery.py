@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -100,7 +101,7 @@ class DeliveryRecoveryTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(delivery, 'fresh_session', return_value=False), \
                  patch.object(delivery, 'label_claude', return_value={'state': 'unchanged'}), \
                  patch.object(delivery, 'push_frame', return_value=None) as write:
-                scheduler = asyncio.create_task(broker.dispatch_loop(self.state, interval=0.01))
+                scheduler = asyncio.create_task(broker.auto_delivery_loop(self.state, interval=0.01))
                 async def wait_submitted():
                     while checkpoint_row['state'] != 'submitted':
                         await asyncio.sleep(0.01)
@@ -119,7 +120,7 @@ class DeliveryRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.state.action({'op': 'claim', 'id': message['id']})
         self.state.action({'op': 'finish', 'id': message['id'], 'state': 'uncertain'})
         with patch.object(broker, 'auto_delivery') as attempt:
-            task = asyncio.create_task(broker.dispatch_loop(self.state, interval=0.01))
+            task = asyncio.create_task(broker.auto_delivery_loop(self.state, interval=0.01))
             try:
                 await asyncio.sleep(0.04)
             finally:
@@ -144,3 +145,82 @@ class DeliveryRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(untouched['state'], 'pending')
         self.assertNotIn('auto_delivery', message_store.message_record(untouched))
         self.assertIsNone(self.state.next_auto_delivery())
+
+    def test_closing_codex_alias_does_not_starve_unrelated_delivery(self):
+        shared = str(uuid.uuid4())
+        for name, session in (('closing', shared), ('alias', shared), ('unrelated', str(uuid.uuid4()))):
+            self.state.action({'op': 'register', 'project': 'demo', 'name': name,
+                               'transport': 'codex', 'session': session, 'cwd': str(Path.cwd())})
+        age = broker.AUTO_DELIVERY_GRACE + 1
+        blocked_recipient = self.post('blocked-recipient', recipient='alias', age=age)
+        blocked_sender = self.post('blocked-sender', sender='alias', age=age)
+        eligible = self.post('eligible', recipient='unrelated', age=age)
+        self.state.endpoints['demo', 'closing']['closing'] = True
+        self.assertEqual(self.state.next_auto_delivery()['id'], eligible['id'])
+        for blocked in (blocked_recipient, blocked_sender):
+            with self.assertRaisesRegex(ValueError, 'no longer eligible'):
+                self.state.action({'op': 'claim', 'id': blocked['id'], 'auto_delivery_instance': self.state.instance})
+            self.assertEqual(blocked['state'], 'pending')
+
+    async def test_slow_auto_delivery_does_not_hold_expiry_tick(self):
+        self.state.action({'op': 'register', 'project': 'demo', 'name': 'other-peer',
+                           'transport': 'agy', 'session': str(uuid.uuid4()), 'cwd': str(Path.cwd())})
+        candidate = self.post('slow wake', age=broker.AUTO_DELIVERY_GRACE + 1)
+        other = self.post('must expire', recipient='other-peer')
+        self.state.action({'op': 'claim', 'id': other['id']})
+        started, expiry = asyncio.Event(), asyncio.Event()
+        attempts = []
+        action_async = self.state.action_async
+
+        async def blocked_push(state, message):
+            attempts.append(message['id'])
+            started.set()
+            await asyncio.Future()
+
+        async def observe(args):
+            result = await action_async(args)
+            if other['state'] == 'uncertain':
+                expiry.set()
+            return result
+
+        with patch.object(broker, 'auto_delivery', side_effect=blocked_push), \
+             patch.object(self.state, 'action_async', side_effect=observe):
+            tasks = [asyncio.create_task(loop(self.state, interval=0.01))
+                     for loop in (broker.dispatch_loop, broker.auto_delivery_loop)]
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                # Make the independent delivery come due after the slow push starts.
+                other['dispatch_started_at'] = datetime.fromtimestamp(
+                    time.time() - broker.DISPATCH_LIMIT - 1, timezone.utc).isoformat()
+                await asyncio.wait_for(expiry.wait(), 1)
+                self.assertEqual(attempts, [candidate['id']])
+                self.assertFalse(tasks[1].done())
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_cancelling_auto_delivery_loop_drains_inflight_worker(self):
+        self.post('slow wake', age=broker.AUTO_DELIVERY_GRACE + 1)
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+
+        def blocked_push(*args, **kwargs):
+            loop.call_soon_threadsafe(started.set)
+            release.wait(2)
+
+        with patch.object(delivery, 'push_if_peer', side_effect=blocked_push):
+            task = asyncio.create_task(broker.auto_delivery_loop(self.state, interval=0.01))
+            cancelled = False
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                task.cancel()
+                cancelled = True
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+            finally:
+                if not cancelled:
+                    task.cancel()
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)

@@ -437,9 +437,12 @@ class State:
                 return self.delivery_wait(blocker)
         return {}
 
+    def route_is_closing(self, route):
+        return route['transport'] == 'codex' and any(
+            'closing' in item and same_codex_thread(route, item) for item in self.endpoints.values())
+
     def require_open_route(self, route):
-        if route['transport'] == 'codex' and any(
-                'closing' in item and same_codex_thread(route, item) for item in self.endpoints.values()):
+        if self.route_is_closing(route):
             raise ValueError(CLOSING_ROUTE_ERROR)
 
     def route(self, project, name=None, channel=None):
@@ -1617,7 +1620,7 @@ class State:
             current = self.endpoints.get((route['project'], route['name']))
         return (current is not None and route_key(current) == route_key(route)
                 and current.get('executable') == route.get('executable')
-                and 'closing' not in self.endpoints.get((route['project'], route['name']), {}))
+                and not self.route_is_closing(route))
 
     def next_auto_delivery(self):
         current = time.time()
@@ -2668,6 +2671,12 @@ async def dispatch_loop(state, interval=DISPATCH_CHECK_INTERVAL):
         except (ValueError, OSError):
             # Fixed count-only diagnostic; never reveal routes, bodies or IDs.
             print(json.dumps({'event': 'dispatch_expire_failed'}), file=sys.stderr, flush=True)
+
+
+async def auto_delivery_loop(state, interval=DISPATCH_CHECK_INTERVAL):
+    # One push at a time, independently of dispatch expiry and its own cadence.
+    while True:
+        await asyncio.sleep(interval)
         message = state.next_auto_delivery()
         if message is not None:
             await auto_delivery(state, message)
@@ -2718,6 +2727,7 @@ async def serve(path, max_messages=2048, state_dir=None, usage_interval=usage.DE
     agy_failure_observer = None
     retention_task = None
     dispatch_task = None
+    auto_delivery_task = None
     stopping = asyncio.Event()
     handlers = set()
     writers = set()
@@ -2735,6 +2745,7 @@ async def serve(path, max_messages=2048, state_dir=None, usage_interval=usage.DE
         if retention_ttl or retention_prepare:
             retention_task = asyncio.create_task(retention_loop(state))
         dispatch_task = asyncio.create_task(dispatch_loop(state))
+        auto_delivery_task = asyncio.create_task(auto_delivery_loop(state))
         if codex_failure_interval:
             failure_observer = asyncio.create_task(
                 codex_failures.observe_codex_failures(state, codex_failure_interval, retry_policy))
@@ -2807,7 +2818,7 @@ async def serve(path, max_messages=2048, state_dir=None, usage_interval=usage.DE
         # handlers and abort transports first, including stalled readers/writers,
         # then drain any admitted operation before releasing either store lock.
         active = list(handlers) + [task for task in (failure_observer, agy_failure_observer, retention_task,
-                                                             dispatch_task)
+                                                   dispatch_task, auto_delivery_task)
                                    if task is not None]
         for writer in list(writers):
             writer.transport.abort()
