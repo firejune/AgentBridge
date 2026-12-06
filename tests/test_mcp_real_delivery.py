@@ -477,6 +477,7 @@ class RealMcpDeliveryTests(unittest.TestCase):
                 'message_id': handle,
                 'delivery_state': 'pending',
                 'replayed': True,
+                'reason': 'Delivery stopped before submission',
             })
             reply_after_failed_push = self.running.call('show', id=reply_id)
             self.assertEqual(reply_after_failed_push['state'], 'pending')

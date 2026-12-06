@@ -75,7 +75,7 @@ class DeliveryMatrixTests(unittest.TestCase):
             return {'delivery_mode': 'active', 'turn_id': 'fixture-turn'}
         return {'session': self.thread, 'pid': 42, 'wake': 'woke'}
 
-    def test_lost_claim_reply_current_behavior(self):
+    def test_lost_claim_reply_names_dispatching_message(self):
         for transport, provider in (('codex', codex_live), ('agy', agy_live)):
             with self.subTest(transport=transport):
                 message = self.post(transport)
@@ -89,8 +89,9 @@ class DeliveryMatrixTests(unittest.TestCase):
 
                 with patch.object(broker, 'request', side_effect=lose_claim), \
                         patch.object(provider, 'deliver') as send:
-                    self.assertEqual(self.cli('deliver', message['id']),
-                                     (1, {'error': 'fixture claim reply lost'}))
+                    self.assertEqual(self.cli('deliver', message['id']), (1, {
+                        'error': 'fixture claim reply lost', 'id': message['id'],
+                        'state': 'dispatching', 'timed_out': True}))
                 send.assert_not_called()
                 self.assert_record(message, 'dispatching', None)
                 # Restart converts the committed reservation without replaying it.
@@ -99,7 +100,7 @@ class DeliveryMatrixTests(unittest.TestCase):
                 self.assertEqual((record['state'], record['note']), ('uncertain', RESTART_NOTE))
                 self.assertNotIn('pushed', [entry.get('event') for entry in record['events']])
 
-    def test_lost_finish_reply_current_behavior(self):
+    def test_lost_finish_reply_reports_committed_state(self):
         for transport, provider in (('codex', codex_live), ('agy', agy_live)):
             for committed in (False, True):
                 with self.subTest(transport=transport, committed=committed):
@@ -115,8 +116,9 @@ class DeliveryMatrixTests(unittest.TestCase):
 
                     with patch.object(broker, 'request', side_effect=lose_finish), \
                             patch.object(provider, 'deliver', return_value=self.provider_receipt(transport)) as send:
-                        self.assertEqual(self.cli('deliver', message['id']),
-                                         (1, {'error': 'fixture finish reply lost'}))
+                        self.assertEqual(self.cli('deliver', message['id']), (1, {
+                            'error': 'fixture finish reply lost', 'id': message['id'],
+                            'state': 'submitted' if committed else 'dispatching', 'timed_out': True}))
                     send.assert_called_once()
                     if committed:
                         note = ('Codex active tool output accepted by turn fixture-turn' if transport == 'codex'
@@ -130,7 +132,7 @@ class DeliveryMatrixTests(unittest.TestCase):
                         self.assertNotIn('pushed', [entry.get('event') for entry in record['events']])
                         self.server.call('resolve', id=message['id'], state='done', note='fixture reconciled')
 
-    def test_busy_claim_stays_pending_without_automatic_delivery_current_behavior(self):
+    def test_busy_claim_stays_pending_during_automatic_delivery_grace(self):
         for transport, provider in (('codex', codex_live), ('agy', agy_live)):
             with self.subTest(transport=transport):
                 blocker = self.post(transport, key='blocker')

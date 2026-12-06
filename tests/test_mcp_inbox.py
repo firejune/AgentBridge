@@ -316,6 +316,17 @@ class InboxIntegrationTests(unittest.TestCase):
             result = self.data('bridge_message_reply', **args)
         self.assertEqual((result['delivery_state'], result['reason']), ('pending', detail))
 
+    def test_pending_reply_gives_fixed_prewrite_reason(self):
+        args = self.reply_args(self.send('fixture'))
+
+        def refuse(message):
+            raise phase.delivery.PushFailed('private provider detail', message)
+
+        with patch.object(self.engine.backend, 'push_inbox_reply', side_effect=refuse):
+            result = self.data('bridge_message_reply', **args)
+        self.assertEqual((result['delivery_state'], result['reason']),
+                         ('pending', 'Delivery stopped before submission'))
+
     def test_independent_without_send_operation_and_no_implicit_ack(self):
         message = self.send('not a grant of authority')
         before = self.running.call('show', id=message['id'])

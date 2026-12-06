@@ -1813,7 +1813,10 @@ def register_command(args):
 
 
 def deliver_command(args):
-    result = deliver(args.socket, args.id, args.timeout, args.dry_run)
+    try:
+        result = deliver(args.socket, args.id, args.timeout, args.dry_run)
+    except (TimeoutError, subprocess.TimeoutExpired) as error:
+        return delivery_timeout(args.socket, args.id, error)
     output(result)
     return int(result['state'] in ('failed', 'uncertain') or result.get('reason') == ARCHIVED_REASON)
 
@@ -1835,9 +1838,53 @@ def refuse_uncertain_replay(sent):
     return sent
 
 
+def delivery_state(path, mid, *, post=None):
+    # An independent committed read with a short budget. Never infer that a
+    # timed-out operation left the message in its previously observed state.
+    try:
+        fields = {'op': 'delivery-state', 'id': mid}
+        if post is not None:
+            fields['post'] = post
+        result = broker.request(path, fields, timeout=0.25)
+        return {'id': result['id'], 'state': result['state']}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {'id': mid, 'state': 'unknown'}
+
+
+def delivery_timeout(path, mid, error, *, stale=(), post=None):
+    result = {'error': str(error), **delivery_state(path, mid, post=post), 'timed_out': True}
+    if stale:
+        result['stale_deliveries'] = stale
+    output(result)
+    return 1
+
+
+def post_and_push(args, fields):
+    # Supply the proposed ID before the only mutating call. A broker that
+    # matches an idempotency key still returns the original ID on success.
+    mid = str(uuid.uuid4())
+    stale = ()
+    pending_post = fields
+    try:
+        sent = broker.request(args.socket, {**fields, 'message_id': mid})
+        mid = sent['id']
+        pending_post = None
+        stale = sent.get('stale_deliveries', ())
+        result = push_if_peer(args.socket, refuse_uncertain_replay(sent))
+    except (PushFailed, ClaudeDispatchUnknown) as error:
+        error.stale_deliveries = stale
+        raise
+    except (TimeoutError, subprocess.TimeoutExpired) as error:
+        delivery_timeout(args.socket, mid, error, stale=stale, post=pending_post)
+        return None
+    return {**result, 'stale_deliveries': stale} if stale else result
+
+
 def send_command(args):
-    sent = refuse_uncertain_replay(broker.request(args.socket, {**message_fields(args), 'warn_unwatched': True}))
-    output(with_usage(args, push_if_peer(args.socket, sent)))
+    sent = post_and_push(args, {**message_fields(args), 'warn_unwatched': True})
+    if sent is None:
+        return 1
+    output(with_usage(args, sent))
     return 0
 
 
@@ -1850,7 +1897,9 @@ def wait_result(args, fields):
 def ask_command(args):
     fields = message_fields(args)
     require_wait_timeout(args)
-    sent = push_if_peer(args.socket, refuse_uncertain_replay(broker.request(args.socket, fields)))
+    sent = post_and_push(args, fields)
+    if sent is None:
+        return 1
     found = message_usage(args, sent)
     output({'type': 'sent', 'message': sent} | ({} if found is None else {'usage': found}))
     return wait_result(args, {'op': 'wait', 'id': sent['id'], 'timeout': args.timeout})
@@ -1893,13 +1942,19 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except ClaudeDispatchUnknown as error:
-        output({'error':str(error), 'id':error.mid, 'stage':error.stage, 'uncertain':True})
+        result = {'error':str(error), 'stage':error.stage, 'uncertain':True,
+                  **delivery_state(args.socket, error.mid)}
+        if getattr(error, 'stale_deliveries', None):
+            result['stale_deliveries'] = error.stale_deliveries
+        output(result)
         return 1
     except PushFailed as error:
         message = error.message
         if message['route']['transport'] == 'codex':
             message = {k:message[k] for k in ('id','state','route')}
         result = {'error':str(error),'push_failed':True,'message':message}
+        if getattr(error, 'stale_deliveries', None):
+            result['stale_deliveries'] = error.stale_deliveries
         if error.message.get('reason') == ARCHIVED_REASON:
             message['reason'] = result['reason'] = ARCHIVED_REASON
         found = message_usage(args, error.message)

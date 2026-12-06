@@ -111,6 +111,8 @@ def message_record(raw):
         result['independent_reply'] = True
     if result['state'] not in STATES:
         raise ValueError('Invalid message state')
+    if raw.get('auto_delivery') == 'ready' and result['state'] == 'pending':
+        result['auto_delivery'] = 'ready'
     compact = raw.get('body_expired') is True
     if not compact and 'body_ttl_anchor_at' in raw:
         raise ValueError('Compaction anchor belongs only to compact correspondence')
