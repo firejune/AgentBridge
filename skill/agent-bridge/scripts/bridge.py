@@ -1776,7 +1776,7 @@ def ping_command(args):
 
 
 def routes_command(args):
-    result = broker.request(args.socket, request_fields(args))
+    result = broker.request(args.socket, {**request_fields(args), 'include_turn_errors': True})
     for route in result:
         if route.get('transport') == 'codex' and route.get('cwd'):
             try:

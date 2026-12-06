@@ -9,11 +9,14 @@ import uuid
 import threading
 
 import codex_live
+import codex_archive
+import codex_turn_errors
 import provider_failures
 import message_store
 
 DEFAULT_INTERVAL = 10
 DETECTED_EVENT = provider_failures.DETECTED_EVENT
+LIVE_FAILURE_ADMISSION = object()
 TRANSIENT_FAILURES = frozenset(('responseStreamConnectionFailed', 'responseStreamDisconnected',
                                 'responseTooManyFailedAttempts', 'internalServerError'))
 
@@ -175,7 +178,7 @@ def last_sender_message(state, route):
     notices = {value[1] for key, value in state.keys.items()
                if key.startswith(tuple(event + ':' for event in (
                    DETECTED_EVENT, provider_failures.RETRY_EVENT, provider_failures.EXHAUSTED,
-                   provider_failures.UNSAFE, provider_failures.UNCERTAIN)))}
+                   provider_failures.UNSAFE, provider_failures.UNCERTAIN, codex_turn_errors.EVENT)))}
     for message in reversed(list(state.messages.values())):
         if (message['id'] not in notices and all(message['route'].get(field) == route.get(field)
                 for field in ('project', 'name', 'transport', 'session', 'cwd', 'executable'))):
@@ -219,6 +222,14 @@ def retry_action(state, args):
         body = json.loads(notice['body'])
         route = notice['return_route']
         source = last_sender_message(state, route)
+        if body.get('event') == codex_turn_errors.EVENT:
+            # Sharing the receipt cannot arm recovery from rollout evidence.
+            # The existing Desktop observer must supply its own matched failure.
+            live = args.get('live_failure') or {}
+            if (args.get('admission') is not LIVE_FAILURE_ADMISSION
+                    or not matches_rollout_notice(body, live, source['id'] if source else None)):
+                raise RetryRefused('rollout_notice_has_no_matching_live_failure')
+            body = {**body, **live, 'event': DETECTED_EVENT}
         if (body.get('event') != DETECTED_EVENT or body.get('provider') != route['transport']
                 or route['transport'] not in ('codex', 'agy')
                 or state.endpoints.get((route['project'], route['name'])) != route
@@ -251,7 +262,8 @@ def retry_action(state, args):
     elif action == 'reserve':
         route = notice['return_route']
         source = last_sender_message(state, route)
-        provider_ids = {value[1] for key, value in state.keys.items() if key.startswith('provider_')}
+        provider_ids = {value[1] for key, value in state.keys.items()
+                        if key.startswith(('provider_', codex_turn_errors.KEY_PREFIX))}
         pending_delivery = any(message['route']['transport'] == route['transport']
             and message['route']['session'] == route['session']
             and message['state'] in ('pending', 'dispatching', 'uncertain')
@@ -337,7 +349,8 @@ class RetryMonitor:
             source_message_id=source['id'] if source else None, failure=failure))
         if notice is None or notice['provider_retry']['status'] == 'recovered':
             notice = await self.action(detected, 'arm', fingerprint=snapshot_fingerprint(snapshot),
-                                 backoff=list(self.policy.backoff), cap=self.policy.cap)
+                                 backoff=list(self.policy.backoff), cap=self.policy.cap,
+                                 live_failure=failure, admission=LIVE_FAILURE_ADMISSION)
         control = notice['provider_retry']
         if self.state.correspondence is not None and self.state.correspondence.loss:
             await self.stop(notice, provider_failures.UNCERTAIN, 'correspondence_checkpoint_lost')
@@ -414,14 +427,39 @@ async def stop_cancelled_reservation(state, notice, action):
         pass
 
 
+def matches_rollout_notice(body, live, source_id):
+    code = body.get('codex_error_info')
+    kind = live.get('kind')
+    if isinstance(code, dict):
+        code = next(iter(code), None)
+    return (body.get('source_message_id') == source_id and body.get('turn_id') == live.get('turn_id')
+            and (transient_kind(kind) is not None or kind == 'httpConnectionFailed')
+            and isinstance(code, str) and code.replace('_', '').lower() == kind.lower())
+
+
 async def observe_codex_failures(state, interval, policy=None):
     """Read each registered Codex thread and notify its last retained sender."""
     monitor = RetryMonitor(state, policy) if policy is not None else None
+    rollout = codex_turn_errors.Monitor(state) if policy is not None else None
     while True:
         await asyncio.sleep(interval)
+        path = None
+        if rollout is not None:
+            try:
+                path = codex_archive.sweep_store()
+            except (OSError, ValueError):
+                pass
+        state.codex_turn_errors = {key: value for key, value in state.codex_turn_errors.items()
+                                   if state.endpoints.get(key) is value[0]}
         for route in list(state.endpoints.values()):
-            if route['transport'] != 'codex' or 'closing' in route:
+            key = route['project'], route['name']
+            if route['transport'] != 'codex' or 'closing' in route or state.endpoints.get(key) is not route:
                 continue
+            if path is not None:
+                try:
+                    await rollout.check_route(route, path)
+                except (ValueError, OSError, TypeError, KeyError, AttributeError, RuntimeError):
+                    pass  # Missing or unsupported rollout data supplies no observation.
             if monitor is not None:
                 try:
                     await monitor.check_route(route)
