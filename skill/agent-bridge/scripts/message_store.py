@@ -11,6 +11,7 @@ import time
 import uuid
 
 import route_store
+from codex_rollout import valid_turn_id
 import provider_failures
 import peer_wake
 import retention
@@ -146,6 +147,20 @@ def message_record(raw):
                 or 'close_request' in raw):
             raise ValueError('Invalid Codex hook offer marker')
         result['codex_hook_offer_recorded'] = True
+    if 'codex_turn_id' in raw:
+        if (result['route']['transport'] != 'codex' or not valid_turn_id(raw['codex_turn_id'])
+                or result['state'] not in ('submitted', 'received', 'in_progress', 'answered', 'done')):
+            raise ValueError('Invalid accepted Codex turn ID')
+        result['codex_turn_id'] = raw['codex_turn_id']
+    if 'codex_error_notified' in raw:
+        if result['route']['transport'] != 'codex' or raw['codex_error_notified'] is not True:
+            raise ValueError('Invalid Codex turn error receipt')
+        result['codex_error_notified'] = True
+    if 'codex_error_notice' in raw:
+        if (result['return_route']['transport'] != 'codex' or raw.get('one_way') is not True
+                or raw['codex_error_notice'] not in ('new', 'attempted')):
+            raise ValueError('Invalid Codex turn error notice')
+        result['codex_error_notice'] = raw['codex_error_notice']
     if 'close_request' in raw:
         request = raw['close_request']
         close_id = request['close_id']

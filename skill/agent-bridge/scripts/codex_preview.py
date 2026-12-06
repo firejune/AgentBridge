@@ -134,6 +134,15 @@ def saved_thread(route):
     return cwd, bool(archived)
 
 
+def saved_rollout(route, *, path=None):
+    """Use the native thread's exact rollout binding and registered workspace."""
+    cwd, archived, value = _saved_thread_row(route, include_rollout=True, path=path)
+    if (not Path(cwd).is_absolute() or Path(cwd).resolve() != Path(route['cwd']).resolve()
+            or not isinstance(value, str) or not value):
+        raise ValueError('Codex rollout binding unavailable')
+    return value, bool(archived)
+
+
 def verify_archive(route, *, path=None):
     """Require the native archive bit and the exact owned rollout in the archive."""
     try:

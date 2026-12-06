@@ -510,7 +510,8 @@ def push_codex(path, m, timeout=10, dry_run=False, *, close_dispatch=False, guar
         except codex_wake_open.WakeError as error:
             return {**result, **broker.wake_not_requested(str(error))}
         return {**result, 'wake_requested': True}
-    result = settle_submission(rpc, f"Codex {receipt['delivery_mode']} tool output accepted by turn {receipt['turn_id']}")
+    result = settle_submission(rpc, f"Codex {receipt['delivery_mode']} tool output accepted by turn {receipt['turn_id']}",
+                               codex_turn_id=receipt['turn_id'])
     # Agent Bridge never writes Codex state, so no sidebar metadata follows acceptance (#212).
     return result
 

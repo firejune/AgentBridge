@@ -36,6 +36,7 @@ import retention
 import usage
 import provider_failures
 import codex_failures
+import codex_turn_errors
 import agy_live
 import peer_wake
 
@@ -52,7 +53,7 @@ INBOX_REPLY_KEY_PREFIX = 'agent-bridge-inbox-reply:'
 LEGACY_MCP_SENDER = re.compile(r'mcp-(?:[0-9a-f]{16}|[0-9a-f]{32})')
 PROVIDER_NOTICE_KEY_PREFIXES = tuple(event + ':' for event in (
     provider_failures.DETECTED_EVENT, provider_failures.RETRY_EVENT, provider_failures.EXHAUSTED,
-    provider_failures.UNSAFE, provider_failures.UNCERTAIN))
+    provider_failures.UNSAFE, provider_failures.UNCERTAIN, codex_turn_errors.EVENT))
 CLOSE_OPERATOR_FILE = 'close-operator.json'
 CLOSE_OPERATOR_GUARD_VERSION = 1
 CLOSING_ROUTE_ERROR = 'Codex route is closing'
@@ -229,6 +230,7 @@ class State:
         self.endpoints, self.channels, self.messages, self.keys = {}, {}, {}, {}
         self.codex_stops = {}
         self.codex_mail_claims = {}
+        self.codex_turn_errors = {}
         self.socket_path = socket_path
         self.events = deque(maxlen=1024)
         self.sequence = 0
@@ -694,6 +696,8 @@ class State:
             raise ValueError('Idempotency key prefix is reserved for close handoffs')
         if key.startswith(INBOX_REPLY_KEY_PREFIX) and not inbox_reply:
             raise ValueError('Idempotency key prefix is reserved for MCP inbox replies')
+        if key.startswith(codex_turn_errors.KEY_PREFIX):
+            raise ValueError('Idempotency key prefix is reserved for Codex error notices')
         intent = {k:args.get(k) for k in ('project','sender','recipient','channel','sender_channel','body','key')}
         intent['reply_to'] = reply_to
         one_way = args.get('one_way', False)
@@ -1162,7 +1166,8 @@ class State:
                      'claim-guarded', 'release-claim', 'note-pending',
                      'inbox_ack', 'inbox_reply', 'provider-failure', 'provider-retry', 'retention-sweep',
                      'archive-correspondence', 'close-dispatch', 'close-operator', 'close-retro-notify',
-                     'dispatch-expire', 'codex-queue-arm', 'codex-queue-read', codex_hook_mail.OFFER_OP)
+                     'dispatch-expire', 'codex-queue-arm', 'codex-queue-read', codex_hook_mail.OFFER_OP,
+                     codex_turn_errors.EVENT)
         if args['op'] == 'codex-queue-read' and codex_hook_mail.exact_uuid(args.get('id')):
             message = self.messages.get(args['id'])
             if (message is None or message.get('codex_queue_read') != 'ready'
@@ -1216,6 +1221,8 @@ class State:
             return result, None
         if args['op'] == codex_hook_mail.OFFER_OP and (result is None or result['kind'] != 'mail'):
             return result, None
+        if args['op'] == codex_turn_errors.EVENT and result is None:
+            return result, None
         if (args['op'] in ('inbox_reply', 'provider-failure', 'provider-retry', 'release-claim', 'note-pending')
                 and not staged.pending_publications):
             return result, None  # A no-op needs no repeated checkpoint write.
@@ -1254,6 +1261,14 @@ class State:
                 raise ValueError('Invalid normalized provider failure')
             if not isinstance(failure['turn_id'], str) or not 1 <= len(failure['turn_id']) <= 256:
                 raise ValueError('Invalid provider failure turn')
+            rollout_key = codex_turn_errors.error_key(origin['session'], failure['turn_id'])
+            if rollout_key in self.keys:
+                notice = self.get(self.keys[rollout_key][1])
+                if (notice.get('body_expired') or route_store.route_record(notice['return_route']) != origin
+                        or not codex_failures.matches_rollout_notice(json.loads(notice['body']), failure,
+                                                                    source_message_id)):
+                    raise codex_failures.RetryRefused('intervening_input_or_route_changed')
+                return notice
             identity = [origin['project'], origin['name'], origin['session'], failure['turn_id'],
                         route_key(destination)]
             extra = {}
@@ -1289,7 +1304,8 @@ class State:
         return self.provider_notice(origin, destination, body, dedup_key,
                                     provider_failures.DETECTED_EVENT, protect=source_message_id)
 
-    def provider_notice(self, origin, destination, body, dedup_key, event, *, conversation=None, protect=None):
+    def provider_notice(self, origin, destination, body, dedup_key, event, *, conversation=None, protect=None,
+                        one_way=False):
         if dedup_key in self.keys:
             return self.get(self.keys[dedup_key][1])
         self.make_room(protect)
@@ -1303,6 +1319,9 @@ class State:
         intent = dict(project=notice['project'], sender=notice['sender'], recipient=notice['recipient'],
                       channel=notice['channel'], sender_channel=notice['sender_channel'], body=body,
                       key=dedup_key, reply_to=None)
+        if one_way:
+            notice['one_way'] = intent['one_way'] = True
+            notice['codex_error_notice'] = 'new'
         self.keys[dedup_key] = (intent, mid)
         self.answers[mid] = asyncio.Event()
         self.status(notice, 'pending', event=event)
@@ -1310,6 +1329,8 @@ class State:
 
     def apply_action(self, args, *, verified_close=False):
         op = args['op']
+        if op == codex_turn_errors.EVENT:
+            return codex_turn_errors.reserve_notice(self, args['route'], args['observation'])
         if op == 'codex-stop':
             return self.request_codex_stop(args)
         if op in ('codex-stop-claim', 'codex-stop-finish'):
@@ -1363,7 +1384,8 @@ class State:
             route = self.register_route(args)
             return self.register_result(route, self.readdress(route, self.readdress_candidates(route)))
         if op == 'routes':
-            return [x for (p,_),x in self.endpoints.items() if p==args['project']]
+            return [self.route_with_turn_error(x) if args.get('include_turn_errors') is True else x
+                    for (p,_),x in self.endpoints.items() if p==args['project']]
         if op in ('unregister', 'unregister-if-current', 'unregister-archived'):
             return self.unregister_route(args)
         if op == 'channel-bind':
@@ -1392,6 +1414,7 @@ class State:
             return {'instance': self.instance, 'message': message}
         if op == 'show':
             message = public_message(self.get(args['id']))
+            message = self.message_with_turn_error(message)
             if message['state'] == 'pending':
                 return message | self.pending_delivery(message, self.delivery_blockers())
             return message
@@ -1403,6 +1426,22 @@ class State:
         if op in ('ack','progress','resolve','claim','claim-guarded','release-claim','note-pending','finish'):
             return self.message_action(args)
         raise ValueError('Unknown operation')
+
+    def route_with_turn_error(self, route):
+        saved = self.codex_turn_errors.get((route['project'], route['name']))
+        if saved is not None and saved[0] is route and saved[1] is not None:
+            return {**route, 'last_turn_error': saved[1][0]}
+        return route
+
+    def message_with_turn_error(self, message):
+        route = message['route']
+        key = route['project'], route['name']
+        saved = self.codex_turn_errors.get(key)
+        if saved is not None and saved[0] is self.endpoints.get(key) and saved[1] is not None:
+            served = codex_turn_errors.served_message(self, saved[0], saved[1])
+            if served is not None and served['id'] == message['id']:
+                return {**message, 'last_turn_error': saved[1][0]}
+        return message
 
     def ping_result(self):
         return {'instance':self.instance,'build':self.build,
@@ -1662,6 +1701,10 @@ class State:
             raise ValueError('Request reply deadline expired; delivery is not retried')
         if m['state']!='pending':
             raise ValueError('Only pending messages may be delivered')
+        if m.get('codex_error_notice') == 'attempted':
+            raise ValueError('Codex error notice already had its one delivery attempt')
+        if m.get('codex_error_notice') and (self.route_dropped(m['route']) or self.route_dropped(m['return_route'])):
+            raise ValueError('Codex error notice route changed')
         self.require_open_route(m['route'])
         self.require_open_route(m['return_route'])
         if 'close_request' in m:
@@ -1681,9 +1724,13 @@ class State:
             token, admit_until = guarded_claim_fields(args)
             if time.monotonic() >= admit_until:
                 raise ValueError('Delivery claim admission expired')
+            if m.get('codex_error_notice') == 'new':
+                m['codex_error_notice'] = 'attempted'
             self.status(m, 'dispatching')
             m.update(dispatch_claim=token, dispatch_claim_deadline=admit_until)
             return {'dispatch_claim':token}
+        if m.get('codex_error_notice') == 'new':
+            m['codex_error_notice'] = 'attempted'
         self.status(m,'dispatching')
         if args.get('guarded') is True:
             m['dispatch_claim'] = str(uuid.uuid4())
@@ -1713,6 +1760,12 @@ class State:
             raise ValueError('Invalid delivery reason')
         if m.get('codex_queue_read') == 'retrieved':
             return self.status(m, 'received', CODEX_READ_BEFORE_SETTLEMENT)
+        turn_id = args.get('codex_turn_id')
+        if turn_id is not None:
+            if (m['route']['transport'] != 'codex' or args['state'] != 'submitted' or event != 'pushed'
+                    or not codex_turn_errors.valid_turn_id(turn_id)):
+                raise ValueError('Invalid accepted Codex turn ID')
+            m['codex_turn_id'] = turn_id
         # Keep the normalized wake outcome on the message before it is published (#121).
         peer_wake.record_wake(m, args.get('wake'))
         return self.status(m,args['state'],args.get('note'),event,reason)
@@ -2505,6 +2558,8 @@ async def serve(path, max_messages=2048, state_dir=None, usage_interval=usage.DE
                 if not isinstance(args,dict):
                     raise ValueError('Request must be an object')
                 op = args.get('op')
+                if op == codex_turn_errors.EVENT:
+                    raise ValueError('Unknown operation')  # Observations originate in the broker only.
                 if op=='watch':
                     await watch(state,args,reader,writer)
                 elif op=='wait':

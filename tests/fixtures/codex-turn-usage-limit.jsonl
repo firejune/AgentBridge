@@ -1,0 +1,4 @@
+{"timestamp":"2026-12-01T00:00:00Z","type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000317"}}
+{"timestamp":"2026-12-01T00:00:10Z","type":"event_msg","payload":{"type":"task_started","turn_id":"usage-turn"}}
+{"timestamp":"2026-12-01T00:00:11Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":100.0,"window_minutes":300,"resets_at":1796086800},"secondary":{"used_percent":30.0,"window_minutes":10080,"resets_at":1796601600}}}}
+{"timestamp":"2026-12-01T00:00:12Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"usage-turn","last_agent_message":null,"error":{"message":"fixture diagnostic stays local","codex_error_info":"usage_limit_exceeded"}}}

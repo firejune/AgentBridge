@@ -17,10 +17,15 @@ ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 ZSTD_READ_CHUNK = 32 * 1024
 ZSTD_PREFIX_LIMIT = 1024 * 1024
 ZSTD_WINDOW_LOG_MAX = 26
+TURN_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,255}')
 
 
 class RolloutRefusal(ValueError):
     """A fixed readback reason, safe to report without native diagnostics."""
+
+
+def valid_turn_id(value):
+    return isinstance(value, str) and TURN_ID.fullmatch(value) is not None
 
 
 def file_stamp(info):
@@ -83,11 +88,18 @@ def require_session_meta(line, sid):
         raise RolloutRefusal('rollout_identity_differs')
 
 
+def plain_meta(source, sid):
+    line = source.readline(ZSTD_PREFIX_LIMIT + 1)
+    if len(line) > ZSTD_PREFIX_LIMIT:
+        raise RolloutRefusal('rollout_record_too_large')
+    require_session_meta(line, sid)
+
+
 @contextmanager
 def bound_rollout(value, sid, *, archived=False):
     path = rollout_path(value, archived=archived)
     with protected_rollout(path, path.lstat()) as (source, stamp):
-        require_session_meta(source.readline(), sid)
+        plain_meta(source, sid)
         yield source, stamp
 
 
@@ -196,7 +208,8 @@ def archive_source(value, sid, proof):
 
 def archive_meta(source, rollout_format, sid):
     if rollout_format == 'jsonl':
-        line = source.readline()
+        plain_meta(source, sid)
+        return
     else:
         if zstd is None:
             raise RolloutRefusal('rollout_zstd_decoder_unavailable')
@@ -223,6 +236,35 @@ def open_archived_rollout(value, sid):
                     yield decoded, path
             except (zstd.ZstdError, EOFError):
                 raise RolloutRefusal('rollout_zstd_invalid') from None
+
+
+@contextmanager
+def open_bound_rollout(value, sid, *, archived=False):
+    """Open exact saved content, including an archive with a compressed suffix."""
+    if archived:
+        path = Path(value)
+        canonical = path.with_suffix('') if path.suffix == '.zst' else path
+        with open_archived_rollout(canonical, sid) as (source, opened):
+            if path.suffix == '.zst' and opened != rollout_path(path, archived=True):
+                raise RolloutRefusal('rollout_location_differs')
+            yield source
+    else:
+        with bound_rollout(value, sid) as (source, _):
+            yield source
+
+
+def bound_signature(value, sid, *, archived=False):
+    """Identify unchanged protected content before reusing a decoded observation."""
+    if archived:
+        path = Path(value)
+        canonical = path.with_suffix('') if path.suffix == '.zst' else path
+        with archive_source(canonical, sid, {}) as (source, opened):
+            if path.suffix == '.zst' and opened != rollout_path(path, archived=True):
+                raise RolloutRefusal('rollout_location_differs')
+            return opened, file_stamp(os.fstat(source.fileno()))
+    path = rollout_path(value, archived=False)
+    with protected_rollout(path, path.lstat()) as (_, stamp):
+        return path, stamp
 
 
 def archive_proof(value, sid):
