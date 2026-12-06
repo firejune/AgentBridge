@@ -240,6 +240,63 @@ class DryRunAndRefusalTests(DeployFixture):
 
 
 class RealRunTests(DeployFixture):
+    def deploy_with_broker_drop(self, *, before_start=(), after_start=()):
+        routes = self.layout.state / 'routes.json'
+        saved = {'version': 1, 'channels': [], 'endpoints': [
+            {'project': 'demo', 'name': 'desktop', 'transport': 'claude-peer',
+             'session': 'fixture-session', 'cwd': str(self.layout.state)}]}
+        routes.write_text(json.dumps(saved))
+        log = self.layout.state / 'service.stderr.log'
+        launchctl = self.system.launchctl
+
+        def append(lines):
+            if lines:
+                with log.open('a', encoding='utf-8') as output:
+                    for line in lines:
+                        output.write(json.dumps(line) + '\n')
+
+        def dropping(*args):
+            code = launchctl(*args)
+            if args == ('bootout', f'gui/501/{self.layout.broker_label}'):
+                append(before_start)
+            if args[0] == 'bootstrap' and args[2] == str(self.layout.broker_plist):
+                append(after_start)
+                routes.write_text(json.dumps({**saved, 'endpoints': []}))
+            return code
+
+        self.system.launchctl = dropping
+        code = self.run_deploy()
+        folder, = self.layout.runtime.glob('deploy-*')
+        return code, json.loads((folder / 'result.json').read_text())
+
+    def test_broker_restart_can_drop_an_archived_desktop_route(self):
+        drop = dict(routing_drop='endpoint', index=0, project='demo', name='desktop',
+                    reason='Claude Desktop session archived')
+        code, result = self.deploy_with_broker_drop(before_start=({'startup': 'previous'},), after_start=(drop,))
+        self.assertEqual(code, 0, self.lines)
+        self.assertTrue(result['routes_preserved'])
+        self.assertEqual(result['routes_dropped_expected'], [
+            dict(project='demo', name='desktop', reason='Claude Desktop session archived')])
+
+    def test_broker_restart_rejects_a_drop_without_matching_startup_evidence(self):
+        drop = dict(routing_drop='endpoint', index=0, project='demo', name='desktop',
+                    reason='Claude Desktop session archived')
+        for before, after in (
+                ((), ()),
+                ((drop,), ()),
+                ((), ({**drop, 'project': 'other'},)),
+                ((), ({**drop, 'name': 'other'},)),
+                ((), ({**drop, 'index': 1},)),
+                ((), ({**drop, 'routing_drop': 'channel'},)),
+                ((), ({**drop, 'reason': 'route verification failed'},))):
+            with self.subTest(before=before, after=after):
+                self.setUp()
+                code, result = self.deploy_with_broker_drop(before_start=before, after_start=after)
+                self.assertEqual(code, 1, self.lines)
+                self.assertFalse(result['routes_preserved'])
+                self.assertEqual(result.get('routes_dropped_expected', []), [])
+                self.assertEqual(result['error'], 'routes changed')
+
     def test_full_deploy_moves_everything_in_the_recorded_order_and_writes_a_receipt(self):
         self.assertEqual(self.run_deploy(), 0, self.lines)
         uid, broker = 'gui/501', self.layout.broker_label
@@ -383,6 +440,8 @@ class RealRunTests(DeployFixture):
 
         code, result = restart_drops('runner', gone)
         self.assertEqual((code, result['routes_preserved'], result['routes_dropped_workspace_missing']), (0, True, 1))
+        self.assertEqual(result['routes_dropped_expected'], [
+            dict(project='p', name='runner', reason='workspace missing')])
         self.assertIn('warning: the broker dropped 1 route(s) whose workspace no longer exists', self.lines)
         self.assertFalse(any('runner' in line or str(gone) in line for line in self.lines))
 

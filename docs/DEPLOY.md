@@ -120,7 +120,11 @@ status 1 and prints the rollback command.
 - `ping` through the new pin answers; `build` equals `cli_build`; there is no warning.
 - `correspondence_lost` is false.
 - Endpoint identities and the channel count are checked across the restart. The receipt
-  reports dropped endpoints with missing workspaces as `routes_dropped_workspace_missing`.
+  lists each expected drop by project, name, and reason in `routes_dropped_expected`.
+  It also counts missing-workspace drops in `routes_dropped_workspace_missing`.
+  An archived Claude Desktop endpoint is an expected drop when the broker's startup
+  log (`bridge.state/service.stderr.log`) records the archive for that exact endpoint.
+  An unexplained endpoint drop fails verification.
   A previously registered Codex route can survive a missing workspace when Codex metadata
   confirms the exact session UUID and canonical workspace path. Missing, incomplete, or
   mismatched metadata causes an unreserved route to be dropped in this case.
