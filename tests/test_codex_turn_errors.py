@@ -28,6 +28,7 @@ BASE = '2026-12-01T00:00:00+00:00'
 AT = '2026-12-01T00:00:12+00:00'
 RESET = '2026-12-01T01:00:00+00:00'
 DIAGNOSTIC = 'private provider text'
+# Synthetic fixture of the observed task_complete.error.codex_error_info usage-limit shape.
 FIXTURE = Path(__file__).parent / 'fixtures/codex-turn-usage-limit.jsonl'
 
 
@@ -152,6 +153,64 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
         await self.observe()
         self.assertEqual(self.last_error(mid)['turn_id'], TURN)
         self.push.assert_called_once()
+
+    async def test_superseded_stop_sends_no_notice_on_first_scan(self):
+        mid = self.send('superseded')
+        self.accept(mid)
+        self.write(event('task_started'), failed('usage_limit_exceeded'),
+                   event('task_started', 'recovered', at='2026-12-01T00:01:00Z'),
+                   event('task_complete', 'recovered', at='2026-12-01T00:01:01Z'))
+
+        await self.observe()
+
+        self.push.assert_not_called()
+        self.assertEqual(self.notices(), [])
+
+    async def test_only_latest_completed_error_sends_notice_with_a_later_active_turn(self):
+        first = self.send('older-stop')
+        self.accept(first)
+        last = self.send('latest-stop')
+        self.accept(last, 'latest')
+        self.write(failed(), failed(turn='latest'), event('task_started', 'active'),
+                   event('item_completed', 'active', thread_id=SID,
+                         item={'type': 'CollabAgentToolCall',
+                               'agents_states': {OTHER: {'errored': DIAGNOSTIC}}}))
+
+        await self.observe()
+        await self.observe()
+
+        self.push.assert_called_once()
+        self.assertEqual([notice['source_message_id'] for notice in self.notices()], [last])
+        self.assertEqual(self.last_error()['code'], 'collab_agent_errored')
+
+    async def test_close_archive_allows_outstanding_turn_error_notice(self):
+        mid = self.send('request')
+        self.accept(mid)
+        self.write(failed())
+        await self.observe()
+        notice_id = self.push.call_args.args[1]['id']
+        self.state.action(dict(op='resolve', id=mid, state='done', note='Request reconciled'))
+
+        def close():
+            output = StringIO()
+            with patch.object(broker, 'request',
+                              side_effect=lambda _socket, args, **_: self.state.action(args)), \
+                    redirect_stdout(output):
+                code = bridge.main(['--socket', str(self.home / 'bridge.sock'), 'close', 'receiver',
+                                    '--project', 'demo', '--archive', '--handoff', '--no-retro', 'fixture'])
+            return code, json.loads(output.getvalue())
+
+        self.state.action(dict(op='claim', id=notice_id))
+        code, result = close()
+        self.assertEqual(code, 1)
+        self.assertIn('active delivery', result['error'])
+        self.state.action(dict(op='finish', id=notice_id, state='pending', event='push_failed',
+                               note='Fixture delivery refused'))
+
+        code, result = close()
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result['status'], 'awaiting_native_archive')
+        self.assertEqual(self.state.action(dict(op='show', id=notice_id))['state'], 'pending')
 
     async def test_repeated_pointer_in_distinct_turns_stays_unattributed(self):
         mid = self.send('repeated')

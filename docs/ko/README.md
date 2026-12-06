@@ -157,7 +157,7 @@ Codex 종료는 스레드의 보관 비트와 `archived_sessions` 아래에 연�
 
 종료가 거절될 때:
 
-- `unfinished correspondence`: 오류에 종료를 막는 메시지 ID가 표시된다. 해당 메시지를 읽고 처리한다. `received` 상태의 단방향 메시지와 회신은 종료 검사에서 완료로 본다. 발신자를 종료할 때는 라이브 `claude-peer` 또는 `agy` 세션에 직접 전송한 `submitted` 회신도 완료로 본다.
+- `unfinished correspondence`: 오류에 종료를 막는 메시지 ID가 표시된다. 해당 메시지를 읽고 처리한다. `received` 상태의 단방향 메시지와 회신은 종료 검사에서 완료로 본다. 해당 경로에서 보낸 `codex_turn_error` 알림은 그 경로의 미완료 서신 검사에서 제외한다. 알림을 발송 중일 때는 활성 전송 보호가 적용된다. 발신자를 종료할 때는 라이브 `claude-peer` 또는 `agy` 세션에 직접 전송한 `submitted` 회신도 완료로 본다.
 - `running_process_cwd`: Desktop의 `node_repl` 도우미가 아닌 프로세스가 작업 폴더를 CWD로 쓰고 있다. `lsof`로 찾고, 멈추기 전에 그 주인에게 묻는다.
 - 큐를 쓸 수 없다(`not_archived`): `lsof -t -- ~/.codex/queue_1.sqlite`를 확인한다. 소유자가 둘 이상이면 보통 어떤 스레드가 CUA로 자기 `codex app-server`를 띄운 것이다(#210). 브라우저 도구가 종료될 때까지 기다린다. 그 프로세스는 주인의 승인을 받은 뒤에만 멈춘다. 러너의 브라우저 도구(Desktop의 `exec-server` 아래에서 실행되는 `node_repl --require-browser-access`)도 같은 두 번째 app-server를 띄운다. 도구가 실행되는 동안 Codex 스레드 전달이 거절되며, 도구가 종료되면 거절이 해제된다.
 - 보관 비트는 켜져 있는데 rollout이 아직 `sessions/`에 있는 스레드는 지금은 Agent Bridge로 닫을 수 없다. 큐가 보관된 스레드로 보고 거절한다. 그대로 두고 보고한다.
@@ -176,9 +176,9 @@ Codex `open`과 `register --new`는 저장 스레드를 하나 만들고 정확�
 
 기존에 등록한 Codex 라우트에는 평소대로 메시지를 보낸다. 기본 IPC 소켓이 없거나 연결을 거부할 때 큐 전송 조건이 충족되면 브리지는 공식 `codex queue`로 해당 스레드에 알림을 넣는다. Desktop에 지정된 스레드가 로드되어 있고 유휴 턴을 시작할 수 있어야 알림을 처리한다.
 
-rollout 관찰기는 등록된 Codex 스레드의 네이티브 저장 경로를 사용해 작업 디렉터리와 rollout 식별자를 대조한다. `task_complete.error`가 있으면 후속 턴이 오류 없이 완료될 때까지 `routes`와 귀속된 메시지의 `show ID`에 `last_turn_error: {code, turn_id, at}`를 표시한다. 등록된 부모의 기록에 협업 에이전트 오류가 있으면 `collab_agent_errored`를 표시하며 부모의 rollout만 읽는다. 확인된 `usage_limit_exceeded`에는 구조화된 오류, 같은 턴의 소진된 사용량 창 또는 최근 소진된 Codex 사용량 표본에서 확인한 UTC `resets_at`이 추가될 수 있다. 완료 기록 부재나 사용량 소진만으로는 오류를 보고하지 않는다.
+rollout 관찰기는 등록된 Codex 스레드의 네이티브 저장 경로를 사용해 작업 디렉터리와 rollout 식별자를 대조한다. `task_complete.error`가 있으면 후속 턴이 오류 없이 완료될 때까지 `routes`와 귀속된 메시지의 `show ID`에 `last_turn_error: {code, turn_id, at}`를 표시한다. 등록된 부모의 기록에 협업 에이전트 오류가 있으면 `collab_agent_errored`를 표시하며 부모의 rollout만 읽는다. 실제 저장된 rollout에서 `task_complete.payload.error.codex_error_info == "usage_limit_exceeded"`를 관찰했다. 이 오류에는 구조화된 오류, 같은 턴의 소진된 사용량 창 또는 최근 소진된 Codex 사용량 표본에서 확인한 UTC `resets_at`이 추가될 수 있다. 완료 기록 부재나 사용량 소진만으로는 오류를 보고하지 않는다.
 
-정확한 IPC 턴 영수증이나 브로커 기록으로 검증한 rollout 큐 포인터가 있으면 마지막 발신자에게 고정 문구와 공급자 코드를 담은 단방향 `codex_turn_error` 알림을 한 번 보낸다. 협업 에이전트 알림은 부모 턴이 완료된 뒤 전송 대상이 된다. 브로커는 기존 push 경로로 보내기 전에 알림을 예약하며 재시도하지 않는다. 공급자 오류 문구와 세부 진단은 알림에 싣지 않는다. Zstandard 보관 파일의 내용 검증에는 Python 선택 모듈 `compression.zstd`가 필요하다. 기존 `--codex-failure-interval` 설정이 관찰 주기를 정한다. rollout 기록으로 Resume을 승인하지 않는다.
+rollout 기록 순서상 가장 최근에 완료된 턴만 알림 대상이다. 정확한 IPC 턴 영수증이나 브로커 기록으로 검증한 rollout 큐 포인터가 있으면 마지막 발신자에게 고정 문구와 공급자 코드를 담은 단방향 `codex_turn_error` 알림을 한 번 보낸다. 협업 에이전트 알림은 부모 턴이 완료되어야 전송 대상이 된다. 브로커는 기존 push 경로로 보내기 전에 알림을 예약하며 재시도하지 않는다. 공급자 오류 문구와 세부 진단은 알림에 싣지 않는다. Zstandard 보관 파일의 내용 검증에는 Python 선택 모듈 `compression.zstd`가 필요하다. 기존 `--codex-failure-interval` 설정이 관찰 주기를 정한다. rollout 기록으로 Resume을 승인하지 않는다.
 
 Codex 공급자 실패는 등록된 모든 Codex 스레드를 대상으로 관찰하며 관찰 회차 사이 기본 간격은 10초다. `serve --codex-failure-interval SECONDS`로 주기를 정하며 `0`은 관찰을 끈다. 등록된 스레드·현재 Desktop 소유자·최신 최종 턴를 고정하고, 실행 상태가 idle이며 최신 턴의 완료 상태가 `failed`이고 일치하는 최종 오류가 `willRetry: false`일 때 알려진 네트워크·스트림 실패를 감지한다. 원래 메시지의 고정 반환 주소로 정규화한 `provider_failure_detected` 알림 하나를 남긴다. 소유자의 `inbox`에서 ID를 찾고 `show ID`로 읽거나 MCP inbox를 사용한다. 원본 작업 상태는 유지하며 완료된 도구 호출이 있는 턴도 감지한다.
 
