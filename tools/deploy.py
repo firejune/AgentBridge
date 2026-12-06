@@ -36,6 +36,7 @@ SHA = r'[0-9a-f]{40}'
 SKILL = 'skill/agent-bridge'
 BROKER_STATE_FILES = ('routes.json', 'correspondence.json', 'correspondence-index.json', 'policy.json')
 FACADE_STATE_FILES = ('events.json', 'ledger.sqlite3')
+ARCHIVED_DESKTOP_REASON = 'Claude Desktop session archived'
 
 
 class Refusal(Exception):
@@ -263,16 +264,69 @@ def saved_endpoints(layout):
     return {route_identity(item): item.get('cwd') for item in read_json(layout.state / 'routes.json')['endpoints']}
 
 
-def route_changes(layout, before):
-    """Endpoints gone after the restart, split by whether the broker was right to drop them.
+def restart_log_position(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return (None, 0)  # The service may create its log at startup.
+    except OSError:
+        return None
+    return ((info.st_dev, info.st_ino), info.st_size)
 
-    The broker does not restore a route whose workspace is unavailable (it logs `routing_drop`
-    with that reason). Such a drop is the route's own state, not damage from the deploy.
-    """
+
+def archived_route_drops(path, position, restart_endpoints):
+    """Match startup diagnostics to the exact endpoint in the restart snapshot."""
+    if position is None:
+        return set()
+    identity, offset = position
+    archived = set()
+    try:
+        with path.open('rb') as source:
+            info = os.fstat(source.fileno())
+            if identity is not None and ((info.st_dev, info.st_ino) != identity or info.st_size < offset):
+                return set()
+            if offset:
+                source.seek(offset - 1)
+                if source.read(1) != b'\n':
+                    source.readline()  # Discard the tail of a line that began before startup.
+            for line in source:
+                if not line.endswith(b'\n'):
+                    break
+                try:
+                    record = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if (not isinstance(record, dict) or record.get('routing_drop') != 'endpoint'
+                        or record.get('reason') != ARCHIVED_DESKTOP_REASON):
+                    continue
+                index = record.get('index')
+                if type(index) is int and 0 <= index < len(restart_endpoints):
+                    route = restart_endpoints[index]
+                    if route[:3] == (record.get('project'), record.get('name'), 'claude-peer'):
+                        archived.add(route)
+    except OSError:
+        return set()
+    return archived
+
+
+def route_changes(layout, before, archived):
+    """Classify missing endpoints using workspace state or corroborated startup evidence."""
     after = saved_endpoints(layout)
-    missing = [before[key] for key in before if key not in after]
-    expected = sum(1 for cwd in missing if isinstance(cwd, str) and not Path(cwd).is_dir())
-    return dict(dropped_workspace_missing=expected, dropped_other=len(missing) - expected,
+    expected = []
+    workspace_missing = dropped_other = 0
+    for route, cwd in before.items():
+        if route in after:
+            continue
+        if isinstance(cwd, str) and not Path(cwd).is_dir():
+            workspace_missing += 1
+            reason = 'workspace missing'
+        elif route in archived:
+            reason = ARCHIVED_DESKTOP_REASON
+        else:
+            dropped_other += 1
+            continue
+        expected.append(dict(project=route[0], name=route[1], reason=reason))
+    return dict(dropped_workspace_missing=workspace_missing, dropped_expected=expected, dropped_other=dropped_other,
                 added=sum(1 for key in after if key not in before))
 
 
@@ -450,6 +504,7 @@ def wait_ping(layout, system, bridge):
 def apply(layout, system, live, sha, components, folder, result):
     actions = result['actions'] = {}
     prefix = str(layout.runtime)
+    archived = set()
     if 'facade' in components:
         stop(system, live.facade_label, actions, 'stop facade')
     if 'broker' in components:
@@ -460,22 +515,31 @@ def apply(layout, system, live, sha, components, folder, result):
                                                          f'{prefix}/broker-runtime/releases/{sha}/')
                                       for value in config['ProgramArguments']]
         atomic_bytes(layout.broker_plist, plistlib.dumps(config))
+        # Shutdown can rewrite the snapshot. Use the same endpoint order startup reads.
+        try:
+            restart_endpoints = [route_identity(item) for item in read_json(layout.state / 'routes.json')['endpoints']]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            restart_endpoints = []
+        log = layout.state / 'service.stderr.log'
+        position = restart_log_position(log)
         start(system, layout.broker_label, layout.broker_plist, actions, 'start broker')
         wait_ping(layout, system, layout.release('broker', sha) / SKILL / 'scripts/bridge.py')
+        archived = archived_route_drops(log, position, restart_endpoints)
     if 'cli' in components:
         for pin in layout.pins:
             move_pin(pin, str(layout.release('facade', sha) / SKILL))
     if 'facade' in components:
         point_facade(layout, live.facade, sha)
         start(system, live.facade_label, live.facade_plist, actions, 'start facade')
+    return archived
 
 
-def verify(layout, system, live, sha, components, before, result):
+def verify(layout, system, live, sha, components, before, result, archived):
     after = read_live(layout, components)
     bridge = Path(next(iter(after.pins))) / 'scripts/bridge.py'
     ping = wait_ping(layout, system, bridge)
     states, routes = correspondence_states(layout), route_counts(layout)
-    changes = route_changes(layout, before['endpoints'])
+    changes = route_changes(layout, before['endpoints'], archived)
     result.update(
         cli_sha=after.cli, broker_sha=after.broker, facade_sha=after.facade,
         broker_pid=system.pid(layout.broker_label), previous_broker_pid=before['broker_pid'],
@@ -485,6 +549,7 @@ def verify(layout, system, live, sha, components, before, result):
         endpoint_count=routes['endpoints'], channel_count=routes['channels'],
         subscribers=ping.get('subscribers'), previous_subscribers=live.ping.get('subscribers'),
         routes_dropped_workspace_missing=changes['dropped_workspace_missing'],
+        routes_dropped_expected=changes['dropped_expected'],
         routes_preserved=(changes['dropped_other'] == 0 and changes['added'] == 0
                           and routes['channels'] == before['routes']['channels']),
         protected_correspondence_preserved=all(states.get(state, 0) >= count for state, count in
@@ -566,8 +631,8 @@ def deploy(layout, system, commit, components, dry_run=False, allow_non_ancestor
     result = dict(sha=sha, components=list(components), previous=dict(cli=live.cli, broker=live.broker,
                                                                     facade=live.facade), in_flight=in_flight)
     try:
-        apply(layout, system, live, sha, components, folder, result)
-        verify(layout, system, live, sha, components, before, result)
+        archived = apply(layout, system, live, sha, components, folder, result)
+        verify(layout, system, live, sha, components, before, result, archived)
     except StepFailed as error:
         recover_facade(layout, system, live, sha, result)
         result.update(error=str(error), elapsed_seconds=round(time.monotonic() - started, 3))
