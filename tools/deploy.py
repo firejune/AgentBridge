@@ -514,6 +514,7 @@ def apply(layout, system, live, sha, components, folder, result):
         config['ProgramArguments'] = [str(value).replace(f'{prefix}/broker-runtime/releases/{live.broker}/',
                                                          f'{prefix}/broker-runtime/releases/{sha}/')
                                       for value in config['ProgramArguments']]
+        config['ProcessType'] = service.PROCESS_TYPE
         atomic_bytes(layout.broker_plist, plistlib.dumps(config))
         # Shutdown can rewrite the snapshot. Use the same endpoint order startup reads.
         try:

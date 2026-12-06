@@ -8,6 +8,9 @@ import subprocess
 import sys
 
 LABEL = 'com.agent-bridge.broker'
+# Checkpoint saves serve latency-sensitive requests over a Unix socket. Standard
+# leaves the job throttled, and Adaptive depends on XPC activity.
+PROCESS_TYPE = 'Interactive'
 
 
 def plist_path(value, label):
@@ -29,7 +32,7 @@ def configuration(socket, state_dir, max_messages, retention_prepare=False, rete
                 ProgramArguments=[sys.executable, str(Path(__file__).with_name('bridge.py').resolve()),
                                   '--socket', str(socket), 'serve', '--state-dir', str(state_dir),
                                   '--max-messages', str(max_messages)] + mode,
-                RunAtLoad=True, KeepAlive=True, ThrottleInterval=10,
+                RunAtLoad=True, KeepAlive=True, ThrottleInterval=10, ProcessType=PROCESS_TYPE,
                 StandardOutPath=str(state_dir / 'service.stdout.log'),
                 StandardErrorPath=str(state_dir / 'service.stderr.log'),
                 Umask=0o077)
