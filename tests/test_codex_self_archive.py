@@ -1044,7 +1044,8 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
 
         reason = 'Codex Desktop queue CLI signature check failed. No self-archive entry was submitted.'
         self.assertEqual((code, result['archive_path'], result['reason']), (1, 'not_archived', reason))
-        self.assertEqual(result['note'], f'{reason} timeout. Safe to retry because no queue entry was submitted.')
+        self.assertEqual(result['note'],
+                         f'{reason} timeout (limit 10 s). Safe to retry because no queue entry was submitted.')
         self.assertEqual(self.state.route('p', 'target'), self.route)
         self.enqueue.assert_not_called()
         self.opener.assert_not_called()

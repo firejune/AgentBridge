@@ -45,8 +45,9 @@ def notice(message_id):
 
 class QueueUnavailable(DeliveryError):
     def __init__(self, summary=UNAVAILABLE, *, detail=None):
-        super().__init__(detail if detail is not None else summary)
         self.summary = summary
+        self.detail = detail if detail is not None else summary
+        super().__init__(self.detail)
 
 
 class QueueOwnerUnavailable(QueueUnavailable):
@@ -59,8 +60,8 @@ class QueueOwnerUnavailable(QueueUnavailable):
 class QueueSignatureUnavailable(QueueUnavailable):
     SUMMARY = 'Codex Desktop queue CLI signature check failed.'
 
-    def __init__(self, cause):
-        self.explanation = f'{cause}.'
+    def __init__(self, cause, context=None):
+        self.explanation = f'{cause} ({context}).' if context else f'{cause}.'
         if cause == 'timeout':
             self.explanation += ' Safe to retry because no queue entry was submitted.'
         super().__init__(self.SUMMARY, detail=f'{self.SUMMARY} {self.explanation}')
@@ -123,7 +124,19 @@ def app_server_args(command):
     return args[1:] if args[:1] == ['app-server'] else None
 
 
-def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID'):
+def holder_command(executable, command):
+    # Process arguments can contain credentials or the queued message itself.
+    name = re.sub(r'[^a-zA-Z0-9_.-]', '_', os.path.basename(executable)) or 'unknown'
+    if len(name) > 64:
+        return name[:64] + '…'
+    words = command.split(None, 2)
+    if (executable == str(CLI) and len(words) >= 2 and words[0] in ('codex', executable)
+            and words[1] in ('queue', 'app-server', 'exec')):
+        return f'{name} {words[1]}' + (' …' if len(words) == 3 else '')
+    return name
+
+
+def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID', include_command=False):
     if not pids:
         return 'No process holds the queue store.'
     holders = {}
@@ -155,7 +168,10 @@ def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID'):
                 cua = True
         age = elapsed if re.fullmatch(r'(?:[0-9]{1,10}-)?(?:[0-9]{2}:)?[0-9]{2}:[0-9]{2}',
                                      elapsed) else 'unknown'
-        details.append(f'pid {pid} ({role}, parent pid {parent}, elapsed {age})')
+        process = f'pid {pid} ({role}, parent pid {parent}, elapsed {age}'
+        if include_command and role == 'unverified':
+            process += f', command {holder_command(executables.get(pid, ""), command)}'
+        details.append(process + ')')
     detail = 'Queue holders: ' + ', '.join(details) + '.'
     if cua and len(pids) > 1:
         detail += (' The browser/CUA conflict is transient and clears when that tool’s server exits. '
@@ -189,7 +205,7 @@ def _queue_holder_pids(queue, read, recheck_read):
 
 
 def desktop_queue_owner(queue, read=checked_output, *, explain=False, message_id='MESSAGE_ID',
-                        recheck_read=None):
+                        recheck_read=None, include_command=False):
     # Multiple owners could load the same persistent UUID. Refuse competing
     # processes instead of allowing an enqueue to choose the runtime.
     try:
@@ -229,7 +245,8 @@ def desktop_queue_owner(queue, read=checked_output, *, explain=False, message_id
             if owner is not None:
                 return owner
     if explain:
-        detail = queue_holder_detail(sorted(pids, key=int), read, message_id=message_id)
+        detail = queue_holder_detail(sorted(pids, key=int), read, message_id=message_id,
+                                     include_command=include_command)
         raise QueueOwnerUnavailable(timeout_detail + detail)
     return None
 
@@ -292,10 +309,12 @@ def queue_check(summary):
 def check_cli_signature():
     try:
         verify_signature()
-    except subprocess.TimeoutExpired:
-        raise QueueSignatureUnavailable('timeout') from None
-    except subprocess.CalledProcessError:
-        raise QueueSignatureUnavailable('requirement_not_met') from None
+    except subprocess.TimeoutExpired as error:
+        raise QueueSignatureUnavailable('timeout', f'limit {error.timeout:g} s') from None
+    except subprocess.CalledProcessError as error:
+        raise QueueSignatureUnavailable('requirement_not_met', f'exit code {error.returncode:d}') from None
+    except OSError:
+        raise QueueSignatureUnavailable('probe_error', 'could not start codesign') from None
     except (ThreadArchived, QueueUnavailable):
         raise
     except PROBE_ERRORS:

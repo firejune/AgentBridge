@@ -88,9 +88,10 @@ def _owner(queue, remaining):
         return codex_queue.checked_output(argv, timeout=left if timeout is None else min(timeout, left))
 
     try:
-        owner = codex_queue.desktop_queue_owner(queue, read, explain=True, recheck_read=read)
+        owner = codex_queue.desktop_queue_owner(queue, read, explain=True, recheck_read=read,
+                                                include_command=True)
     except codex_queue.QueueOwnerUnavailable as error:
-        raise WakeError(f'{CONTEXT_ERROR}. {error}') from None
+        raise WakeError(f'{CONTEXT_ERROR}. {error.detail}') from None
     if owner is None:
         raise WakeError(CONTEXT_ERROR)
     return owner
