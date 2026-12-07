@@ -556,10 +556,22 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
     async def test_cli_unresponsive_close_and_existing_reservation_share_exact_finish_command(self):
         self.configure_cascade()
         socket = self.cwd.parent / "owner's broker; fixture.sock"
-        # No archive occurs when the queue is accepted and the requested wake returns.
+        read_self_archive = broker.read_self_archive
+
         with mock.patch.object(bridge.wt, 'remove_closed', return_value={'removed': True}) as remove:
-            code, pending = await self.cascade_close('--remove-worktree', '--landed-in', '#308',
-                                                     socket=socket, timeout=.15)
+            with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
+                clock.monotonic.return_value = 0
+
+                async def read_then_expire(route, timeout=None):
+                    # Observe the real fixture first. This test covers close/finish ordering;
+                    # separate tests cover deadlines during submission and readback.
+                    observation = await read_self_archive(route)
+                    if timeout is not None:
+                        clock.monotonic.return_value += timeout
+                    return observation
+
+                with mock.patch.object(broker, 'read_self_archive', side_effect=read_then_expire):
+                    code, pending = await self.cascade_close('--remove-worktree', '--landed-in', '#308', socket=socket)
             self.assertEqual((code, pending['status'], pending['archive_path']),
                              (1, 'pending_self_archive', 'pending_self_archive'))
             self.assertFalse(pending['archived'])
@@ -1262,14 +1274,18 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         route = self.state.prepare_close(self.args, self_archive=True)['route']
         self.enqueue.side_effect = broker.DeliveryError('ambiguous queue receipt', uncertain=True)
         args = {**self.finish_args(route), 'timeout': 2}
-        attempted, refused = await asyncio.gather(
+        outcomes = await asyncio.gather(
             broker.finish_close(self.state, args, requeue=True),
             broker.finish_close(self.state, args, requeue=True),
             return_exceptions=True,
         )
+        attempts = [outcome for outcome in outcomes if isinstance(outcome, dict)]
+        refusals = [outcome for outcome in outcomes if isinstance(outcome, ValueError)]
+        self.assertEqual((len(attempts), len(refusals)), (1, 1), outcomes)
+        attempted, = attempts
+        refused, = refusals
         self.assertEqual(attempted['reason'], 'queue_acceptance_uncertain')
         self.assertFalse(attempted['wake_requested'])
-        self.assertIsInstance(refused, ValueError)
         self.assertIn('already attempted', str(refused))
         restored = broker.State(store=self.store)
         with self.assertRaisesRegex(ValueError, 'already attempted'):
