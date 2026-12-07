@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import uuid
@@ -1275,6 +1276,50 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             await broker.finish_close(restored, args, requeue=True)
         self.enqueue.assert_called_once()
         self.opener.assert_not_called()
+
+    async def assert_mail_progress_during_self_archive_submit(self, *, requeue):
+        self.state.action({'op': 'register', 'project': 'p', 'name': 'other', 'cwd': str(self.cwd)})
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+
+        def blocked_enqueue(*_args):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(15):
+                raise AssertionError('Test did not release the queue submission')
+            return self.queue_id
+
+        self.enqueue.side_effect = blocked_enqueue
+        self.opener.side_effect = lambda *_args: self.record_native_archive()
+        if requeue:
+            route = self.state.prepare_close(self.args, self_archive=True)['route']
+            close = broker.finish_close(self.state, {**self.finish_args(route), 'timeout': 15}, requeue=True)
+        else:
+            close = broker.start_self_archive(self.state, {**self.args, 'timeout': 15})
+        task = asyncio.create_task(close)
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            mail = await asyncio.wait_for(self.state.action_async({
+                'op': 'send', 'project': 'p', 'sender': 'caller', 'recipient': 'other',
+                'body': 'independent mail', 'key': 'while-queue-blocked',
+            }), 3)
+            self.assertEqual((mail['state'], task.done()), ('pending', False))
+            route = self.state.endpoints[('p', 'target')]
+            self.assertIs(route.get('closing_self_archive_requeued'), True if requeue else None)
+            if not requeue:
+                with self.assertRaisesRegex(ValueError, 'initial self-archive submission is in progress'):
+                    await broker.finish_close(self.state, self.finish_args(route), requeue=True)
+        finally:
+            release.set()
+            result = await task
+        self.assertTrue(result['route_removed'])
+        self.enqueue.assert_called_once()
+
+    async def test_initial_self_archive_submit_does_not_block_unrelated_mail(self):
+        await self.assert_mail_progress_during_self_archive_submit(requeue=False)
+
+    async def test_explicit_requeue_submit_does_not_block_unrelated_mail(self):
+        await self.assert_mail_progress_during_self_archive_submit(requeue=True)
 
     async def test_unfinished_correspondence_still_blocks_reservation(self):
         notice = self.state.action({'op': 'send', 'project': 'p', 'sender': 'target',

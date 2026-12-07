@@ -250,6 +250,7 @@ class State:
         self.codex_stops = {}
         self.codex_mail_claims = {}
         self.codex_turn_errors = {}
+        self.initial_self_archive_submissions = set()
         self.socket_path = socket_path
         self.events = deque(maxlen=1024)
         self.sequence = 0
@@ -2216,26 +2217,43 @@ async def start_self_archive(state, args):
         raise ValueError('Timeout must be between 0 and 600 seconds')
     deadline = time.monotonic() + timeout
 
-    route = finish = None
-
-    async def reserve_and_submit():
-        nonlocal route, finish
+    async def reserve():
         # Reuse the same durable delivery guard and subtree checks as native handoffs.
         if state.store is None or not load_policy(state.store.directory).get(CODEX_SELF_ARCHIVE, True):
             raise ValueError('Codex self-archive requires an enabled owner policy and persistent routing')
         route = state.prepare_close(args, self_archive=True)['route']
-        finish = {'project': route['project'], 'name': route['name'],
-                  'session': route['session'], 'close_id': route['closing']}
-        if 'closing_reviewed_descendants' in route:
-            state.check_native_routes(route, route['closing_reviewed_descendants'])
-        await asyncio.to_thread(queue_self_archive, route, deadline)
+        state.initial_self_archive_submissions.add(route['closing'])
+        return route
+
+    route = await state.serialized(reserve)
+    finish = {'project': route['project'], 'name': route['name'],
+              'session': route['session'], 'close_id': route['closing']}
+
+    async def confirm_enqueue():
         try:
             return await confirm_self_archive_enqueue(state, finish, route)
         except (OSError, ValueError):
             raise DeliveryError('Self-archive enqueue checkpoint could not be confirmed', uncertain=True) from None
 
+    async def submit_reviewed():
+        if state.closing_route(finish) != route:
+            raise ValueError('Endpoint changed before self-archive enqueue')
+        state.check_native_routes(route, route['closing_reviewed_descendants'])
+        await asyncio.to_thread(queue_self_archive, route, deadline)
+        return await confirm_enqueue()
+
+    reviewed = 'closing_reviewed_descendants' in route
+    cancelled = False
     try:
-        route = await state.serialized(reserve_and_submit)
+        if reviewed:
+            route = await state.serialized(submit_reviewed)
+        else:
+            await asyncio.to_thread(queue_self_archive, route, deadline)
+            route = await state.serialized(confirm_enqueue)
+    except asyncio.CancelledError:
+        # Cancellation need not stop an admitted mutation or its worker thread.
+        cancelled = True
+        raise
     except codex_archive.DescendantRefusal as error:
         return await state.serialized(refuse_self_archive, state, finish, route, str(error), error.fields)
     except codex_queue.QueueOwnerUnavailable as error:
@@ -2258,8 +2276,7 @@ async def start_self_archive(state, args):
             return await state.serialized(refuse_self_archive, state, finish, route,
                                           'Existing archive bit has no verified native archive')
         if not readback['complete'] and readback['late_blocker'] is None:
-            if ('closing_reviewed_descendants' in route
-                    and any(not row['archived'] for row in readback['results'] if row['id'] != route['session'])):
+            if reviewed and any(not row['archived'] for row in readback['results'] if row['id'] != route['session']):
                 return {**pending_self_archive(state, route, readback),
                         **wake_not_requested('Root archive bit was already set')}
             return await state.serialized(refuse_self_archive, state, finish, route,
@@ -2271,14 +2288,15 @@ async def start_self_archive(state, args):
                        else 'Thread was already natively archived')
         return {**result, **wake_not_requested(wake_reason)}
     except ValueError as error:
-        if route is None:
-            raise
         if isinstance(error, DeliveryError) and error.uncertain:
             note = 'Queue acceptance is uncertain; verify with --finish'
             return {**pending_self_archive(state, route, reason='queue_acceptance_uncertain', note=note),
                     **wake_not_requested('Queue acceptance is uncertain')}
         # The queue adapter marks failures after launch uncertain. A definite refusal is safe to release.
         return await state.serialized(refuse_self_archive, state, finish, route, str(error))
+    finally:
+        if not cancelled:
+            state.initial_self_archive_submissions.discard(finish['close_id'])
     wake, deadline = await wake_self_archive(route, deadline)
     result = await verify_self_archive(state, finish, route, deadline,
                                        'self_archive', 'Queued self-archive verified')
@@ -2295,7 +2313,7 @@ async def confirm_self_archive_enqueue(state, args, route):
 async def requeue_self_archive(state, args, timeout):
     deadline = time.monotonic() + timeout
 
-    async def submit():
+    def eligible_route():
         route = state.closing_route(args)
         if not route.get('closing_self_archive'):
             raise ValueError('Requeue requires a pending Codex self-archive')
@@ -2303,41 +2321,49 @@ async def requeue_self_archive(state, args, timeout):
             raise ValueError('Self-archive queue acceptance is already confirmed; use ordinary --finish')
         if route.get('closing_self_archive_requeued'):
             raise ValueError('Self-archive requeue was already attempted; use ordinary --finish')
+        if route['closing'] in state.initial_self_archive_submissions:
+            raise ValueError('The initial self-archive submission is in progress; use ordinary --finish')
         if state.store is None or not load_policy(state.store.directory).get(CODEX_SELF_ARCHIVE, True):
             raise ValueError('Codex self-archive requires an enabled owner policy and persistent routing')
-        report, error = await read_self_archive(route, max(0, deadline - time.monotonic()))
-        if error is not None:
-            raise ValueError(f'Cannot verify the root archive bit ({error}); closing route kept')
-        if report['results'][-1]['status'] != 'not_archived':
-            raise ValueError('Root archive bit is already set; use ordinary --finish')
+        return route
+
+    route = eligible_route()
+    report, error = await read_self_archive(route, max(0, deadline - time.monotonic()))
+    if error is not None:
+        raise ValueError(f'Cannot verify the root archive bit ({error}); closing route kept')
+    if report['results'][-1]['status'] != 'not_archived':
+        raise ValueError('Root archive bit is already set; use ordinary --finish')
+    try:
+        await asyncio.to_thread(check_self_archive_queue, route, deadline)
+    except ThreadArchived:
+        raise ValueError('Root archive bit is already set; use ordinary --finish') from None
+    except codex_queue.QueueUnavailable as error:
+        raise ValueError(error.summary) from None
+
+    async def reserve_requeue():
+        if eligible_route() != route:
+            raise ValueError('Endpoint changed before self-archive requeue')
         state.check_native_routes(route, [row['id'] for row in report['results'][:-1]])
-        try:
-            await asyncio.to_thread(check_self_archive_queue, route, deadline)
-        except ThreadArchived:
-            raise ValueError('Root archive bit is already set; use ordinary --finish') from None
-        except codex_queue.QueueUnavailable as error:
-            raise ValueError(error.summary) from None
         if time.monotonic() >= deadline:
             raise ValueError('Codex self-archive deadline expired before reserving the requeue attempt')
         # Persist the one-time operator override before launch. A lost receipt
         # or a restart must never make a second override available.
-        route = state.routing_change('endpoints', (route['project'], route['name']),
-                                     {**route, 'closing_self_archive_requeued': True})
-        try:
-            await asyncio.to_thread(submit_self_archive_queue, route, deadline)
-        except codex_queue.QueueUnavailable as error:
-            raise ValueError(f'{error.summary} Closing route kept.') from None
-        except DeliveryError as error:
-            if not error.uncertain:
-                raise
-        else:
-            try:
-                return await confirm_self_archive_enqueue(state, args, route)
-            except (OSError, ValueError):
-                pass  # The request was accepted, but the confirmation could not be saved.
-        return route
+        return state.routing_change('endpoints', (route['project'], route['name']),
+                                    {**route, 'closing_self_archive_requeued': True})
 
-    route = await state.serialized(submit)
+    route = await state.serialized(reserve_requeue)
+    try:
+        await asyncio.to_thread(submit_self_archive_queue, route, deadline)
+    except codex_queue.QueueUnavailable as error:
+        raise ValueError(f'{error.summary} Closing route kept.') from None
+    except DeliveryError as error:
+        if not error.uncertain:
+            raise
+    else:
+        try:
+            route = await state.serialized(confirm_self_archive_enqueue, state, args, route)
+        except (OSError, ValueError):
+            pass  # The request was accepted, but the confirmation could not be saved.
     if not route.get('closing_self_archive_enqueued'):
         return {**pending_self_archive(state, route, reason='queue_acceptance_uncertain',
                                        note='Requeue acceptance is uncertain; verify with ordinary --finish'),
