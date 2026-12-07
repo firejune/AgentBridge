@@ -421,6 +421,105 @@ class AgyLiveTests(unittest.TestCase):
             self.assertEqual(len(send_calls), 1)
             self.assertEqual(send_calls[0]['recipient'], self.sid)
 
+    def test_archived_parent_hides_idle_subagent_child_but_keeps_running_child(self):
+        import agy_live
+
+        parent_sid = self.sid
+        idle_child_sid = str(uuid.uuid4())
+        grandchild_sid = str(uuid.uuid4())
+        running_child_sid = str(uuid.uuid4())
+        active_parent_sid = str(uuid.uuid4())
+        active_child_sid = str(uuid.uuid4())
+
+        with FakeAgyServer(self.root, parent_sid) as fake:
+            env = self.env(fake)
+            ws = [{'workspaceFolderAbsoluteUri': self.root.as_uri()}]
+            fake.trajectories[parent_sid]['status'] = 'CASCADE_RUN_STATUS_IDLE'
+            fake.trajectories[parent_sid]['annotations'] = {
+                'archived': True,
+                'archivalStatusTimestamp': '2026-12-07T00:00:00Z',
+            }
+            fake.trajectories[idle_child_sid] = {
+                'summary': '',
+                'stepCount': 4,
+                'status': 'CASCADE_RUN_STATUS_IDLE',
+                'workspaces': ws,
+                'lastModifiedTime': '2026-12-07T00:00:01Z',
+                'trajectoryMetadata': {
+                    'parentConversationId': parent_sid,
+                    'rootConversationId': parent_sid,
+                },
+            }
+            fake.trajectories[grandchild_sid] = {
+                'summary': '',
+                'stepCount': 2,
+                'status': 'CASCADE_RUN_STATUS_IDLE',
+                'workspaces': ws,
+                'lastModifiedTime': '2026-12-07T00:00:02Z',
+                'trajectoryMetadata': {
+                    'parentConversationId': idle_child_sid,
+                    'rootConversationId': parent_sid,
+                },
+            }
+            fake.trajectories[running_child_sid] = {
+                'summary': '',
+                'stepCount': 3,
+                'status': 'CASCADE_RUN_STATUS_RUNNING',
+                'workspaces': ws,
+                'lastModifiedTime': '2026-12-07T00:00:03Z',
+                'trajectoryMetadata': {
+                    'parentConversationId': parent_sid,
+                    'rootConversationId': parent_sid,
+                },
+            }
+            fake.trajectories[active_parent_sid] = {
+                'summary': 'Active parent',
+                'stepCount': 5,
+                'status': 'CASCADE_RUN_STATUS_IDLE',
+                'workspaces': ws,
+                'lastModifiedTime': '2026-12-07T00:00:04Z',
+            }
+            fake.trajectories[active_child_sid] = {
+                'summary': '',
+                'stepCount': 2,
+                'status': 'CASCADE_RUN_STATUS_IDLE',
+                'workspaces': ws,
+                'lastModifiedTime': '2026-12-07T00:00:05Z',
+                'trajectoryMetadata': {
+                    'parentConversationId': active_parent_sid,
+                    'rootConversationId': active_parent_sid,
+                },
+            }
+
+            with mock.patch.dict(os.environ, env):
+                listed_ids = {row['id'] for row in agy_live.list_agy()['sessions']}
+                self.assertNotIn(parent_sid, listed_ids)
+                self.assertNotIn(idle_child_sid, listed_ids)
+                self.assertNotIn(grandchild_sid, listed_ids)
+                self.assertIn(running_child_sid, listed_ids)
+                self.assertIn(active_parent_sid, listed_ids)
+                self.assertIn(active_child_sid, listed_ids)
+
+                _, idle_child_row = agy_live.resolve_agy(idle_child_sid)
+                self.assertIs(idle_child_row['archived'], True)
+                _, running_child_row = agy_live.resolve_agy(running_child_sid)
+                self.assertIs(running_child_row['archived'], False)
+
+                route = {'session': idle_child_sid, 'cwd': str(self.root), 'name': 'agy-agent', 'project': 'demo'}
+                with self.assertRaises(agy_live.DeliveryError) as ctx:
+                    agy_live.deliver(route, 'msg-child-archived', 'Body', sender='codex-agent',
+                                     project='demo', dry_run=True)
+                self.assertIn(f'Antigravity session {idle_child_sid} is archived', str(ctx.exception))
+
+                # Unarchiving the parent restores its idle descendants in discovery and resolution.
+                fake.trajectories[parent_sid]['annotations'] = {'archived': False}
+                restored_ids = {row['id'] for row in agy_live.list_agy()['sessions']}
+                self.assertIn(parent_sid, restored_ids)
+                self.assertIn(idle_child_sid, restored_ids)
+                self.assertIn(grandchild_sid, restored_ids)
+                _, restored_child_row = agy_live.resolve_agy(idle_child_sid)
+                self.assertIs(restored_child_row['archived'], False)
+
     def test_open_and_register_new_create_desktop_session_with_default_agent_spec(self):
         with FakeAgyServer(self.root, self.sid) as fake, RunningBroker() as server:
             config_dir = self.root / 'gemini-config'

@@ -965,6 +965,65 @@ def _is_archived(item):
     return isinstance(annotations, dict) and annotations.get('archived') is True
 
 
+def _parent_ids(item):
+    meta = item.get('trajectoryMetadata') if isinstance(item, dict) else None
+    if not isinstance(meta, dict):
+        return ()
+    ids = []
+    for key in ('parentConversationId', 'rootConversationId'):
+        raw = meta.get(key)
+        if isinstance(raw, str) and raw:
+            try:
+                ids.append(str(uuid.UUID(raw)))
+            except ValueError:
+                pass
+    return tuple(ids)
+
+
+def _best_summaries_by_sid(servers):
+    best_by_sid = {}
+    for server in servers:
+        summaries = server.get('summaries') if isinstance(server, dict) else None
+        if not isinstance(summaries, dict):
+            continue
+        for cid, item in summaries.items():
+            try:
+                sid = str(uuid.UUID(cid))
+            except ValueError:
+                continue
+            rank = _summary_rank(server, item)
+            prev = best_by_sid.get(sid)
+            if prev is None or rank > prev[0]:
+                best_by_sid[sid] = (rank, server, item)
+    return best_by_sid
+
+
+def _is_effectively_archived(sid, item, summaries_by_sid):
+    """True when `item` itself is archived, or it is a non-running descendant of an archived conversation."""
+    if _is_archived(item):
+        return True
+    if not isinstance(item, dict) or not isinstance(summaries_by_sid, dict):
+        return False
+    if normalize_status(item.get('status')) == 'running':
+        return False
+    seen = {sid}
+    stack = [pid for pid in _parent_ids(item) if pid not in seen]
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        parent = summaries_by_sid.get(pid)
+        if not isinstance(parent, dict):
+            continue
+        if _is_archived(parent):
+            return True
+        for ancestor_id in _parent_ids(parent):
+            if ancestor_id not in seen:
+                stack.append(ancestor_id)
+    return False
+
+
 def _summary_rank(server, item, fallback_cwd=None):
     if not isinstance(item, dict):
         return (0, 0, -1, '', '', 0, '', 0)
@@ -1051,19 +1110,14 @@ def agy_row(sid, item, pid, fallback_cwd=None, app_dir='antigravity', host=None)
 def list_agy(cwd=None, search=None, limit=100, timeout=5):
     servers = discover_servers(timeout=timeout)
     target_cwd = str(Path(cwd).expanduser().resolve()) if cwd else None
-    best_by_sid = {}
-    for server in servers:
-        for cid, item in server['summaries'].items():
-            try:
-                sid = str(uuid.UUID(cid))
-            except ValueError:
-                continue
-            rank = _summary_rank(server, item)
-            prev = best_by_sid.get(sid)
-            if prev is None or rank > prev[0]:
-                best_by_sid[sid] = (rank, server, item)
+    best_by_sid = _best_summaries_by_sid(servers)
+    best_items = {sid: item for sid, (_, _, item) in best_by_sid.items()}
     combined = sorted(
-        ((server, sid, item) for sid, (_, server, item) in best_by_sid.items() if not _is_archived(item)),
+        (
+            (server, sid, item)
+            for sid, (_, server, item) in best_by_sid.items()
+            if not _is_effectively_archived(sid, item, best_items)
+        ),
         key=lambda entry: (entry[2].get('lastModifiedTime') or '') if isinstance(entry[2], dict) else '',
         reverse=True,
     )
@@ -1094,6 +1148,7 @@ def list_agy(cwd=None, search=None, limit=100, timeout=5):
 def resolve_agy(sid, timeout=5, *, require_cwd=True):
     sid = str(uuid.UUID(sid))
     servers = discover_servers(timeout=timeout)
+    best_items = {cid: item for cid, (_, _, item) in _best_summaries_by_sid(servers).items()}
     in_summaries = [
         (server, server['summaries'][sid])
         for server in servers
@@ -1134,7 +1189,7 @@ def resolve_agy(sid, timeout=5, *, require_cwd=True):
             app_dir=server.get('app_dir', 'antigravity'),
             host=server.get('host'),
         )
-        row['archived'] = _is_archived(summary_item)
+        row['archived'] = _is_effectively_archived(sid, summary_item, best_items)
         if require_cwd and not row['cwd']:
             last_error = DeliveryError(f'Antigravity session {sid} has no workspace directory')
             continue

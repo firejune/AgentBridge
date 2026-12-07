@@ -1074,6 +1074,78 @@ class WorktreeTests(unittest.TestCase):
         self.assertIn(extra_train_head, result['worktree']['reason'])
         self.assert_worktree_kept(extra_runner)
 
+    def test_live_sessions_skips_archived_agy_and_archived_parent_subagent_children(self):
+        archived_sid = str(uuid.uuid4())
+        active_sid = str(uuid.uuid4())
+        discovered = {
+            'providers': {
+                'agy': {
+                    'sessions': [
+                        {'id': archived_sid, 'cwd': str(self.repo), 'status': 'idle',
+                         'runtime_observed': True, 'archived': True},
+                        {'id': active_sid, 'cwd': str(self.repo), 'status': 'idle',
+                         'runtime_observed': True, 'archived': False},
+                    ]
+                }
+            },
+            'errors': {},
+        }
+        with mock.patch.object(wt.sessions, 'discover', return_value=discovered):
+            rows, errors = wt.live_sessions(providers=('agy',))
+        self.assertEqual(errors, {})
+        self.assertEqual([r['id'] for r in rows], [active_sid])
+
+        # End-to-end with FakeAgyServer: an archived parent and its idle subagent child inside
+        # a nested folder do not block worktree removal, while a running child still blocks it.
+        created = self.new(agent='codex', issue='334')
+        tree_path = Path(created['path'])
+        nested = tree_path / 'scratch' / 'sub'
+        nested.mkdir(parents=True)
+        parent_sid = str(uuid.uuid4())
+        child_sid = str(uuid.uuid4())
+
+        with FakeAgyServer(nested, parent_sid) as fake:
+            ws = [{'workspaceFolderAbsoluteUri': nested.as_uri()}]
+            fake.trajectories[parent_sid]['status'] = 'CASCADE_RUN_STATUS_IDLE'
+            fake.trajectories[parent_sid]['annotations'] = {
+                'archived': True,
+                'archivalStatusTimestamp': '2026-12-07T00:00:00Z',
+            }
+            fake.trajectories[child_sid] = {
+                'summary': '',
+                'stepCount': 6,
+                'status': 'CASCADE_RUN_STATUS_IDLE',
+                'workspaces': ws,
+                'lastModifiedTime': '2026-12-07T00:00:01Z',
+                'trajectoryMetadata': {
+                    'parentConversationId': parent_sid,
+                    'rootConversationId': parent_sid,
+                },
+            }
+            env = {
+                'AGENT_BRIDGE_AGY_URL': fake.url,
+                'AGENT_BRIDGE_AGY_CSRF': CSRF,
+            }
+            with mock.patch.dict(os.environ, env):
+                live, live_errors = wt.live_sessions(providers=('agy',))
+                self.assertEqual(live_errors, {})
+                live_ids = {r['id'] for r in live}
+                self.assertNotIn(parent_sid, live_ids)
+                self.assertNotIn(child_sid, live_ids)
+                report = wt.sweep(False, workspace=self.ws, root=self.root,
+                                  live=live, holders=[], pulls_for=lambda repo: {})
+                self.assertEqual(self.row(report, tree_path)['action'], 'remove')
+
+                fake.trajectories[child_sid]['status'] = 'CASCADE_RUN_STATUS_RUNNING'
+                live_running, live_running_errors = wt.live_sessions(providers=('agy',))
+                self.assertEqual(live_running_errors, {})
+                running_by_id = {r['id']: r['state'] for r in live_running}
+                self.assertNotIn(parent_sid, running_by_id)
+                self.assertEqual(running_by_id.get(child_sid), 'alive')
+                report_running = wt.sweep(False, workspace=self.ws, root=self.root,
+                                          live=live_running, holders=[], pulls_for=lambda repo: {})
+                self.assertEqual(self.row(report_running, tree_path)['action'], 'keep')
+
 
 if __name__ == '__main__':
     unittest.main()
