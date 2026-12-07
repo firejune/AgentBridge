@@ -292,6 +292,8 @@ def live_sessions(providers=PROVIDERS):
         for row in found['providers'][provider]['sessions']:
             if provider == 'codex' and row.get('runtime_observed') and row.get('status') in CODEX_DEAD:
                 continue
+            if provider == 'agy' and row.get('archived') is True:
+                continue
             state = 'alive' if row.get('runtime_observed') else 'unknown'
             rows.append({'provider': provider, 'id': row['id'], 'cwd': row.get('cwd'), 'state': state})
     return rows, errors
