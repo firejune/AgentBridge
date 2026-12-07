@@ -391,6 +391,23 @@ class DefaultDesktopFixture(unittest.TestCase):
 
 
 class QueueRouteTests(DefaultDesktopFixture):
+    def test_signature_refusal_detail_includes_cause_data_without_raw_probe_output(self):
+        private = 'private diagnostic'
+        cases = (
+            (subprocess.TimeoutExpired([private], 10, stderr=private), 'timeout (limit 10 s)'),
+            (subprocess.CalledProcessError(23, [private], stderr=private), 'requirement_not_met (exit code 23)'),
+            (OSError(private), 'probe_error (could not start codesign)'),
+        )
+        for failure, cause in cases:
+            with self.subTest(cause=cause):
+                with (patch.object(codex_queue, 'verify_signature', side_effect=failure) as probe,
+                      self.assertRaises(codex_queue.QueueSignatureUnavailable) as raised):
+                    codex_queue.check_cli_signature()
+                probe.assert_called_once_with()
+                self.assertEqual(raised.exception.summary, 'Codex Desktop queue CLI signature check failed.')
+                self.assertIn(cause, raised.exception.detail)
+                self.assertNotIn(private, str(raised.exception))
+
     def setUp(self):
         super().setUp()
         self.route = {'transport': 'codex', 'session': str(uuid.uuid4()), 'cwd': str(self.cwd)}
@@ -480,9 +497,9 @@ class QueueRouteTests(DefaultDesktopFixture):
         private = 'private diagnostic'
         cases = (
             (subprocess.TimeoutExpired([private], 10, stderr=private),
-             'timeout. Safe to retry because no queue entry was submitted.'),
-            (subprocess.CalledProcessError(1, [private], stderr=private), 'requirement_not_met.'),
-            (OSError(private), 'probe_error.'),
+             'timeout (limit 10 s). Safe to retry because no queue entry was submitted.'),
+            (subprocess.CalledProcessError(1, [private], stderr=private), 'requirement_not_met (exit code 1).'),
+            (OSError(private), 'probe_error (could not start codesign).'),
         )
         with (RunningBroker() as server,
               patch.object(bridge.broker, 'DEFAULT_SOCKET', Path(server.path)),
@@ -677,6 +694,37 @@ class WakePreflightTests(DefaultDesktopFixture):
                          codex_wake_open.Desktop(self.state, self.queue, ('4242', '77', HELPER), '99.0.1', '1'))
         self.assertEqual(len(self.help_calls), 1)
         self.assertEqual(self.owned, [self.state, self.queue])
+
+    def test_unverified_queue_holder_reports_parent_and_bounded_command(self):
+        checked = codex_queue.checked_output
+        other_executable = 'demo-' + 'x' * 100
+        executable = str(codex_queue.CLI)
+        tail = 'queue --message PRIVATE_ARGUMENT'
+
+        def conflicting(argv, timeout=10):
+            if argv[0] == '/usr/sbin/lsof':
+                return '4242\n'
+            if argv[-1] == 'uid=,ppid=,command=':
+                return f'{UID} 77 {executable} {tail}\n'
+            if argv[-1] == 'pid=,uid=,ppid=,etime=,command=':
+                return f'4242 {UID} 77 00:01 {executable} {tail}\n'
+            if argv[-1] == 'pid=,uid=,comm=':
+                return f'4242 {UID} {executable}\n'
+            return checked(argv, timeout)
+
+        with (patch.object(codex_queue, 'checked_output', conflicting),
+              patch.object(codex_queue, 'desktop_queue_owner', self.real_owner)):
+            refusal = self.refusal()
+            with self.assertRaises(codex_queue.QueueOwnerUnavailable) as delivery:
+                codex_queue.desktop_queue_owner(self.queue, conflicting, explain=True)
+            executable, tail = f'/demo/{other_executable}', 'PRIVATE_ARGUMENT'
+            long_refusal = self.refusal()
+        self.assertIn('pid 4242 (unverified, parent pid 77, elapsed 00:01, command codex queue …)', refusal)
+        self.assertIn(f'command {other_executable[:64]}…)', long_refusal)
+        self.assertNotIn(other_executable, long_refusal)
+        self.assertNotIn('PRIVATE_ARGUMENT', refusal + long_refusal)
+        self.assertNotIn(str(codex_queue.CLI), refusal)
+        self.assertNotIn('command', str(delivery.exception))
 
     def test_unusable_bundle_fields_cannot_disclose_paths(self):
         self.write_plist(dict(self.metadata, CFBundleShortVersionString=str(self.app),

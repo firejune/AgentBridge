@@ -178,7 +178,7 @@ class RealMcpDeliveryTests(unittest.TestCase):
 
     def test_queue_signature_timeout_reaches_mcp_preflight_and_delivery(self):
         summary = 'Codex Desktop queue CLI signature check failed.'
-        detail = f'{summary} timeout. Safe to retry because no queue entry was submitted.'
+        detail = f'{summary} timeout (limit 10 s). Safe to retry because no queue entry was submitted.'
         timeout = subprocess.TimeoutExpired(['private diagnostic'], 10)
         live = {'id': self.codex_sid, 'cwd': self.root, 'status': 'idle'}
         with (self.offline_codex() as (enqueue, wake),

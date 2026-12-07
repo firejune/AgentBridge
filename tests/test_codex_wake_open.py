@@ -315,8 +315,9 @@ class LoadedMachineBudgetTests(unittest.TestCase):
         remaining = codex_wake_open.budget(30)
         seen = []
 
-        def owner(queue, read, *, explain, recheck_read):
+        def owner(queue, read, *, explain, recheck_read, include_command):
             self.assertTrue(explain)
+            self.assertTrue(include_command)
             read(['probe'])
             return ('pid', 'user', 'path')
 
