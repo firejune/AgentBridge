@@ -616,8 +616,10 @@ def require_unrouted_agy_session(args, sid):
 
 def close_participant(args):
     self_archive_timeout = broker.SELF_ARCHIVE_TIMEOUT if args.timeout is None else args.timeout
+    if args.requeue_self_archive and not args.finish:
+        raise ValueError('--requeue-self-archive requires --finish')
     if args.timeout is None:
-        args.timeout = 10
+        args.timeout = self_archive_timeout if args.requeue_self_archive else 10
     if not 0 < args.timeout <= 600:
         raise ValueError('Timeout must be between 0 and 600 seconds')
     if args.saved_state:
@@ -661,7 +663,8 @@ def close_participant(args):
             raise ValueError('--finish completes a prepared handoff and cannot be combined with --handoff')
         if args.retro_file or args.no_retro:
             raise ValueError('Record the retrospective when preparing the archive handoff')
-        request = {'op': 'close-finish', **address, 'close_id': str(uuid.UUID(args.finish)),
+        op = 'close-requeue-self-archive' if args.requeue_self_archive else 'close-finish'
+        request = {'op': op, **address, 'close_id': str(uuid.UUID(args.finish)),
                    'session': str(uuid.UUID(args.expect_session)), 'timeout': args.timeout}
         closed = broker.request(args.socket, request, timeout=args.timeout + QUEUED_WAKE_TIMEOUT + 5)
         if 'archive_path' in closed:
@@ -1172,6 +1175,8 @@ def add_session_commands(sub):
     archive.add_argument('--finish',metavar='CLOSE_ID',help='Verify the native Codex archive and remove the prepared route')
     p.add_argument('--handoff',action='store_true',help='Prepare a native Codex archive handoff with --archive')
     p.add_argument('--expect-session',metavar='UUID',help='Match the exact session (required with --finish)')
+    p.add_argument('--requeue-self-archive', action='store_true',
+                   help='With --finish, use the one operator-authorized requeue for an unconfirmed self-archive')
     p.add_argument('--saved-state',action='store_true',
                    help='Removed (#212): Agent Bridge never writes Codex state; the flag only reports that')
     p.add_argument('--keep-route',action='store_true',help='Close the session but keep the route registered')

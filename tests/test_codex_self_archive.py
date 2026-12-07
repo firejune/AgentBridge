@@ -125,8 +125,9 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             async def dispatch():
                 if args['op'] == 'close-self-archive':
                     return await broker.start_self_archive(self.state, args)
-                if args['op'] == 'close-finish':
-                    return await broker.finish_close(self.state, args)
+                if args['op'] in ('close-finish', 'close-requeue-self-archive'):
+                    return await broker.finish_close(self.state, args,
+                                                     requeue=args['op'] == 'close-requeue-self-archive')
                 return await self.state.action_async(args)
             return asyncio.run_coroutine_threadsafe(dispatch(), loop).result(timeout)
 
@@ -1213,6 +1214,65 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(finished['archive_path'], 'pending_self_archive')
         self.assertIs(finished['wake_requested'], False)
         self.assertEqual(finished['wake_reason'], 'Self-archive queue acceptance was not confirmed')
+        self.enqueue.assert_called_once()
+        self.opener.assert_not_called()
+
+    async def test_explicit_requeue_confirms_once_and_verifies(self):
+        self.configure_cascade()
+        pending = await self.restore_reviewed_reservation(enqueued=False)
+        route = self.state.endpoints[('p', 'target')]
+        ordinary = await broker.finish_close(self.state, {**self.finish_args(route), 'timeout': 0.1})
+        self.assertEqual(ordinary['archive_path'], 'pending_self_archive')
+        self.enqueue.assert_not_called()
+
+        def archive_after_confirm(thread, _timeout):
+            restored = broker.State(store=self.store)
+            self.assertIs(restored.endpoints[('p', 'target')]['closing_self_archive_enqueued'], True)
+            self.record_native_archive()
+
+        self.opener.side_effect = archive_after_confirm
+        code, result = await self.cascade_cli('--finish', pending['close_id'], '--expect-session', self.sid,
+                                              '--requeue-self-archive')
+        self.assertEqual((code, result.get('archived')), (0, True), result)
+        self.assertTrue(result['route_removed'])
+        self.assert_only_root_entry()
+
+    async def test_explicit_requeue_refuses_confirmed_archived_or_wrong_session(self):
+        self.configure_cascade()
+        pending = await self.restore_reviewed_reservation()
+        flags = ('--finish', pending['close_id'], '--requeue-self-archive', '--expect-session')
+        code, result = await self.cascade_cli(*flags, self.sid)
+        self.assertEqual(code, 1)
+        self.assertIn('already confirmed', result['error'])
+        code, result = await self.cascade_cli(*flags, str(uuid.uuid4()))
+        self.assertEqual(code, 1)
+        self.assertIn('generation or session does not match', result['error'])
+        self.state.routing_change('endpoints', ('p', 'target'), self.route)
+        pending = await self.restore_reviewed_reservation(enqueued=False)
+        self.record_native_archive()
+        code, result = await self.cascade_cli('--finish', pending['close_id'], '--expect-session', self.sid,
+                                              '--requeue-self-archive')
+        self.assertEqual(code, 1)
+        self.assertIn('archive bit is already set', result['error'])
+        self.enqueue.assert_not_called()
+        self.opener.assert_not_called()
+
+    async def test_explicit_requeue_lost_receipt_spends_override_across_restart(self):
+        route = self.state.prepare_close(self.args, self_archive=True)['route']
+        self.enqueue.side_effect = broker.DeliveryError('ambiguous queue receipt', uncertain=True)
+        args = {**self.finish_args(route), 'timeout': 2}
+        attempted, refused = await asyncio.gather(
+            broker.finish_close(self.state, args, requeue=True),
+            broker.finish_close(self.state, args, requeue=True),
+            return_exceptions=True,
+        )
+        self.assertEqual(attempted['reason'], 'queue_acceptance_uncertain')
+        self.assertFalse(attempted['wake_requested'])
+        self.assertIsInstance(refused, ValueError)
+        self.assertIn('already attempted', str(refused))
+        restored = broker.State(store=self.store)
+        with self.assertRaisesRegex(ValueError, 'already attempted'):
+            await broker.finish_close(restored, args, requeue=True)
         self.enqueue.assert_called_once()
         self.opener.assert_not_called()
 

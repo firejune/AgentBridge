@@ -150,6 +150,10 @@ def endpoint_record(item):
         if item['closing_self_archive_enqueued'] is not True or 'closing_self_archive' not in result:
             raise ValueError('Invalid Codex self-archive enqueue confirmation')
         result['closing_self_archive_enqueued'] = True
+    if 'closing_self_archive_requeued' in item:
+        if item['closing_self_archive_requeued'] is not True or 'closing_self_archive' not in result:
+            raise ValueError('Invalid Codex self-archive requeue attempt')
+        result['closing_self_archive_requeued'] = True
     if any(field in item for field in CASCADE_FIELDS):
         if 'closing_self_archive' not in result or not all(field in item for field in CASCADE_FIELDS):
             raise ValueError('Invalid Codex self-archive subtree guard')
@@ -301,7 +305,7 @@ def read_snapshot(path):
             data = json.load(source)
         except (ValueError, UnicodeError):
             raise ValueError('Invalid routing snapshot; refusing to overwrite it') from None
-    if (not isinstance(data, dict) or data.get('version') not in (1, 2, 3, 4, 5, 6)
+    if (not isinstance(data, dict) or data.get('version') not in (1, 2, 3, 4, 5, 6, 7)
             or not isinstance(data.get('endpoints'), list) or not isinstance(data.get('channels'), list)):
         raise ValueError('Unsupported routing snapshot; refusing to overwrite it')
     return data
@@ -338,6 +342,8 @@ class RouteStore:
             version = 5
         if any(any(field in item for field in CASCADE_FIELDS) for item in endpoints.values()):
             version = 6
+        if any('closing_self_archive_requeued' in item for item in endpoints.values()):
+            version = 7
         snapshot = dict(version=version,
                         endpoints=[endpoint_record(item) for item in endpoints.values()],
                         channels=[channel_record(item) for item in channels.values()])
@@ -362,6 +368,7 @@ class RouteStore:
                 closing = (kind == 'endpoint' and isinstance(raw, dict)
                            and any(field in raw for field in ('closing', 'closing_native_scope',
                                                               'closing_self_archive', 'closing_self_archive_enqueued',
+                                                              'closing_self_archive_requeued',
                                                               *CASCADE_FIELDS)))
                 try:
                     item = normalize(raw)
@@ -369,6 +376,7 @@ class RouteStore:
                             or ('closing_native_scope' in item and data['version'] < 3)
                             or ('closing_self_archive' in item and data['version'] < 4)
                             or ('closing_self_archive_enqueued' in item and data['version'] < 5)
+                            or ('closing_self_archive_requeued' in item and data['version'] < 7)
                             or (CASCADE_FIELDS[0] in item and data['version'] < 6)):
                         raise ValueError('Unsupported Codex close snapshot')
                     route = item['route'] if kind == 'channel' else item
