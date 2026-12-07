@@ -161,6 +161,14 @@ By default, direct Codex `close --archive` queues one fixed self-archive entry f
 - `not_archived`: nothing was submitted. The route stays registered, and `reason` says why.
 - `pending_self_archive`: exit 1, with a `close_id` and a non-null top-level `reason`. The thread may still be finishing a turn. After a Codex Desktop restart, a thread nobody has opened yet does not take its queued entry until it is opened in Desktop (#221). Run `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID` later. Do not run `close --archive` again.
 
+If the owner explicitly authorizes a requeue despite unconfirmed acceptance, add
+`--requeue-self-archive` to that exact finish command. This uses the queued
+self-archive timeout and requires an unset root archive bit and no confirmed
+queue receipt. The broker records the single override before launch. After it
+is recorded, use ordinary `--finish` for subsequent verification, including
+after a lost receipt or broker restart. A routing snapshot with a recorded
+override requires an updated broker until the reservation is removed.
+
 Reservation and queue admission still require the exact reviewed subtree. For a pending close with a saved reviewed list, `close --finish` preserves the original reviewed members and digest. Route removal requires the native archive bit and a verified rollout in `archived_sessions` for the root and all descendants, including any added later. Finish can complete by readback alone when late descendants are already archived and verified. If a late descendant is unarchived, finish reports `reason: late_descendant_not_archived`, identifies the thread in `descendant`, and prints the same command in `finish_command`. Archive that thread manually in Desktop, then rerun the printed command. When a registered route or active channel protects a thread, finish reports `reason: native_close_subtree_protected` and keeps the reservation. Leave the protected thread as is. Legacy reservations without a reviewed list still require the original whole-set digest, so finish remains unavailable if the set changes.
 
 Codex close verifies the archive bit and the exact rollout bound to the thread under `archived_sessions` using read-only checks. For a Zstandard rollout, it checks the decoded `session_meta` UUID when Python's optional `compression.zstd` module is available. Without the module, the exact rollout filename UUID and Zstandard magic bytes can establish archive identity only. A Zstandard proof reports `rollout_format: zstd` and indicates whether identity came from `filename` or `session_meta`. When per-thread readback is available, an unverified row in `results` gives its own `reason`. Commands, flags, and exit codes stay the same.

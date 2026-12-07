@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import uuid
@@ -125,8 +126,9 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             async def dispatch():
                 if args['op'] == 'close-self-archive':
                     return await broker.start_self_archive(self.state, args)
-                if args['op'] == 'close-finish':
-                    return await broker.finish_close(self.state, args)
+                if args['op'] in ('close-finish', 'close-requeue-self-archive'):
+                    return await broker.finish_close(self.state, args,
+                                                     requeue=args['op'] == 'close-requeue-self-archive')
                 return await self.state.action_async(args)
             return asyncio.run_coroutine_threadsafe(dispatch(), loop).result(timeout)
 
@@ -1215,6 +1217,109 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(finished['wake_reason'], 'Self-archive queue acceptance was not confirmed')
         self.enqueue.assert_called_once()
         self.opener.assert_not_called()
+
+    async def test_explicit_requeue_confirms_once_and_verifies(self):
+        self.configure_cascade()
+        pending = await self.restore_reviewed_reservation(enqueued=False)
+        route = self.state.endpoints[('p', 'target')]
+        ordinary = await broker.finish_close(self.state, {**self.finish_args(route), 'timeout': 0.1})
+        self.assertEqual(ordinary['archive_path'], 'pending_self_archive')
+        self.enqueue.assert_not_called()
+
+        def archive_after_confirm(thread, _timeout):
+            restored = broker.State(store=self.store)
+            self.assertIs(restored.endpoints[('p', 'target')]['closing_self_archive_enqueued'], True)
+            self.record_native_archive()
+
+        self.opener.side_effect = archive_after_confirm
+        code, result = await self.cascade_cli('--finish', pending['close_id'], '--expect-session', self.sid,
+                                              '--requeue-self-archive')
+        self.assertEqual((code, result.get('archived')), (0, True), result)
+        self.assertTrue(result['route_removed'])
+        self.assert_only_root_entry()
+
+    async def test_explicit_requeue_refuses_confirmed_archived_or_wrong_session(self):
+        self.configure_cascade()
+        pending = await self.restore_reviewed_reservation()
+        flags = ('--finish', pending['close_id'], '--requeue-self-archive', '--expect-session')
+        code, result = await self.cascade_cli(*flags, self.sid)
+        self.assertEqual(code, 1)
+        self.assertIn('already confirmed', result['error'])
+        code, result = await self.cascade_cli(*flags, str(uuid.uuid4()))
+        self.assertEqual(code, 1)
+        self.assertIn('generation or session does not match', result['error'])
+        self.state.routing_change('endpoints', ('p', 'target'), self.route)
+        pending = await self.restore_reviewed_reservation(enqueued=False)
+        self.record_native_archive()
+        code, result = await self.cascade_cli('--finish', pending['close_id'], '--expect-session', self.sid,
+                                              '--requeue-self-archive')
+        self.assertEqual(code, 1)
+        self.assertIn('archive bit is already set', result['error'])
+        self.enqueue.assert_not_called()
+        self.opener.assert_not_called()
+
+    async def test_explicit_requeue_lost_receipt_spends_override_across_restart(self):
+        route = self.state.prepare_close(self.args, self_archive=True)['route']
+        self.enqueue.side_effect = broker.DeliveryError('ambiguous queue receipt', uncertain=True)
+        args = {**self.finish_args(route), 'timeout': 2}
+        attempted, refused = await asyncio.gather(
+            broker.finish_close(self.state, args, requeue=True),
+            broker.finish_close(self.state, args, requeue=True),
+            return_exceptions=True,
+        )
+        self.assertEqual(attempted['reason'], 'queue_acceptance_uncertain')
+        self.assertFalse(attempted['wake_requested'])
+        self.assertIsInstance(refused, ValueError)
+        self.assertIn('already attempted', str(refused))
+        restored = broker.State(store=self.store)
+        with self.assertRaisesRegex(ValueError, 'already attempted'):
+            await broker.finish_close(restored, args, requeue=True)
+        self.enqueue.assert_called_once()
+        self.opener.assert_not_called()
+
+    async def assert_mail_progress_during_self_archive_submit(self, *, requeue):
+        self.state.action({'op': 'register', 'project': 'p', 'name': 'other', 'cwd': str(self.cwd)})
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+
+        def blocked_enqueue(*_args):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(15):
+                raise AssertionError('Test did not release the queue submission')
+            return self.queue_id
+
+        self.enqueue.side_effect = blocked_enqueue
+        self.opener.side_effect = lambda *_args: self.record_native_archive()
+        if requeue:
+            route = self.state.prepare_close(self.args, self_archive=True)['route']
+            close = broker.finish_close(self.state, {**self.finish_args(route), 'timeout': 15}, requeue=True)
+        else:
+            close = broker.start_self_archive(self.state, {**self.args, 'timeout': 15})
+        task = asyncio.create_task(close)
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            mail = await asyncio.wait_for(self.state.action_async({
+                'op': 'send', 'project': 'p', 'sender': 'caller', 'recipient': 'other',
+                'body': 'independent mail', 'key': 'while-queue-blocked',
+            }), 3)
+            self.assertEqual((mail['state'], task.done()), ('pending', False))
+            route = self.state.endpoints[('p', 'target')]
+            self.assertIs(route.get('closing_self_archive_requeued'), True if requeue else None)
+            if not requeue:
+                with self.assertRaisesRegex(ValueError, 'initial self-archive submission is in progress'):
+                    await broker.finish_close(self.state, self.finish_args(route), requeue=True)
+        finally:
+            release.set()
+            result = await task
+        self.assertTrue(result['route_removed'])
+        self.enqueue.assert_called_once()
+
+    async def test_initial_self_archive_submit_does_not_block_unrelated_mail(self):
+        await self.assert_mail_progress_during_self_archive_submit(requeue=False)
+
+    async def test_explicit_requeue_submit_does_not_block_unrelated_mail(self):
+        await self.assert_mail_progress_during_self_archive_submit(requeue=True)
 
     async def test_unfinished_correspondence_still_blocks_reservation(self):
         notice = self.state.action({'op': 'send', 'project': 'p', 'sender': 'target',
