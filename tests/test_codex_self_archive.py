@@ -562,11 +562,12 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
                 clock.monotonic.return_value = 0
 
-                async def read_then_expire(route, timeout):
+                async def read_then_expire(route, timeout=None):
                     # Observe the real fixture first. This test covers close/finish ordering;
                     # separate tests cover deadlines during submission and readback.
                     observation = await read_self_archive(route)
-                    clock.monotonic.return_value += timeout
+                    if timeout is not None:
+                        clock.monotonic.return_value += timeout
                     return observation
 
                 with mock.patch.object(broker, 'read_self_archive', side_effect=read_then_expire):
@@ -1273,14 +1274,18 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         route = self.state.prepare_close(self.args, self_archive=True)['route']
         self.enqueue.side_effect = broker.DeliveryError('ambiguous queue receipt', uncertain=True)
         args = {**self.finish_args(route), 'timeout': 2}
-        attempted, refused = await asyncio.gather(
+        outcomes = await asyncio.gather(
             broker.finish_close(self.state, args, requeue=True),
             broker.finish_close(self.state, args, requeue=True),
             return_exceptions=True,
         )
+        attempts = [outcome for outcome in outcomes if isinstance(outcome, dict)]
+        refusals = [outcome for outcome in outcomes if isinstance(outcome, ValueError)]
+        self.assertEqual((len(attempts), len(refusals)), (1, 1), outcomes)
+        attempted, = attempts
+        refused, = refusals
         self.assertEqual(attempted['reason'], 'queue_acceptance_uncertain')
         self.assertFalse(attempted['wake_requested'])
-        self.assertIsInstance(refused, ValueError)
         self.assertIn('already attempted', str(refused))
         restored = broker.State(store=self.store)
         with self.assertRaisesRegex(ValueError, 'already attempted'):
