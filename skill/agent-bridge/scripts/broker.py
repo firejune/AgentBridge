@@ -2189,6 +2189,9 @@ class NativeCloseSubtreeProtected(ValueError):
     pass
 
 
+HANDOFF_ARCHIVE_STEP = 'Archive the thread in Codex Desktop or have an enrolled operator claim the handoff'
+
+
 async def finish_close(state, args, *, requeue=False):
     route = state.closing_route(args)
     timeout = args.get('timeout', 10)
@@ -2205,6 +2208,8 @@ async def finish_close(state, args, *, requeue=False):
         proof = await asyncio.wait_for(asyncio.to_thread(codex_preview.verify_archive, route), timeout)
     except asyncio.TimeoutError:
         raise ValueError('Codex archive verification timed out; closing route kept') from None
+    except codex_preview.NativeArchivePending as error:
+        raise ValueError(f'{error}. {error.detail} {HANDOFF_ARCHIVE_STEP}, then rerun this exact command.') from None
     result = await state.serialized(commit_close, state, args, route)
     if proof is not None:
         result.update({key: proof[key] for key in ('rollout_format', 'identity') if key in proof})
@@ -2316,7 +2321,8 @@ async def requeue_self_archive(state, args, timeout):
     def eligible_route():
         route = state.closing_route(args)
         if not route.get('closing_self_archive'):
-            raise ValueError('Requeue requires a pending Codex self-archive')
+            raise ValueError(f'This close is a handoff, not a self-archive. {HANDOFF_ARCHIVE_STEP}, '
+                             'then rerun this command without --requeue-self-archive.')
         if route.get('closing_self_archive_enqueued'):
             raise ValueError('Self-archive queue acceptance is already confirmed; use ordinary --finish')
         if route.get('closing_self_archive_requeued'):
