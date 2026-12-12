@@ -143,18 +143,33 @@ def saved_rollout(route, *, path=None):
     return value, bool(archived)
 
 
+class NativeArchivePending(ValueError):
+    """A known incomplete archive with a safe diagnostic for handoff finish."""
+
+    def __init__(self, *, archive_bit_set):
+        super().__init__('Native Codex archive could not be verified; closing route kept')
+        self.archive_bit_set = archive_bit_set
+
+
 def verify_archive(route, *, path=None):
     """Require the native archive bit and the exact owned rollout in the archive."""
     try:
         cwd, archived, rollout_path = _saved_thread_row(route, include_rollout=True, path=path)
         if not Path(cwd).is_absolute() or Path(cwd).resolve() != Path(route['cwd']).resolve():
             raise ValueError('workspace differs')
-        if not archived or not isinstance(rollout_path, str):
-            raise ValueError('archive not recorded')
-        proof = codex_rollout.archive_proof(rollout_path, str(uuid.UUID(route['session'])))
+        if not archived:
+            raise NativeArchivePending(archive_bit_set=False)
+        if not isinstance(rollout_path, str):
+            raise ValueError('archive rollout unavailable')
+        proof = codex_rollout.archive_proof(rollout_path, str(uuid.UUID(route['session'])),
+                                            report_active_location=True)
         if not proof['verified']:
             raise ValueError('archive rollout unavailable')
         return proof
+    except NativeArchivePending:
+        raise
+    except codex_rollout.RolloutStillInSessions:
+        raise NativeArchivePending(archive_bit_set=True) from None
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, TimeoutExpired):
         # Native errors may contain local paths or app-server diagnostics.
         raise ValueError('Native Codex archive could not be verified; closing route kept') from None

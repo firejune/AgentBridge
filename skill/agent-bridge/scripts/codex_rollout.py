@@ -24,6 +24,10 @@ class RolloutRefusal(ValueError):
     """A fixed readback reason, safe to report without native diagnostics."""
 
 
+class RolloutStillInSessions(RolloutRefusal):
+    """The saved archive binding still points into the active sessions directory."""
+
+
 def valid_turn_id(value):
     return isinstance(value, str) and TURN_ID.fullmatch(value) is not None
 
@@ -42,6 +46,8 @@ def rollout_path(value, *, archived):
     # The file itself is still opened with O_NOFOLLOW and must not resolve elsewhere.
     path = path.parent.resolve() / path.name
     if not path.is_relative_to(directory) or (archived and path.parent != directory):
+        if archived and path.is_relative_to(home / 'sessions'):
+            raise RolloutStillInSessions('rollout_location_differs')
         raise RolloutRefusal('rollout_location_differs')
     return path
 
@@ -267,7 +273,7 @@ def bound_signature(value, sid, *, archived=False):
         return path, stamp
 
 
-def archive_proof(value, sid):
+def archive_proof(value, sid, *, report_active_location=False):
     """Check one saved archive path. Never substitute for an existing plain entry."""
     result = {'verified': False}
     try:
@@ -279,6 +285,8 @@ def archive_proof(value, sid):
                 identity = 'session_meta'
         return dict(result, verified=True, identity=identity)
     except RolloutRefusal as error:
+        if report_active_location and isinstance(error, RolloutStillInSessions):
+            raise
         return dict(result, reason=str(error))
     except (OSError, RuntimeError, TypeError, ValueError):
         return dict(result, reason='rollout_unavailable')

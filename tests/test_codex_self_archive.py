@@ -1256,8 +1256,8 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         pending = await self.restore_reviewed_reservation()
         flags = ('--finish', pending['close_id'], '--requeue-self-archive', '--expect-session')
         code, result = await self.cascade_cli(*flags, self.sid)
-        self.assertEqual(code, 1)
-        self.assertIn('already confirmed', result['error'])
+        self.assertEqual((code, result),
+                         (1, {'error': 'Self-archive queue acceptance is already confirmed; use ordinary --finish'}))
         code, result = await self.cascade_cli(*flags, str(uuid.uuid4()))
         self.assertEqual(code, 1)
         self.assertIn('generation or session does not match', result['error'])

@@ -443,6 +443,42 @@ class CloseCodexTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute('UPDATE threads SET archived=1, rollout_path=? WHERE id=?', (str(rollout), self.sid))
 
+    def test_handoff_finish_explains_pending_native_archive(self):
+        code, prepared = self.close('--archive', '--handoff')
+        self.assertEqual(code, 0)
+        finish = ('--finish', prepared['close_id'], '--expect-session', self.sid)
+        code, result = self.close(*finish)
+        with self.subTest(missing='archive bit'):
+            self.assertEqual((code, set(result)), (1, {'error'}))
+            self.assertIn('archive bit is 0', result['error'])
+            self.assertIn('Archive the thread in Codex Desktop or have an enrolled operator claim the handoff',
+                          result['error'])
+            self.assertIn('rerun this exact command', result['error'])
+
+        self.record_archive(self.rollout)
+        code, result = self.close(*finish)
+        with self.subTest(archive_bit_set=True):
+            self.assertEqual((code, result), (1, {
+                'error': 'Native Codex archive could not be verified; closing route kept. '
+                'The archive bit is set, but the rollout is still under sessions/. '
+                'Leave the thread as is and report it. This state cannot be finished through Agent Bridge yet.',
+            }))
+
+        self.record_archive(self.archive)
+        self.assertEqual(self.close(*finish),
+                         (1, {'error': 'Native Codex archive could not be verified; closing route kept'}))
+
+    def test_handoff_requeue_explains_how_to_finish(self):
+        code, prepared = self.close('--archive', '--handoff')
+        self.assertEqual(code, 0)
+        code, result = self.close('--finish', prepared['close_id'], '--expect-session', self.sid,
+                                  '--requeue-self-archive')
+        self.assertEqual((code, set(result)), (1, {'error'}))
+        self.assertIn('This close is a handoff, not a self-archive', result['error'])
+        self.assertIn('Archive the thread in Codex Desktop or have an enrolled operator claim the handoff',
+                      result['error'])
+        self.assertIn('rerun this command without --requeue-self-archive', result['error'])
+
     def test_close_handoff_persists_and_only_finishes_after_exact_archive(self):
         code, prepared = self.close('--archive', '--handoff')
         self.assertEqual((code, prepared['status'], prepared['closed'], prepared['route_removed']),
