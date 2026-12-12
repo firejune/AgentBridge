@@ -457,12 +457,12 @@ class CloseCodexTests(unittest.TestCase):
 
         self.record_archive(self.rollout)
         code, result = self.close(*finish)
-        with self.subTest(missing='archived rollout location'):
-            self.assertEqual((code, set(result)), (1, {'error'}))
-            self.assertIn('rollout is still under sessions/ instead of archived_sessions/', result['error'])
-            self.assertIn('Archive the thread in Codex Desktop or have an enrolled operator claim the handoff',
-                          result['error'])
-            self.assertIn('rerun this exact command', result['error'])
+        with self.subTest(archive_bit_set=True):
+            self.assertEqual((code, result), (1, {
+                'error': 'Native Codex archive could not be verified; closing route kept. '
+                'The archive bit is set, but the rollout is still under sessions/. '
+                'Leave the thread as is and report it. This state cannot be finished through Agent Bridge yet.',
+            }))
 
         self.record_archive(self.archive)
         self.assertEqual(self.close(*finish),

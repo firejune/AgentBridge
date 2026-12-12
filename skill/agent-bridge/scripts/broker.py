@@ -2209,7 +2209,12 @@ async def finish_close(state, args, *, requeue=False):
     except asyncio.TimeoutError:
         raise ValueError('Codex archive verification timed out; closing route kept') from None
     except codex_preview.NativeArchivePending as error:
-        raise ValueError(f'{error}. {error.detail} {HANDOFF_ARCHIVE_STEP}, then rerun this exact command.') from None
+        if error.archive_bit_set:
+            raise ValueError(f'{error}. The archive bit is set, but the rollout is still under sessions/. '
+                             'Leave the thread as is and report it. '
+                             'This state cannot be finished through Agent Bridge yet.') from None
+        raise ValueError(f'{error}. The archive bit is 0. {HANDOFF_ARCHIVE_STEP}, '
+                         'then rerun this exact command.') from None
     result = await state.serialized(commit_close, state, args, route)
     if proof is not None:
         result.update({key: proof[key] for key in ('rollout_format', 'identity') if key in proof})
