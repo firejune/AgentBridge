@@ -1,4 +1,4 @@
-"""Restore one exact Codex thread and verify its saved state."""
+"""Restore one exact archived Codex thread or Claude Desktop session and verify its saved state."""
 from contextlib import contextmanager
 import fcntl
 import math
@@ -19,6 +19,12 @@ import codex_rollout
 import retros
 import session_usage
 import sessions
+
+
+# Claude Desktop saves a session 1 s after it goes idle (3 s while running), so a restore
+# is accepted only after isArchived=false still reads back over a longer window.
+CLAUDE_SETTLE = sessions.ARCHIVE_SETTLE_SECONDS
+CLAUDE_POLL = sessions.ARCHIVE_SETTLE_POLL
 
 
 class Refusal(ValueError):
@@ -49,11 +55,13 @@ def workspace(value, *, inherited):
     return path.resolve(strict=True)
 
 
+def claude_transcript(sid):
+    return next(sessions.claude_projects_dir().glob(f'*/{sid}.jsonl'), None) is not None
+
+
 def require_codex(snapshot, sid):
     if snapshot is not None and sid in snapshot.rows:
         return
-    if next(sessions.claude_projects_dir().glob(f'*/{sid}.jsonl'), None) is not None:
-        raise Refusal('Claude session reopen is tracked in #345')
     # Reuse offline identity lookup, without making a live provider call.
     try:
         session_usage._agy_record_path(sid)
@@ -64,16 +72,17 @@ def require_codex(snapshot, sid):
     raise Refusal('No saved Codex thread matches this exact session')
 
 
-def preflight_routes(routes, project, name, sid, descendants):
+def preflight_routes(routes, project, name, sid, descendants, transport='codex'):
     holder = next((row for row in routes if (row['project'], row['name']) == (project, name)), None)
-    aliases = [row for row in routes if row['transport'] == 'codex'
+    aliases = [row for row in routes if row['transport'] == transport
                and row['session'] in descendants | {sid}]
     if (holder is not None and 'closing' in holder) or any('closing' in row for row in aliases):
         raise Refusal(broker.CLOSING_ROUTE_ERROR)
     if holder is not None:
         return {key: holder.get(key) for key in ('transport', 'session', 'cwd')}
     if aliases:
-        raise Refusal('A registered route already binds this Codex thread or one of its descendants')
+        raise Refusal('A registered route already binds this Claude session' if transport == 'claude-peer'
+                      else 'A registered route already binds this Codex thread or one of its descendants')
     return None
 
 
@@ -121,6 +130,99 @@ def native_title(executable, sid, folder, title, remaining):
     return name
 
 
+def claude_readback(sid, host, left):
+    """Wait for Desktop's own save of isArchived=false, then require it across the settle window.
+
+    A missing or unreadable read is retried (Desktop may be mid-save); a flip back to archived or a
+    different Desktop session is a refusal. Never opens the link again."""
+    restored_at = None
+    while True:
+        found = sessions.find_claude_desktop_session(sid, require_unique_cwd=True)
+        now = time.monotonic()
+        if found is not None:
+            if found['host_session_id'] != host:
+                raise Refusal('A different Claude Desktop session now claims this CLI session. '
+                              'Inspect it in Claude Desktop before any further action')
+            if found['archived'] and restored_at is not None:
+                raise Refusal('Claude Desktop archived the session again during the settle window. '
+                              'Inspect it in Claude Desktop before any further action')
+            if not found['archived'] and restored_at is None:
+                restored_at = now
+            if restored_at is not None and now - restored_at >= CLAUDE_SETTLE:
+                return found
+        if left() <= CLAUDE_POLL:
+            raise Refusal('Claude Desktop did not read back isArchived=false before the timeout. '
+                          'Inspect the session in Claude Desktop before any further action')
+        time.sleep(CLAUDE_POLL)
+
+
+def reopen_claude(result, request, left, sid, name, project, cwd, title, authorize):
+    """Restore through Desktop's own resume link: Desktop unarchives the session it holds and saves it."""
+    result['transport'] = 'claude-peer'
+    if any(row['sessionId'] == sid for row in sessions.claude_live_records(sessions.claude_sessions_dir())):
+        raise Refusal('The Claude session is running, so it is not archived. Use register --discover if needed')
+    desktop = sessions.find_claude_desktop_session(sid, require_unique_cwd=True)
+    if desktop is None:
+        raise Refusal('No Claude Desktop session maps to this CLI session. Only Claude Desktop archives can be reopened')
+    if desktop['scheduled_task']:
+        raise Refusal('The Claude session belongs to a scheduled task. Claude Desktop starts those with '
+                      'the cross-session inbox off')
+    result['stage'] = 'routes'
+    routes = request({'op': 'reopen-routes', 'project': project, 'sessions': [sid]})
+    conflict = preflight_routes(routes, project, name, sid, set(), transport='claude-peer')
+    if conflict is not None:
+        result['route_conflict'] = conflict
+        raise Refusal(broker.REGISTER_CONFLICT_ERROR)
+    result['stage'] = 'workspace'
+    if not isinstance(desktop['cwd'], str):
+        raise Refusal('Claude Desktop metadata does not name one saved workspace')
+    saved = Path(desktop['cwd'])
+    if not saved.is_absolute() or not saved.is_dir():
+        raise Refusal('Saved workspace is missing. Claude Desktop cannot move the session, so restore that directory first')
+    saved = saved.resolve(strict=True)
+    folder = saved if cwd is None else workspace(cwd, inherited=False)
+    if folder != saved:
+        raise Refusal('Claude Desktop cannot move a session to another workspace. Omit --cwd or pass the saved workspace')
+    if authorize:
+        authorize({'cwd': str(saved)}, folder, [])
+    if not desktop['archived']:
+        raise Refusal('The Claude Desktop session is already unarchived. Use register to bind it if needed')
+    result['stage'] = 'unarchive'
+    result['uncertain'] = True
+    try:
+        # Desktop's resume link adopts the CLI session it already holds and unarchives it in the
+        # app (LocalSessionManager.unarchiveSession), which saves isArchived=false itself. An
+        # outside write of the flag would be overwritten by the app's next save.
+        sessions.open_url_background(f'claude://resume?session={sid}',
+                                     timeout=max(sessions.WAKE_OPEN_FLOOR, min(sessions.WAKE_OPEN_TIMEOUT, left())))
+    except sessions.DiscoveryError as error:
+        result['uncertain'] = False
+        raise Refusal(f'The Claude Desktop resume link was not opened: {error}') from None
+    result['stage'] = 'readback'
+    found = claude_readback(sid, desktop['host_session_id'], left)
+    result.update(restored=True, uncertain=False)
+    result['stage'] = 'settings'
+    if title is not None:
+        written = sessions.claude_title(sid, title, force=True)
+        if written['state'] not in ('written', 'kept'):
+            raise Refusal(f'The Claude session title was not written: {written.get("reason")}')
+    recovery = shlex.join(['register', name, '--project', project, '--transport', 'claude-peer',
+                           '--session', sid, '--cwd', str(folder)])
+    result.update(stage='restored', cwd=str(folder),
+                  title=title.strip() if title is not None else found.get('title'), recovery=recovery)
+
+
+CLAUDE_ERRORS = {
+    'routes': 'The broker routes could not be verified',
+    'workspace': 'The requested workspace could not be verified',
+    'unarchive': 'The Claude Desktop resume link could not be confirmed. Inspect the session in Claude Desktop '
+                 'before any further action',
+    'readback': 'The restored Claude Desktop session could not be read back. Inspect it in Claude Desktop '
+                'before any further action',
+    'settings': 'The Claude session title could not be confirmed',
+}
+
+
 def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=None, timeout=60,
            authorize=None):
     result = {'stage': 'input', 'restored': False, 'registered': False,
@@ -160,6 +262,10 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
             state = codex_archive.sweep_store()
             before = (codex_archive.preview_snapshot(state, include_rollouts=True)
                       if state.exists() else None)
+            if (before is None or sid not in before.rows) and claude_transcript(sid):
+                reopen_claude(result, request, lambda: deadline - time.monotonic(),
+                              sid, name, project, cwd, title, authorize)
+                return result
             require_codex(before, sid)
             original = before.rows[sid]
             descendants = before.descendants(sid)
@@ -230,7 +336,8 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
         result['error'] = error.summary
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError,
             RuntimeError, KeyboardInterrupt):
-        result['error'] = {
+        claude = result.get('transport') == 'claude-peer' and result['stage'] in CLAUDE_ERRORS
+        result['error'] = CLAUDE_ERRORS[result['stage']] if claude else {
             'input': 'Invalid reopen arguments',
             'session': 'The saved session or project retro could not be verified',
             'routes': 'The broker routes could not be verified',

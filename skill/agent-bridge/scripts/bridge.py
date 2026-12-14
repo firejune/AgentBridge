@@ -1149,7 +1149,7 @@ def add_session_commands(sub):
     p.add_argument('--register', metavar='NAME', help='Codex: bind a verified new thread to an unused project/name')
     p.add_argument('--project', help='Project for --register')
     p.add_argument('--new', action='store_true', help='Codex: explicitly create despite a saved title/cwd match')
-    p = sub.add_parser('reopen', help='Restore an archived Codex thread and report Desktop reload guidance')
+    p = sub.add_parser('reopen', help='Restore an archived Codex thread or Claude Desktop session')
     p.add_argument('name')
     p.add_argument('--project', required=True)
     p.add_argument('--session', help='Exact UUID (defaults to the project retro session)')

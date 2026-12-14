@@ -1481,7 +1481,7 @@ class State:
             project = identifier(args['project'])
             sessions = {str(uuid.UUID(sid)) for sid in args['sessions']}
             return [route for route in self.endpoints.values() if route['project'] == project
-                    or (route['transport'] == 'codex' and route['session'] in sessions)]
+                    or (route['transport'] in ('codex', 'claude-peer') and route['session'] in sessions)]
         if op in ('unregister', 'unregister-if-current', 'unregister-archived'):
             return self.unregister_route(args)
         if op == 'channel-bind':

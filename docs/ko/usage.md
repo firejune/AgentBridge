@@ -430,7 +430,15 @@ python3 "$bridge_cli" reopen codex-worker --project my-app --session CODEX_UUID
 
 기본 로컬 Desktop 저장소와 서명된 번들 Codex CLI가 필요하다. `--session`을 생략하면 프로젝트 회고 원장에서 러너의 세션을 찾고 서로 다른 UUID가 있으면 거부한다. 브로커가 별도 상태 디렉터리를 사용하면 `--state-dir`로 지정한다. 저장된 작업 디렉터리가 사라졌다면 기존 절대 경로를 `--cwd`로 지정한다. 디렉터리 변경에는 네이티브 `thread/resume`을 쓴다. `--title`의 기본값은 저장된 제목이다. `--timeout`은 기본 60초이며 최대 180초다.
 
-사용 중인 이름이나 해당 스레드 또는 하위 스레드에 연결된 라우트는 복원 전에 거부한다. `codex unarchive`를 한 번 실행하고 보관 비트와 `sessions/` 아래의 정확한 rollout을 확인한다. 보관 비트가 바뀐 하위 스레드는 `restored_descendants`에 표시하고 기존 큐 작업 디렉터리 검사로 저장된 cwd를 확인한다. CLI 복원 직후에는 스레드가 실행 중인 Desktop 사이드바에 보이지 않을 수 있고, 마지막 턴이 중단됐으면 큐가 일시 정지될 수 있다. 저장 복원이 확인되면 `stage: desktop_resume_required`, `restored: true`, `registered: false`와 종료 코드 1을 반환한다. 정확한 복원 스레드가 안 보이면 Desktop을 다시 불러온다. 출력된 등록 명령을 실행한다. 첫 메시지가 “Queue paused because the turn was interrupted” 배너 아래에 계속 대기하면 해당 스레드에서 Resume을 한 번 누른다. 복원이 불확실하면 `readback`으로 상태를 확인한다. Claude와 Antigravity는 각각 #345와 #344에서 다룬다.
+사용 중인 이름이나 해당 스레드 또는 하위 스레드에 연결된 라우트는 복원 전에 거부한다. `codex unarchive`를 한 번 실행하고 보관 비트와 `sessions/` 아래의 정확한 rollout을 확인한다. 보관 비트가 바뀐 하위 스레드는 `restored_descendants`에 표시하고 기존 큐 작업 디렉터리 검사로 저장된 cwd를 확인한다. CLI 복원 직후에는 스레드가 실행 중인 Desktop 사이드바에 보이지 않을 수 있고, 마지막 턴이 중단됐으면 큐가 일시 정지될 수 있다. 저장 복원이 확인되면 `stage: desktop_resume_required`, `restored: true`, `registered: false`와 종료 코드 1을 반환한다. 정확한 복원 스레드가 안 보이면 Desktop을 다시 불러온다. 출력된 등록 명령을 실행한다. 첫 메시지가 “Queue paused because the turn was interrupted” 배너 아래에 계속 대기하면 해당 스레드에서 Resume을 한 번 누른다. 복원이 불확실하면 `readback`으로 상태를 확인한다. Antigravity는 #344에서 다룬다. Claude Desktop 세션은 아래에서 다룬다.
+
+### Claude Desktop 세션 다시 열기
+
+```sh
+python3 "$bridge_cli" reopen claude-worker --project my-app --session CLAUDE_UUID
+```
+
+Claude Desktop에서 보관한 세션은 앱 자체의 재개 링크 `claude://resume?session=UUID`로 복원한다. Desktop이 이미 가진 세션의 보관을 풀고 그 변경을 직접 저장한다. 외부에서 `isArchived=false`를 쓰면 앱의 다음 저장이 덮어쓴다. 실행 중인 세션, Claude Desktop 메타데이터가 없는 세션, 예약 작업 세션, 사용 중인 이름, 어느 프로젝트에서든 그 세션에 연결된 라우트는 거부한다. Claude Desktop은 세션의 작업 디렉터리를 옮길 수 없으므로 저장된 작업 디렉터리가 없거나 `--cwd`가 다르면 거부한다. 링크는 한 번만 연다. 그다음 `isArchived=false`가 나타나고 안정화 구간 동안 유지되는지 확인한다. 보관 상태가 계속되거나 다시 보관되면 `uncertain: true`와 종료 코드 1을 반환하고 다시 시도하지 않는다. `--title`은 복원 뒤 트랜스크립트 제목을 덮어쓴다. 복원이 확인되면 `stage: restored`, `registered: false`와 종료 코드 0을 반환한다. 출력된 `recovery` 명령으로 라우트를 등록한다. 첫 메시지가 세션을 깨운다.
 
 ### Codex 일괄 보관
 
