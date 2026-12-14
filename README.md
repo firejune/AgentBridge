@@ -151,6 +151,8 @@ python3 "$bridge_cli" close --archive --session AGY_UUID --provider agy
 python3 "$bridge_cli" wake claude-tower --project my-app [--timeout 30]
 ```
 
+Restore an archived Codex thread with `reopen NAME --project P [--session UUID] [--cwd DIR] [--title TITLE]`. With no UUID, the project retro ledger must identify exactly one session for the runner. The command reuses the saved title and workspace by default and binds an unused route only after native restore and the existing-route queue workspace check. [Codex reopen](skill/agent-bridge/references/usage.md#reopening-a-codex-session)
+
 After archive is confirmed, the broker removes eligible retained correspondence for the exact session, including aliases, and expires inbox snapshots affected by removal. Provider transcripts remain available. Ordinary close preserves correspondence. Direct archive with `--keep-route` still cleans correspondence. Confirmed archive and the requested route operation succeed when only uncertain correspondence remains, and the broker keeps those records and their idempotency keys.
 
 Queued Codex self-archive defaults to 120 seconds for the broker reservation, queue checks, submission, and archive verification. Other close paths, including `--finish`, default to 10 seconds. An explicit `--timeout` overrides the default. If the close reports that the deadline expired before queue submission, retry with `--timeout 120`. No queue entry was submitted.

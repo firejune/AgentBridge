@@ -1,4 +1,4 @@
-"""Stop real Codex Desktop wake and queue launches in unittest processes."""
+"""Stop real Codex Desktop wake, queue, and restore launches in unittest processes."""
 
 import os
 import sys
@@ -14,6 +14,8 @@ def block_live_codex(event, payload):
         raise AssertionError('Test must mock the Codex Desktop wake opener')
     if command == 'codex' and args[1:2] == ('queue',):
         raise AssertionError('Test must mock the Codex Desktop queue runner')
+    if command == 'codex' and args[1:2] == ('unarchive',):
+        raise AssertionError('Test must mock the Codex Desktop unarchive runner')
 
 
 sys.addaudithook(block_live_codex)

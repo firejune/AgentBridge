@@ -149,6 +149,8 @@ python3 "$bridge_cli" wake claude-tower --project my-app [--timeout 30]
 
 Codex 자기 보관의 큐 경로에서는 브로커 예약, 큐 검사, 제출, 보관 확인에 기본 120초를 사용한다. `--finish`를 포함한 다른 종료 경로의 기본값은 10초다. `--timeout`을 지정하면 해당 값을 사용한다. 큐 제출 전에 기한이 만료됐다는 결과가 나오면, 제출된 큐 항목이 없으므로 `--timeout 120`으로 다시 실행할 수 있다.
 
+`reopen NAME --project P [--session UUID] [--cwd DIR] [--title TITLE]`로 보관된 Codex 스레드를 복원한다. UUID를 생략하면 프로젝트 회고 원장에서 해당 러너의 세션이 하나로 확인되어야 한다. 기본값은 저장된 작업 디렉터리와 제목이다. 네이티브 복원과 기존 라우트의 큐 작업 디렉터리 검사를 통과한 뒤 빈 이름으로 라우트를 등록한다. [Codex 세션 다시 열기](usage.md#codex-세션-다시-열기)
+
 기본적으로 Codex 직접 종료(`close --archive`)는 그 스레드에 고정된 자기 보관 항목 하나를 큐에 넣는다. 스레드가 Desktop의 네이티브 도구로 스스로를 보관하고, 사이드바에서도 재시작 없이 사라진다. 라우트는 Agent Bridge가 보관 비트와 `archived_sessions` 아래의 rollout을 다시 읽어 확인한 뒤에만 지운다. Agent Bridge는 Codex 상태를 읽기만 하고 절대 쓰지 않는다. 결과의 `archive_path`가 무슨 일이 있었는지 알려 준다.
 
 - `self_archive`: 보관과 확인이 끝났고 라우트를 지웠다.

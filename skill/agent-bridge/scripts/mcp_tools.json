@@ -80,6 +80,7 @@
                     "bridge_sessions_list",
                     "bridge_models_list",
                     "bridge_session_create",
+                    "bridge_session_reopen",
                     "bridge_message_send",
                     "bridge_operation_get",
                     "bridge_inbox_list",
@@ -89,7 +90,7 @@
                   ]
                 },
                 "minItems": 1,
-                "maxItems": 10,
+                "maxItems": 11,
                 "uniqueItems": true,
                 "contains": {
                   "const": "bridge_status"
@@ -450,6 +451,7 @@
                         "contains": {
                           "enum": [
                             "bridge_session_create",
+                            "bridge_session_reopen",
                             "bridge_message_send"
                           ]
                         }

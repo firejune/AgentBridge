@@ -1076,7 +1076,7 @@ class PhaseTest(unittest.TestCase):
     def test_mcp_opt_in_and_stdio(self):
         req={'jsonrpc':'2.0','id':1,'method':'tools/list'}
         self.assertEqual(len(mcp_server.handle(req,'/missing')['result']['tools']),1)
-        self.assertEqual(len(mcp_server.handle(req,'/missing',self.engine)['result']['tools']),6)
+        self.assertEqual(len(mcp_server.handle(req,'/missing',self.engine)['result']['tools']),7)
         call={'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'bridge_session_create','arguments':{'workspace_alias':'test','idempotency_key':'stdio_create_001'}}}
         output=io.StringIO();mcp_server.serve_stdio('/missing',io.StringIO(json.dumps(call)+'\n'),output,self.engine)
         result=json.loads(output.getvalue())['result']
