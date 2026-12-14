@@ -45,6 +45,10 @@ class CreationError(ValueError):
             self.result['session']['id'] = session
 
 
+class PermissionSnapshotUnavailable(CreationError):
+    """The exact Desktop owner's permission snapshot could not be read."""
+
+
 def adoption_url(sid):
     return 'codex://threads/' + str(uuid.UUID(sid))
 
@@ -186,7 +190,8 @@ def permission_settings(client, sid, owner):
     try:
         state = client.snapshot(sid, owner)
     except codex_live.DeliveryError:
-        raise CreationError('Exact Codex Desktop owner permission snapshot unavailable or unsupported') from None
+        raise PermissionSnapshotUnavailable(
+            'Exact Codex Desktop owner permission snapshot unavailable or unsupported') from None
     values = state.get('latestThreadSettings')
     if not isinstance(values, dict):
         raise CreationError('Exact Codex Desktop owner returned no next-turn permission settings')
@@ -211,7 +216,7 @@ def settled_permissions(client, sid, owner, values, deadline, poll):
         attempts += 1
         try:
             values = permission_settings(client, sid, owner)
-        except (codex_live.DeliveryError, OSError):
+        except (PermissionSnapshotUnavailable, OSError):
             # Retain the last observed mismatch without replaying the update.
             break
         finally:

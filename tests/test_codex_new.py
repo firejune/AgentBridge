@@ -1099,8 +1099,11 @@ class NewCodexTests(unittest.TestCase):
         workspace = dict(full_permissions(), sandboxPolicy={'type': 'workspaceWrite'})
         latest = dict(full_permissions(), sandboxPolicy={'type': 'readOnly'})
         with ModelDesktop() as desktop, \
-                patch.object(codex_new, 'permission_settings', side_effect=[
-                    {}, workspace, latest, codex_live.DeliveryError('private timeout detail')]), \
+                patch.object(codex_live.Client, 'snapshot', side_effect=[
+                    {'latestThreadSettings': {}},
+                    {'latestThreadSettings': workspace},
+                    {'latestThreadSettings': latest},
+                    codex_live.ResponseTimeout('private timeout detail')]), \
                 self.assertRaises(codex_new.CreationError) as caught:
             self.open(desktop, timeout=1)
         error = caught.exception
