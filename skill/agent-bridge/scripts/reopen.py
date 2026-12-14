@@ -1,4 +1,4 @@
-"""Restore one exact Codex thread through the native CLI, then bind its route."""
+"""Restore one exact Codex thread and verify its saved state."""
 from contextlib import contextmanager
 import fcntl
 import math
@@ -71,8 +71,10 @@ def preflight_routes(routes, project, name, sid, descendants):
     if (holder is not None and 'closing' in holder) or any('closing' in row for row in aliases):
         raise Refusal(broker.CLOSING_ROUTE_ERROR)
     if holder is not None:
-        return {key: holder.get(key) for key in ('transport', 'session', 'cwd')}, aliases
-    return None, aliases
+        return {key: holder.get(key) for key in ('transport', 'session', 'cwd')}
+    if aliases:
+        raise Refusal('A registered route already binds this Codex thread or one of its descendants')
+    return None
 
 
 @contextmanager
@@ -167,14 +169,12 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
             routes = request({'op': 'reopen-routes', 'project': project, 'sessions': sorted(descendants | {sid})})
             # Route occupation wins over missing/invalid workspace.
             saved = Path(original['cwd']).resolve()
-            conflict, aliases = preflight_routes(routes, project, name, sid, descendants)
+            conflict = preflight_routes(routes, project, name, sid, descendants)
             if conflict is not None:
                 result['route_conflict'] = conflict
                 raise Refusal(broker.REGISTER_CONFLICT_ERROR)
             result['stage'] = 'workspace'
             folder = workspace(original['cwd'] if cwd is None else cwd, inherited=cwd is None)
-            if folder != saved and any(row['session'] == sid for row in aliases):
-                raise Refusal('Changing cwd would invalidate another registered route for this thread')
             if authorize:
                 authorize(original, folder, [before.rows[descendant] for descendant in descendants])
             if not original['archived']:
@@ -215,20 +215,13 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
             _, archived = codex_queue.check_saved_route(route, state)
             if archived:
                 raise Refusal('Codex archived the thread again before registration')
-            result['stage'] = 'registration'
-            remaining()
-            try:
-                registered = request({'op': 'register', 'require_unused': True, **route})
-                if any(registered.get(key) != value for key, value in route.items()):
-                    raise broker.BrokerResponseError('Unexpected register result')
-            except (ValueError, OSError, TypeError, AttributeError, KeyboardInterrupt) as error:
-                if isinstance(error, broker.BrokerConnectError):
-                    raise Refusal('Broker unavailable before registration') from None
-                if str(error) in (broker.REGISTER_CONFLICT_ERROR, broker.CLOSING_ROUTE_ERROR):
-                    raise Refusal(str(error)) from None
-                result['uncertain'] = True
-                raise Refusal('Registration could not be confirmed. Inspect routes before binding') from None
-            result.update(stage='complete', registered=True, cwd=str(folder), title=name_readback)
+            # The CLI restored the files. A saved-workspace check cannot tell
+            # whether the running Desktop has loaded the restored thread (#347).
+            recovery = shlex.join(['register', name, '--project', project, '--transport',
+                                   'codex', '--session', sid, '--discover'])
+            result.update(stage='desktop_reload_required', cwd=str(folder), title=name_readback,
+                          recovery=recovery, error='Reload Codex Desktop and verify the exact restored '
+                          'thread is visible before running recovery')
     except Refusal as error:
         result['error'] = str(error)
     except codex_queue.QueueUnavailable as error:
@@ -246,7 +239,4 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
             'settings': 'Codex workspace or title update could not be confirmed',
             'delivery_check': 'The restored Codex route did not pass the delivery workspace check',
         }.get(result['stage'], 'Reopen could not be confirmed')
-    if result['restored'] and result['stage'] == 'registration':
-        result['recovery'] = shlex.join(['register', name, '--project', project, '--transport',
-                                        'codex', '--session', sid, '--discover'])
     return result

@@ -1279,22 +1279,21 @@ class Engine:
         except Fault as error:
             self.fail(op, error.payload['code'], unknown=False, message=error.payload['message'])
             return
-        if not result['registered']:
+        if result['stage'] == 'desktop_reload_required':
+            message = ('Codex saved state was restored. Ask the local operator to reload Desktop, '
+                       'verify the exact thread is visible, and register the route.')
+        elif result['uncertain']:
+            message = result['error'] + ' Ask the local operator to inspect the native archive status before retrying.'
+        else:
             message = result['error']
-            if result['restored']:
-                message += ' Codex was restored. Ask the local operator to verify and register the route.'
-            elif result['uncertain']:
-                message += ' Ask the local operator to inspect the native archive status before retrying.'
-            self.fail(op, 'BACKEND_UNAVAILABLE', unknown=result['uncertain'], message=message)
-            return
-        self.registered(op, session, result_type='session_reopened')
+        self.fail(op, 'BACKEND_UNAVAILABLE', unknown=result['uncertain'], message=message)
 
-    def registered(self, op, session, *, result_type='session_created'):
+    def registered(self, op, session):
         with self.transaction():
             session['registered'] = True
             self.db.execute('UPDATE owned_sessions SET doc=? WHERE id=?',(json.dumps(session),session['id']))
             op.update(stage='registered',status='succeeded',failure=None,
-                      result={'type':result_type,'agent_session_id':session['id']})
+                      result={'type':'session_created','agent_session_id':session['id']})
             self.save(op)
 
     def recover_registration(self, oid):
