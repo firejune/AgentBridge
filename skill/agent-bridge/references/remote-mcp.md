@@ -139,7 +139,7 @@ records are never aged out. Detail expiry cannot recycle a key.
 
 `bridge_session_reopen` uses the existing `bridge:session:create` scope. Pass the opaque `agent_session_id` of an archived dedicated Codex session owned by this connection and an `idempotency_key`. An optional `title` replaces the saved title and `timeout` sets the number of seconds (1–180, default 60). The operation only restores within the session's approved workspace and reuses the existing reply route. The local CLI accepts a workspace override. The remote tool inherits the saved workspace under the existing grant.
 
-Poll `bridge_operation_get` for `kind: session_reopen`. A verified saved restore reports `BACKEND_UNAVAILABLE` with Desktop reload guidance and leaves registration to the local operator. Repeating the same key returns the existing operation. After an unknown outcome, ask the local operator to inspect the native archive and route status. Provider UUIDs and local paths stay local.
+Poll `bridge_operation_get` for `kind: session_reopen`. A verified saved restore reports `BACKEND_UNAVAILABLE` and leaves registration to the local operator. Reload Desktop if the exact restored thread is missing, press Resume in its queue panel if paused, then register the route. Repeating the same key returns the existing operation. After an unknown outcome, ask the local operator to inspect the native archive and route status. Provider UUIDs and local paths stay local.
 
 ## Session model selection
 

@@ -151,7 +151,7 @@ python3 "$bridge_cli" close --archive --session AGY_UUID --provider agy
 python3 "$bridge_cli" wake claude-tower --project my-app [--timeout 30]
 ```
 
-Restore an archived Codex thread with `reopen NAME --project P [--session UUID] [--cwd DIR] [--title TITLE]`. With no UUID, the project retro ledger must identify exactly one session for the runner. The command reuses the saved title and workspace by default. A verified CLI restore reports `desktop_reload_required` and leaves the route unregistered until the operator verifies the restored thread in Desktop. [Codex reopen](skill/agent-bridge/references/usage.md#reopening-a-codex-session)
+Restore an archived Codex thread with `reopen NAME --project P [--session UUID] [--cwd DIR] [--title TITLE]`. With no UUID, the project retro ledger must identify exactly one session for the runner. The command reuses the saved title and workspace by default. A verified CLI restore reports `desktop_resume_required` and leaves the route unregistered. Reload Desktop if the thread is missing, press Resume in its queue panel if paused, then run the printed registration command. [Codex reopen](skill/agent-bridge/references/usage.md#reopening-a-codex-session)
 
 After archive is confirmed, the broker removes eligible retained correspondence for the exact session, including aliases, and expires inbox snapshots affected by removal. Provider transcripts remain available. Ordinary close preserves correspondence. Direct archive with `--keep-route` still cleans correspondence. Confirmed archive and the requested route operation succeed when only uncertain correspondence remains, and the broker keeps those records and their idempotency keys.
 

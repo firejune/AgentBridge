@@ -58,6 +58,17 @@ class ReopenTests(unittest.TestCase):
         finally:
             db.close()
 
+    def append_turn_events(self, *event_types):
+        path, = self.execute('SELECT rollout_path FROM threads WHERE id=?', (self.sid,))[0]
+        with Path(path).open('a') as rollout:
+            for kind, reason in event_types:
+                if kind == 'task_started':
+                    turn = str(uuid.uuid4())
+                payload = {'type': kind, 'turn_id': turn}
+                if reason is not None:
+                    payload['reason'] = reason
+                rollout.write(json.dumps({'type': 'event_msg', 'payload': payload}) + '\n')
+
     def add(self, cwd=None, parent=None, archived=True):
         sid = str(uuid.uuid4())
         path = (self.archived if archived else self.active) / f'rollout-2026-01-01T00-00-00-{sid}.jsonl'
@@ -111,7 +122,7 @@ class ReopenTests(unittest.TestCase):
         control = self.add()
         status, result = self.run_reopen(explicit=False)
         self.assertEqual(status, 1, result)
-        self.assertEqual(result['stage'], 'desktop_reload_required')
+        self.assertEqual(result['stage'], 'desktop_resume_required')
         self.assertTrue(result['restored'])
         self.assertFalse(result['registered'])
         self.assertEqual(result['restored_descendants'], sorted([child, grandchild]))
@@ -133,7 +144,21 @@ class ReopenTests(unittest.TestCase):
         self.assertIn(self.sid, result['error'])
         self.assertIn(other, result['error'])
         self.unarchive.assert_not_called()
-        self.assertEqual(self.run_reopen()[1]['stage'], 'desktop_reload_required')
+        self.assertEqual(self.run_reopen()[1]['stage'], 'desktop_resume_required')
+
+    def test_last_interrupted_turn_identifies_paused_queue_without_registering(self):
+        self.append_turn_events(('task_started', None), ('turn_aborted', 'interrupted'))
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1, result)
+        self.assertEqual(result['stage'], 'desktop_resume_required')
+        self.assertTrue(result['restored'])
+        self.assertFalse(result['registered'])
+        guidance = result['error'].lower()
+        self.assertLess(guidance.index('reload'), guidance.index('press resume'))
+        self.assertLess(guidance.index('press resume'), guidance.index('run recovery'))
+        self.assertIn('--discover', result['recovery'])
+        self.assertEqual(self.routes(), [])
+        self.unarchive.assert_called_once()
 
     def test_occupied_route_precedes_invalid_workspace(self):
         self.broker.call('register', project='demo', name='worker', transport='realtime', cwd=str(self.cwd))
@@ -159,7 +184,7 @@ class ReopenTests(unittest.TestCase):
         self.unarchive.assert_not_called()
         status, result = self.run_reopen('--cwd', str(self.cwd), '--title', 'Changed title')
         self.assertEqual(status, 1, result)
-        self.assertEqual(result['stage'], 'desktop_reload_required')
+        self.assertEqual(result['stage'], 'desktop_resume_required')
         self.native.assert_called_once()
         self.assertEqual(self.native.call_args.args[1:5], (self.sid, self.cwd, True, 'Changed title'))
         self.assertEqual(result['title'], 'Changed title')
@@ -239,7 +264,8 @@ class ReopenTests(unittest.TestCase):
             self.assertIn('#344', self.run_reopen()[1]['error'])
         self.unarchive.assert_not_called()
 
-    def test_mcp_reports_reload_for_exact_owned_session_and_hides_native_ids(self):
+    def test_mcp_reports_queue_pause_for_exact_owned_session_and_hides_native_ids(self):
+        self.append_turn_events(('task_started', None), ('turn_aborted', 'interrupted'))
         config = {'principal': 'owner', 'tunnel_id': 'test-tunnel', 'writes_enabled': True,
                   'scopes': list(set(mcp_phase1.SCOPES.values())), 'state_dir': str(self.root / 'mcp'),
                   'workspaces': {'demo': {'root': str(self.root), 'cwd': str(self.cwd),
@@ -272,7 +298,7 @@ class ReopenTests(unittest.TestCase):
         self.assertEqual(outcome['data']['status'], 'failed', outcome)
         self.assertIsNone(outcome['data']['result'])
         self.assertEqual(outcome['data']['failure']['code'], 'BACKEND_UNAVAILABLE')
-        self.assertIn('reload Desktop', outcome['data']['failure']['message'])
+        self.assertIn('press Resume', outcome['data']['failure']['message'])
         self.assertNotIn(self.sid, json.dumps(outcome))
         self.assertTrue(engine.call('bridge_session_reopen', args)['data']['replayed'])
         self.assertEqual(engine.call('bridge_session_reopen', {**args, 'title': 'Other'})['error']['code'],

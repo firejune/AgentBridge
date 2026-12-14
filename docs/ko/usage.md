@@ -430,7 +430,7 @@ python3 "$bridge_cli" reopen codex-worker --project my-app --session CODEX_UUID
 
 기본 로컬 Desktop 저장소와 서명된 번들 Codex CLI가 필요하다. `--session`을 생략하면 프로젝트 회고 원장에서 러너의 세션을 찾고 서로 다른 UUID가 있으면 거부한다. 브로커가 별도 상태 디렉터리를 사용하면 `--state-dir`로 지정한다. 저장된 작업 디렉터리가 사라졌다면 기존 절대 경로를 `--cwd`로 지정한다. 디렉터리 변경에는 네이티브 `thread/resume`을 쓴다. `--title`의 기본값은 저장된 제목이다. `--timeout`은 기본 60초이며 최대 180초다.
 
-사용 중인 이름이나 해당 스레드 또는 하위 스레드에 연결된 라우트는 복원 전에 거부한다. `codex unarchive`를 한 번 실행하고 보관 비트와 `sessions/` 아래의 정확한 rollout을 확인한다. 보관 비트가 바뀐 하위 스레드는 `restored_descendants`에 표시하고 기존 큐 작업 디렉터리 검사로 저장된 cwd를 확인한다. 실행 중인 Desktop에는 이전 보관 상태가 남을 수 있다. 저장 복원이 확인되면 `stage: desktop_reload_required`, `restored: true`, `registered: false`와 종료 코드 1을 반환한다. Desktop을 다시 불러와 정확한 스레드가 보이면 `recovery`를 실행한다. 복원이 불확실하면 `readback`으로 상태를 확인한다. Claude와 Antigravity는 각각 #345와 #344에서 다룬다.
+사용 중인 이름이나 해당 스레드 또는 하위 스레드에 연결된 라우트는 복원 전에 거부한다. `codex unarchive`를 한 번 실행하고 보관 비트와 `sessions/` 아래의 정확한 rollout을 확인한다. 보관 비트가 바뀐 하위 스레드는 `restored_descendants`에 표시하고 기존 큐 작업 디렉터리 검사로 저장된 cwd를 확인한다. CLI 복원 직후에는 스레드가 실행 중인 Desktop 사이드바에 보이지 않을 수 있고, 마지막 턴이 중단됐으면 큐가 일시 정지될 수 있다. 저장 복원이 확인되면 `stage: desktop_resume_required`, `restored: true`, `registered: false`와 종료 코드 1을 반환한다. 정확한 스레드가 안 보이면 Desktop을 다시 불러온다. 해당 스레드의 큐가 일시 정지됐으면 Resume을 누른 다음 `recovery`를 실행한다. 복원이 불확실하면 `readback`으로 상태를 확인한다. Claude와 Antigravity는 각각 #345와 #344에서 다룬다.
 
 ### Codex 일괄 보관
 

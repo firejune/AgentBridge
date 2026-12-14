@@ -1279,9 +1279,10 @@ class Engine:
         except Fault as error:
             self.fail(op, error.payload['code'], unknown=False, message=error.payload['message'])
             return
-        if result['stage'] == 'desktop_reload_required':
-            message = ('Codex saved state was restored. Ask the local operator to reload Desktop, '
-                       'verify the exact thread is visible, and register the route.')
+        if result['stage'] == 'desktop_resume_required':
+            message = ('Codex saved state was restored. Ask the local operator to reload Desktop '
+                       'if the exact restored thread is not visible, press Resume in that thread’s '
+                       'queue panel if it is paused, then register the route.')
         elif result['uncertain']:
             message = result['error'] + ' Ask the local operator to inspect the native archive status before retrying.'
         else:
