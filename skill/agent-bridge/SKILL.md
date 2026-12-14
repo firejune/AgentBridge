@@ -326,6 +326,10 @@ and the [ccusage replay reader](https://github.com/ccusage/ccusage/blob/main/rus
 Codex `open` / `register --new` does not register a route when permission verification fails. A one-line stderr summary reports success or failure, the stage, and the observed `approvalPolicy` and sandbox type.
 
 
+### Reopening an archived Codex session (#343)
+
+Run `reopen NAME --project P --session UUID` on the local bridge. Omit the session only when the runner's project retro rows identify one UUID. The saved cwd and title are inherited unless overridden. Use an existing absolute `--cwd` if the old worktree is gone. An occupied or closing route is refused. The bundled Codex CLI restores the thread, then Bridge verifies the active rollout and the existing-route queue workspace binding before registration. Follow `readback` after an uncertain unarchive and `recovery` if the thread was restored but registration failed. Claude and Antigravity reopen are tracked in #345 and #344.
+
 ### Project retrospectives and closing (#139)
 
 `close NAME --project P` requires `--retro-file FILE` or `--no-retro "reason"`.

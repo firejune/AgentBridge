@@ -304,6 +304,10 @@ fork·subagent는 `subagent_history_start_ordinal` 경계 또는 부모 snapshot
 Codex `open` / `register --new`는 권한 확인에 실패하면 라우트를 등록하지 않는다. 성공·실패 단계와 확인된 `approvalPolicy`, 샌드박스 유형을 stderr 한 줄에 출력한다.
 
 
+### 보관된 Codex 세션 다시 열기 (#343)
+
+로컬 브릿지에서 `reopen NAME --project P --session UUID`를 실행한다. 프로젝트 회고 원장의 러너 세션이 하나로 확인될 때 UUID를 생략할 수 있다. 기본값은 저장된 작업 디렉터리와 제목이다. 예전 워크트리가 사라졌다면 기존 절대 경로를 `--cwd`로 지정한다. 등록되었거나 종료 중인 라우트는 거부한다. 번들 CLI로 복원한 뒤 활성 rollout과 기존 라우트의 큐 작업 디렉터리 검사를 확인하고 등록한다. 복원 결과가 불확실하면 `readback`을, 복원 후 등록이 실패하면 `recovery`를 확인한다. Claude와 Antigravity는 각각 #345와 #344에서 다룬다.
+
 ### 프로젝트 회고와 종료 (#139)
 
 `close NAME --project P`에는 `--retro-file FILE` 또는 `--no-retro "사유"`가

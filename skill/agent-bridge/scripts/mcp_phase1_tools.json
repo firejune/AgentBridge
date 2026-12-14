@@ -80,6 +80,7 @@
                     "bridge_sessions_list",
                     "bridge_models_list",
                     "bridge_session_create",
+                    "bridge_session_reopen",
                     "bridge_message_send",
                     "bridge_operation_get",
                     "bridge_inbox_list",
@@ -89,7 +90,7 @@
                   ]
                 },
                 "minItems": 1,
-                "maxItems": 10,
+                "maxItems": 11,
                 "uniqueItems": true,
                 "contains": {
                   "const": "bridge_status"
@@ -450,6 +451,7 @@
                         "contains": {
                           "enum": [
                             "bridge_session_create",
+                            "bridge_session_reopen",
                             "bridge_message_send"
                           ]
                         }
@@ -1248,6 +1250,177 @@
       }
     },
     {
+      "name": "bridge_session_reopen",
+      "description": "Asynchronously restore and rebind an archived, dedicated Codex session already owned by this connection in its authorized workspace. Poll bridge_operation_get with the returned operation ID. Omit title to keep it. Never replay a native restore after an unknown outcome.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "agent_session_id": {
+            "type": "string",
+            "pattern": "^as_[A-Za-z0-9_-]{16,128}$",
+            "not": {
+              "pattern": "[^A-Za-z0-9_-]"
+            }
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "^[\\s\\S]*\\S[\\s\\S]*$"
+          },
+          "timeout": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 180
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]{16,128}$",
+            "description": "Required durable idempotency key. Bind to authenticated caller, tool, and canonical request encoding that preserves exact message bytes. Same key with changed arguments conflicts; a replay does not dispatch again.",
+            "not": {
+              "pattern": "[^A-Za-z0-9_-]"
+            }
+          }
+        },
+        "required": [
+          "agent_session_id",
+          "idempotency_key"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "operation_id": {
+                "type": "string",
+                "pattern": "^op_[A-Za-z0-9_-]{16,128}$",
+                "not": {
+                  "pattern": "[^A-Za-z0-9_-]"
+                }
+              },
+              "kind": {
+                "type": "string",
+                "const": "session_reopen"
+              },
+              "accepted_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "replayed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "operation_id",
+              "kind",
+              "accepted_at",
+              "replayed"
+            ],
+            "additionalProperties": false
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "INVALID_ARGUMENT",
+                  "PHASE_DISABLED",
+                  "NOT_AUTHORIZED",
+                  "NOT_FOUND",
+                  "WORKSPACE_NOT_ALLOWED",
+                  "IDEMPOTENCY_CONFLICT",
+                  "IDEMPOTENCY_EXPIRED",
+                  "SESSION_BUSY",
+                  "CAPACITY_EXCEEDED",
+                  "BACKEND_UNAVAILABLE",
+                  "UNSUPPORTED_MODEL_SELECTION",
+                  "MODEL_UNAVAILABLE",
+                  "BACKEND_PROTOCOL_ERROR",
+                  "DELIVERY_UNKNOWN",
+                  "OPERATION_EXPIRED",
+                  "INTERNAL_ERROR"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "operation_id": {
+                "type": "string",
+                "pattern": "^op_[A-Za-z0-9_-]{16,128}$",
+                "not": {
+                  "pattern": "[^A-Za-z0-9_-]"
+                }
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [],
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            },
+            "required": [
+              "ok",
+              "data"
+            ],
+            "not": {
+              "required": [
+                "error"
+              ]
+            }
+          },
+          {
+            "properties": {
+              "ok": {
+                "const": false
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ],
+            "not": {
+              "required": [
+                "data"
+              ]
+            }
+          }
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "bridge_message_send",
       "description": "Asynchronously accept an exact message for a caller-authorized adapter session (owned, pinned, or approved workspace live Claude, Antigravity, or Codex session). Preserve message code points and UTF-8 bytes exactly: no trimming or normalization. maxLength is a character precheck; runtime MUST reject UTF-8 encoded length above 32768 bytes before durable acceptance. Independently keyed messages may queue for the same exact authorized session while it works or awaits replies. A single worker scans durable acceptance order and preserves submission order within each exact UUID and transport without waiting for earlier replies; other unblocked destinations may proceed while one destination is quarantined. Session state busy is informational. SESSION_BUSY quarantines only unresolved ambiguous writes to the same UUID and transport, not unknown results after confirmed submission. Preserve the global 64 active/unknown operation limit. Durable key and dispatch intent must precede side effects; uncertainty becomes unknown, never automatic replay. Downstream agent may change files or contact external services. No cwd/model/shell arguments. Absent in Phase 0; explicit post-verification write enablement is required.",
       "inputSchema": {
@@ -1479,6 +1652,7 @@
                 "type": "string",
                 "enum": [
                   "session_create",
+                  "session_reopen",
                   "message_send"
                 ]
               },
@@ -1560,7 +1734,10 @@
                     "properties": {
                       "type": {
                         "type": "string",
-                        "const": "session_created"
+                        "enum": [
+                          "session_created",
+                          "session_reopened"
+                        ]
                       },
                       "agent_session_id": {
                         "type": "string",
@@ -1834,7 +2011,10 @@
                 "if": {
                   "properties": {
                     "kind": {
-                      "const": "session_create"
+                      "enum": [
+                        "session_create",
+                        "session_reopen"
+                      ]
                     }
                   }
                 },
@@ -1856,7 +2036,10 @@
                           "properties": {
                             "type": {
                               "type": "string",
-                              "const": "session_created"
+                              "enum": [
+                                "session_created",
+                                "session_reopened"
+                              ]
                             },
                             "agent_session_id": {
                               "type": "string",

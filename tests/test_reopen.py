@@ -1,0 +1,315 @@
+"""Reopen uses disposable routing, provider state, and subprocess fixtures."""
+from contextlib import ExitStack, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import unittest
+from unittest.mock import Mock, patch
+import uuid
+
+import bridge
+import broker
+import mcp_phase1
+import mcp_server
+import reopen
+from support import RunningBroker
+
+
+class ReopenTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.broker = self.stack.enter_context(RunningBroker())
+        self.root = Path(self.broker.temp.name).resolve()
+        self.cwd = self.root / 'workspace'
+        self.cwd.mkdir()
+        self.retros = Path(self.broker.state_dir) / 'retros'
+        self.retros.mkdir()
+        self.db = self.root / 'state_5.sqlite'
+        self.archived = self.root / 'archived_sessions'
+        self.archived.mkdir()
+        self.active = self.root / 'sessions'
+        self.active.mkdir()
+        self.patch(reopen.tempfile, 'gettempdir', return_value=str(self.root))
+        self.stack.enter_context(patch.dict(os.environ, {'CODEX_HOME': str(self.root),
+                                                        'CODEX_SQLITE_HOME': str(self.root)}))
+        self.patch(reopen.codex_queue, 'default_stores', return_value=(self.db, self.root / 'queue_1.sqlite'))
+        self.patch(reopen.codex_queue, 'check_cli_signature')
+        self.patch(reopen.codex_preview, 'state_path', return_value=self.db)
+        self.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, '
+                     'updated_at INTEGER, archived INTEGER, archived_at INTEGER, rollout_path TEXT)')
+        self.execute('CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)')
+        self.sid = self.add()
+        self.unarchive = self.patch(reopen.subprocess, 'run', side_effect=self.restore)
+        self.native = self.patch(reopen, 'native_change', side_effect=self.change)
+        self.patch(reopen, 'native_title', side_effect=lambda cli, sid, cwd, title, budget: title or 'Saved title')
+
+    def patch(self, obj, name, **kwargs):
+        return self.stack.enter_context(patch.object(obj, name, **kwargs))
+
+    def execute(self, sql, params=()):
+        db = sqlite3.connect(self.db)
+        try:
+            with db:
+                return db.execute(sql, params).fetchall()
+        finally:
+            db.close()
+
+    def add(self, cwd=None, parent=None, archived=True):
+        sid = str(uuid.uuid4())
+        path = (self.archived if archived else self.active) / f'rollout-2026-01-01T00-00-00-{sid}.jsonl'
+        path.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': sid}}) + '\n')
+        self.execute('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)',
+                     (sid, 'Saved title', str(cwd or self.cwd), 1, int(archived), 2, str(path)))
+        if parent:
+            self.execute('INSERT INTO thread_spawn_edges VALUES (?, ?)', (parent, sid))
+        return sid
+
+    def restore(self, argv, **_):
+        root = argv[-1]
+        self.assertEqual(argv, [str(reopen.codex_queue.CLI), 'unarchive', root])
+        rows = self.execute('WITH RECURSIVE subtree(id) AS (VALUES (?) UNION '
+                            'SELECT child_thread_id FROM thread_spawn_edges JOIN subtree '
+                            'ON parent_thread_id=id) '
+                            'SELECT threads.id, rollout_path FROM threads JOIN subtree '
+                            'ON threads.id=subtree.id WHERE archived=1', (root,))
+        for sid, path in rows:
+            target = self.active / Path(path).name
+            Path(path).rename(target)
+            self.execute('UPDATE threads SET archived=0, rollout_path=? WHERE id=?', (str(target), sid))
+        return subprocess.CompletedProcess(argv, 0)
+
+    def change(self, executable, sid, folder, moved, title, remaining):
+        if moved:
+            self.execute('UPDATE threads SET cwd=? WHERE id=?', (str(folder), sid))
+
+    def ledger(self, *sessions):
+        rows = [{'project': 'demo', 'runner': 'worker', 'session': sid} for sid in sessions]
+        (self.retros / 'demo.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+    def run_reopen(self, *args, explicit=True):
+        argv = ['--socket', self.broker.path, 'reopen', 'worker', '--project', 'demo',
+                '--state-dir', self.broker.state_dir]
+        if explicit:
+            argv.extend(['--session', self.sid])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            status = bridge.main([*argv, *args])
+        return status, json.loads(out.getvalue())
+
+    def routes(self):
+        return self.broker.call('routes', project='demo')
+
+    def test_retro_restores_subtree_and_preserves_title(self):
+        self.ledger(self.sid, None, self.sid)
+        child = self.add(parent=self.sid)
+        grandchild = self.add(parent=child)
+        prior_active = self.add(parent=self.sid, archived=False)
+        control = self.add()
+        status, result = self.run_reopen(explicit=False)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result['restored_descendants'], sorted([child, grandchild]))
+        self.assertEqual(result['title'], 'Saved title')
+        self.native.assert_not_called()
+        self.unarchive.assert_called_once()
+        self.assertEqual(self.routes()[0]['session'], self.sid)
+        self.assertEqual(self.execute('SELECT archived FROM threads WHERE id IN (?, ?) ORDER BY archived',
+                                      (prior_active, control)), [(0,), (1,)])
+
+    def test_ambiguous_retro_requires_selection_and_explicit_wins(self):
+        other = self.add()
+        self.ledger(other, self.sid)
+        status, result = self.run_reopen(explicit=False)
+        self.assertEqual(status, 1)
+        self.assertIn(self.sid, result['error'])
+        self.assertIn(other, result['error'])
+        self.unarchive.assert_not_called()
+        self.assertEqual(self.run_reopen()[0], 0)
+
+    def test_occupied_route_precedes_invalid_workspace(self):
+        self.broker.call('register', project='demo', name='worker', transport='realtime', cwd=str(self.cwd))
+        status, result = self.run_reopen('--cwd', 'relative')
+        self.assertEqual(status, 1)
+        self.assertEqual(result['route_conflict'], {'transport': 'realtime', 'session': None, 'cwd': str(self.cwd)})
+        self.unarchive.assert_not_called()
+
+    def test_closing_alias_refused(self):
+        self.patch(reopen.broker, 'request', return_value=[
+            {'project': 'other', 'name': 'alias', 'session': self.sid, 'transport': 'codex',
+             'closing': 'handoff', 'cwd': str(self.cwd)}])
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertEqual(result['error'], broker.CLOSING_ROUTE_ERROR)
+        self.unarchive.assert_not_called()
+
+    def test_missing_saved_workspace_and_native_override(self):
+        self.execute('UPDATE threads SET cwd=?', (str(self.root / 'missing'),))
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertIn('Saved workspace is missing', result['error'])
+        self.unarchive.assert_not_called()
+        status, result = self.run_reopen('--cwd', str(self.cwd), '--title', 'Changed title')
+        self.assertEqual(status, 0, result)
+        self.native.assert_called_once()
+        self.assertEqual(self.native.call_args.args[1:5], (self.sid, self.cwd, True, 'Changed title'))
+        self.assertEqual(result['title'], 'Changed title')
+        self.assertEqual(self.routes()[0]['cwd'], str(self.cwd))
+
+    def test_queue_workspace_check_rejects_restored_thread_without_registering(self):
+        def restore_with_wrong_cwd(*args, **kwargs):
+            result = self.restore(*args, **kwargs)
+            self.execute('UPDATE threads SET cwd=?', (str(self.root / 'wrong'),))
+            return result
+
+        self.unarchive.side_effect = restore_with_wrong_cwd
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertTrue(result['restored'])
+        self.assertFalse(result['registered'])
+        self.assertEqual(result['stage'], 'delivery_check')
+        self.assertIn('saved workspace differs', result['error'])
+        self.assertNotIn('recovery', result)
+        self.assertEqual(self.routes(), [])
+
+    def test_unarchive_timeout_is_uncertain_and_never_retried(self):
+        self.unarchive.side_effect = subprocess.TimeoutExpired('codex', 1)
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertTrue(result['uncertain'])
+        self.assertFalse(result['restored'])
+        self.assertEqual(result['readback'], f'session-usage --provider codex --id {self.sid} --json')
+        self.assertEqual(self.routes(), [])
+        self.unarchive.assert_called_once()
+
+    def test_thread_archived_again_during_queue_check_is_not_registered(self):
+        self.patch(reopen.codex_queue, 'check_saved_route', return_value=(self.cwd, True))
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertEqual(result['stage'], 'delivery_check')
+        self.assertIn('archived the thread again', result['error'])
+        self.assertEqual(self.routes(), [])
+
+    def test_exit_zero_without_active_rollout_is_not_success(self):
+        # The archive bit alone does not prove that Codex restored the exact rollout.
+        def set_bit_only(argv, **kwargs):
+            self.execute('UPDATE threads SET archived=0')
+            return subprocess.CompletedProcess(argv, 0)
+
+        self.unarchive.side_effect = set_bit_only
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertEqual(result['stage'], 'readback')
+        self.assertTrue(result['uncertain'])
+        self.assertEqual(self.routes(), [])
+
+    def test_registration_race_returns_exact_recovery(self):
+        original = self.restore
+
+        def restore_and_claim(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.broker.call('register', project='demo', name='worker', transport='codex',
+                             cwd=str(self.cwd), session=self.sid)
+            return result
+
+        self.unarchive.side_effect = restore_and_claim
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertTrue(result['restored'])
+        self.assertFalse(result['registered'])
+        self.assertFalse(result['uncertain'])
+        self.assertEqual(result['recovery'],
+                         f'register worker --project demo --transport codex --session {self.sid} --discover')
+
+    def test_claude_and_antigravity_refusals_use_local_records(self):
+        self.execute('DELETE FROM threads')
+        project = self.root / 'projects' / 'example'
+        project.mkdir(parents=True)
+        (project / f'{self.sid}.jsonl').touch()
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.root)}):
+            self.assertIn('#345', self.run_reopen()[1]['error'])
+        conversations = self.root / 'conversations'
+        conversations.mkdir()
+        (conversations / f'{self.sid}.db').touch()
+        with patch.dict(os.environ, {'AGY_HOME': str(self.root), 'CLAUDE_CONFIG_DIR': str(self.root / 'none')}):
+            self.assertIn('#344', self.run_reopen()[1]['error'])
+        self.unarchive.assert_not_called()
+
+    def test_mcp_reopens_exact_owned_session_once_and_hides_native_ids(self):
+        config = {'principal': 'owner', 'tunnel_id': 'test-tunnel', 'writes_enabled': True,
+                  'scopes': list(set(mcp_phase1.SCOPES.values())), 'state_dir': str(self.root / 'mcp'),
+                  'workspaces': {'demo': {'root': str(self.root), 'cwd': str(self.cwd),
+                                          'project': 'demo', 'agent_type': 'codex'}}}
+        backend = mcp_phase1.Backend(self.broker.path)
+        handle = 'as_' + 'a' * 32
+        session = {'id': handle, 'uuid': self.sid, 'alias': 'demo', 'workspace': config['workspaces']['demo'],
+                   'transport': 'codex', 'agent_type': 'codex', 'route': 'worker', 'sender': 'worker-replies',
+                   'registered': True}
+        self.broker.call('register', project='demo', name=session['sender'], cwd=str(self.cwd))
+        engine = mcp_phase1.Engine(config, backend, start=False)
+        self.addCleanup(engine.close)
+        with engine.transaction():
+            engine.db.execute('INSERT INTO owned_sessions VALUES (?,?,?)', (handle, 'owner', json.dumps(session)))
+        args = {'agent_session_id': handle, 'idempotency_key': 'reopen_key_00000001', 'title': 'Restored title'}
+
+        def tool(name, arguments):
+            request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                       'params': {'name': name, 'arguments': arguments}}
+            return mcp_server.handle(request, self.broker.path, engine)['result']['structuredContent']
+
+        self.assertEqual(engine.call('bridge_session_reopen', args, principal='other')['error']['code'],
+                         'NOT_AUTHORIZED')
+        self.assertEqual(engine.call('bridge_session_reopen', {**args, 'cwd': '/'})['error']['code'],
+                         'INVALID_ARGUMENT')
+        accepted = tool('bridge_session_reopen', args)
+        self.assertTrue(accepted['ok'], accepted)
+        engine.tick()
+        outcome = tool('bridge_operation_get', {'operation_id': accepted['data']['operation_id']})
+        self.assertEqual(outcome['data']['status'], 'succeeded', outcome)
+        self.assertEqual(outcome['data']['result'], {'type': 'session_reopened', 'agent_session_id': handle})
+        self.assertNotIn(self.sid, json.dumps(outcome))
+        self.assertTrue(engine.call('bridge_session_reopen', args)['data']['replayed'])
+        self.assertEqual(engine.call('bridge_session_reopen', {**args, 'title': 'Other'})['error']['code'],
+                         'IDEMPOTENCY_CONFLICT')
+        self.unarchive.assert_called_once()
+        self.assertEqual({route['name'] for route in self.routes()}, {'worker', 'worker-replies'})
+
+    def test_mcp_refuses_descendant_outside_workspace_before_unarchive(self):
+        allowed = self.root / 'allowed'
+        allowed.mkdir()
+        self.execute('UPDATE threads SET cwd=?', (str(allowed),))
+        self.add(parent=self.sid)
+        self.broker.call('register', project='demo', name='worker-replies', cwd=str(allowed))
+        session = {'uuid': self.sid, 'route': 'worker', 'sender': 'worker-replies',
+                   'workspace': {'root': str(allowed), 'cwd': str(allowed), 'project': 'demo'}}
+        result = mcp_phase1.Backend(self.broker.path).reopen(session)
+        self.assertIn('outside the authorized workspace', result['error'])
+        self.unarchive.assert_not_called()
+
+
+class NativeSettingsTests(unittest.TestCase):
+    def test_resume_checks_exact_thread_before_applying_title(self):
+        root = Path('/fixture/workspace')
+        sid = str(uuid.uuid4())
+        client = Mock()
+        client.call.side_effect = [{'cwd': str(root), 'thread': {'id': sid, 'cwd': str(root)}}, {}]
+        with patch.object(reopen.sessions, 'CodexClient') as factory:
+            factory.return_value.__enter__.return_value = client
+            reopen.native_change('/fixture/codex', sid, root, True, 'New title', lambda: 5)
+        self.assertEqual([call.args for call in client.call.call_args_list], [
+            ('thread/resume', {'threadId': sid, 'cwd': str(root)}),
+            ('thread/name/set', {'threadId': sid, 'name': 'New title'}),
+        ])
+
+    def test_displayed_name_is_read_from_native_thread(self):
+        root = Path('/fixture/workspace')
+        sid = str(uuid.uuid4())
+        with patch.object(reopen.sessions, 'CodexClient') as factory:
+            client = factory.return_value.__enter__.return_value
+            client.call.return_value = {'thread': {'id': sid, 'cwd': str(root), 'name': 'Native title',
+                                                   'preview': 'Unrelated preview'}}
+            self.assertEqual(reopen.native_title('/fixture/codex', sid, root, 'Native title', lambda: 5),
+                             'Native title')
+            client.call.assert_called_once_with('thread/read', {'threadId': sid, 'includeTurns': False})

@@ -45,6 +45,7 @@ import session_usage
 import wt
 import retros
 import receipts
+import reopen
 import route_store
 
 
@@ -1148,6 +1149,14 @@ def add_session_commands(sub):
     p.add_argument('--register', metavar='NAME', help='Codex: bind a verified new thread to an unused project/name')
     p.add_argument('--project', help='Project for --register')
     p.add_argument('--new', action='store_true', help='Codex: explicitly create despite a saved title/cwd match')
+    p = sub.add_parser('reopen', help='Restore an archived Codex thread and bind an unused route')
+    p.add_argument('name')
+    p.add_argument('--project', required=True)
+    p.add_argument('--session', help='Exact UUID (defaults to the project retro session)')
+    p.add_argument('--cwd', help='Existing absolute directory (defaults to the saved workspace)')
+    p.add_argument('--title', help='Title override (defaults to the saved title)')
+    p.add_argument('--timeout', type=float, default=60)
+    p.add_argument('--state-dir', help='Broker state directory containing the project retro ledger')
     p = sub.add_parser('model',help="Read a participant's model, or switch it with --set (provider-neutral)")
     p.add_argument('name')
     p.add_argument('--project',required=True)
@@ -1817,6 +1826,13 @@ def register_command(args):
     return 0
 
 
+def reopen_command(args):
+    result = reopen.reopen(args.socket, broker_state_dir(args), args.name, args.project,
+                           session=args.session, cwd=args.cwd, title=args.title, timeout=args.timeout)
+    output(result)
+    return int('error' in result)
+
+
 def deliver_command(args):
     try:
         result = deliver(args.socket, args.id, args.timeout, args.dry_run)
@@ -1920,7 +1936,7 @@ COMMANDS = {
     'run': run_command, 'handover': handover_command, 'serve': serve_command,
     'retention': retention_command, 'session-usage': session_usage_command, 'usage': usage_command,
     'install-service': service_command, 'uninstall-service': service_command,
-    'open': open_command, 'register': register_command,
+    'open': open_command, 'register': register_command, 'reopen': reopen_command,
     'retro': retro_output_command, 'archive-sweep': archive_sweep_command, 'close': close_command, 'close-operator': close_operator_command,
     'receive-codex': receive_codex_command, 'wake': wake_command, 'title': title_command,
     'policy': policy_command, 'model': model_command, 'codex-model': codex_model_command,

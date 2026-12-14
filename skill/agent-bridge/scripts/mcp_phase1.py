@@ -27,11 +27,13 @@ import codex_live
 import codex_queue
 import delivery
 import models
+import reopen
 import sessions
 
 TOOLS = json.loads(Path(__file__).with_name('mcp_phase1_tools.json').read_text())['tools']
 SCOPES = {'bridge_status':'bridge:read', 'bridge_sessions_list':'bridge:read',
           'bridge_operation_get':'bridge:read', 'bridge_session_create':'bridge:session:create',
+          'bridge_session_reopen':'bridge:session:create',
           'bridge_models_list':'bridge:read',
           'bridge_message_send':'bridge:message:send',
           'bridge_inbox_list':'bridge:read', 'bridge_message_get':'bridge:read',
@@ -309,6 +311,24 @@ class Backend:
 
     def models_list(self, workspace, agent_type):
         return models.session_model_options(workspace, agent_type, self.model_state_dir())
+
+    def reopen(self, session, *, title=None, timeout=60):
+        workspace = session['workspace']
+        cwd = Path(session.get('cwd') or workspace['cwd']).resolve()
+        root = Path(workspace['root'])
+        rows = self.rpc('routes', project=workspace['project'])
+        if not any(row['name'] == session['sender'] and row['transport'] == 'realtime'
+                   and row['cwd'] == str(cwd) and row.get('session') is None for row in rows):
+            raise Fault('BACKEND_UNAVAILABLE', 'The dedicated reply route is missing or no longer matches')
+
+        def authorize(original, folder, descendants):
+            if (folder != cwd or not folder.is_relative_to(root)
+                    or not all(Path(row['cwd']).resolve().is_relative_to(root)
+                               for row in [original, *descendants])):
+                raise reopen.Refusal('The thread or its restore subtree is outside the authorized workspace')
+
+        return reopen.reopen(self.path, self.model_state_dir(), session['route'], workspace['project'],
+                             session=session['uuid'], title=title, timeout=timeout, authorize=authorize)
 
     def create(self, workspace):
         # Same policy and supported opening path as bridge register --new.
@@ -897,7 +917,7 @@ class Engine:
         try:
             self.authorized(name,principal)
             self.validate(name,args)
-            if name in ('bridge_session_create','bridge_message_send'):
+            if name in ('bridge_session_create','bridge_session_reopen','bridge_message_send'):
                 data = self.accept(name,args,principal)
             elif name == 'bridge_sessions_list':
                 data = self.list_sessions(args,principal)
@@ -948,6 +968,7 @@ class Engine:
 
     def accept(self, tool, args, principal):
         creating = tool == 'bridge_session_create'
+        reopening = tool == 'bridge_session_reopen'
         if creating:
             workspace, agent_type = self.creation_workspace(args)
             payload = {'contract_version':'0.1.0','workspace_alias':args['workspace_alias'],'agent_type':agent_type}
@@ -956,9 +977,14 @@ class Engine:
                     raise Fault('UNSUPPORTED_MODEL_SELECTION')
                 payload['model'] = args['model']
         else:
-            session = self.session(args['agent_session_id'],principal)
+            session = (self.reopen_target(args['agent_session_id'], principal) if reopening
+                       else self.session(args['agent_session_id'], principal))
             self.allowed(session)
-            payload = {'contract_version':'0.1.0','agent_session_id':args['agent_session_id'],'message':args['message']}
+            payload = {'contract_version':'0.1.0','agent_session_id':args['agent_session_id']}
+            if reopening:
+                payload.update({field: args[field] for field in ('title', 'timeout') if field in args})
+            else:
+                payload['message'] = args['message']
         key_hash = digest([principal,tool,args['idempotency_key']])
         payload_hash = digest(payload)
         with self.transaction():
@@ -975,13 +1001,13 @@ class Engine:
                 raise Fault('BACKEND_UNAVAILABLE')
             ops = self.rows()
             destination = self.destination(session) if not creating else None
-            if not creating and self.blocked(ops, destination):
+            if not creating and self.blocked(ops, destination, queued=reopening):
                 raise Fault('SESSION_BUSY')
             if sum(o['status'] in ACTIVE for o in ops) >= 64 or (self.root/'ledger.sqlite3').stat().st_size >= 64*1024*1024:
                 raise Fault('CAPACITY_EXCEEDED')
             try:
                 self.backend.instance()
-                if not creating:
+                if not creating and not reopening:
                     target = dict(session, transport=destination['transport'],
                                   agent_type=TRANSPORT_AGENTS[destination['transport']], explicit_type=True)
                     if not (session.get('registered') or session.get('discovered')):
@@ -993,14 +1019,14 @@ class Engine:
                 raise Fault('BACKEND_UNAVAILABLE', str(error)) from None
             except Exception:
                 raise Fault('BACKEND_UNAVAILABLE') from None
-            if not creating and session.get('discovered'):
+            if not creating and not reopening and session.get('discovered'):
                 self.db.execute('INSERT OR IGNORE INTO owned_sessions VALUES (?,?,?)',
                                 (session['id'], principal, json.dumps(session)))
             when = stamp()
-            op = {'operation_id':opaque('op_'),'kind':'session_create' if creating else 'message_send',
+            op = {'operation_id':opaque('op_'),'kind':tool.removeprefix('bridge_'),
                   'status':'accepted','accepted_at':when,'updated_at':when,'accepted_epoch':time.time(),
                   'agent_session_id':None if creating else args['agent_session_id'],
-                  'message_request_id':None if creating else opaque('msg_'),'backend_message_state':None,
+                  'message_request_id':None if creating or reopening else opaque('msg_'),'backend_message_state':None,
                   'result':None,'failure':None,'stage':'queued','principal':principal,'key_hash':key_hash,
                   'instance':None,'backend_id':None,
                   'downstream_key':digest([self.ledger_namespace,key_hash])}
@@ -1008,6 +1034,9 @@ class Engine:
                 op.update(alias=args['workspace_alias'],workspace=dict(workspace),agent_type=agent_type)
                 if 'model' in payload:
                     op['model'] = payload['model']
+            elif reopening:
+                op.update(destination=destination, reopen_options={
+                    field: payload[field] for field in ('title', 'timeout') if field in payload})
             else:
                 op['message'] = args['message']
                 op['destination'] = destination
@@ -1015,6 +1044,21 @@ class Engine:
                             (op['operation_id'],principal,tool,key_hash,payload_hash,json.dumps(op)))
         self.wake.set()
         return self.accepted(op,False)
+
+    def reopen_target(self, sid, principal):
+        with self.lock:
+            row = self.db.execute('SELECT doc FROM owned_sessions WHERE id=? AND principal=?',
+                                  (sid, principal)).fetchone()
+        if row is None:
+            raise Fault('NOT_FOUND', 'Reopen requires a dedicated session owned by this connection')
+        session = json.loads(row[0])
+        if session.get('pinned') or session.get('discovered'):
+            raise Fault('NOT_AUTHORIZED', 'Reopen requires a dedicated session owned by this connection')
+        agent_type = session.get('agent_type', 'claude')
+        if agent_type != 'codex' or session.get('transport', 'codex') != 'codex':
+            issue = '#344' if agent_type == 'agy' else '#345'
+            raise Fault('INVALID_ARGUMENT', f'This session provider has a separate reopen card ({issue})')
+        return session
 
     def allowed(self, session):
         if session.get('pinned'):
@@ -1097,6 +1141,9 @@ class Engine:
                     return
 
     def dispatch(self, op):
+        if op['kind'] == 'session_reopen':
+            self.dispatch_reopen(op)
+            return
         try:
             instance = self.backend.instance()
             if op['kind']=='session_create':
@@ -1218,12 +1265,36 @@ class Engine:
                 self.db.execute('UPDATE owned_sessions SET doc=? WHERE id=?',(json.dumps(session),session['id']))
             self.observe(op)
 
-    def registered(self, op, session):
+    def dispatch_reopen(self, op):
+        try:
+            session = self.reopen_target(op['agent_session_id'], op['principal'])
+            self.allowed(session)
+            if self.destination(session) != op['destination']:
+                raise Fault('NOT_AUTHORIZED')
+            if self.blocked(self.rows(), op['destination'], queued=True):
+                raise Fault('SESSION_BUSY')
+            instance = self.backend.instance()
+            self.update(op, status='running', stage='reopen_intent', instance=instance)
+            result = self.backend.reopen(session, **op['reopen_options'])
+        except Fault as error:
+            self.fail(op, error.payload['code'], unknown=False, message=error.payload['message'])
+            return
+        if not result['registered']:
+            message = result['error']
+            if result['restored']:
+                message += ' Codex was restored. Ask the local operator to verify and register the route.'
+            elif result['uncertain']:
+                message += ' Ask the local operator to inspect the native archive status before retrying.'
+            self.fail(op, 'BACKEND_UNAVAILABLE', unknown=result['uncertain'], message=message)
+            return
+        self.registered(op, session, result_type='session_reopened')
+
+    def registered(self, op, session, *, result_type='session_created'):
         with self.transaction():
             session['registered'] = True
             self.db.execute('UPDATE owned_sessions SET doc=? WHERE id=?',(json.dumps(session),session['id']))
             op.update(stage='registered',status='succeeded',failure=None,
-                      result={'type':'session_created','agent_session_id':session['id']})
+                      result={'type':result_type,'agent_session_id':session['id']})
             self.save(op)
 
     def recover_registration(self, oid):

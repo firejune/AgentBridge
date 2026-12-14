@@ -1477,6 +1477,11 @@ class State:
         if op == 'routes':
             return [self.route_with_turn_error(x) if args.get('include_turn_errors') is True else x
                     for (p,_),x in self.endpoints.items() if p==args['project']]
+        if op == 'reopen-routes':
+            project = identifier(args['project'])
+            sessions = {str(uuid.UUID(sid)) for sid in args['sessions']}
+            return [route for route in self.endpoints.values() if route['project'] == project
+                    or (route['transport'] == 'codex' and route['session'] in sessions)]
         if op in ('unregister', 'unregister-if-current', 'unregister-archived'):
             return self.unregister_route(args)
         if op == 'channel-bind':
@@ -1665,7 +1670,8 @@ class State:
             self.require_open_route(current)
             # One event-loop turn: this authoritative check precedes every
             # routing write, regardless of any caller's read-only preflight.
-            if (any(current.get(field) != item[field] for field in ('transport', 'cwd', 'session'))
+            if (args.get('require_unused') is True
+                    or any(current.get(field) != item[field] for field in ('transport', 'cwd', 'session'))
                     or executable is not None and current.get('executable') != executable):
                 raise ValueError(REGISTER_CONFLICT_ERROR)
             # An omitted executable never clears an execution-bearing value.

@@ -24,6 +24,8 @@ class CodexLaunchGuardTests(unittest.TestCase):
         commands = (
             (['/usr/bin/open', 'codex://threads/wake/' + str(uuid.uuid4())], 'wake opener'),
             (['/Applications/Codex.app/Contents/Resources/codex', 'queue'], 'queue runner'),
+            (['/Applications/Codex.app/Contents/Resources/codex', 'unarchive', str(uuid.uuid4())],
+             'unarchive runner'),
         )
         for argv, boundary in commands:
             with self.subTest(boundary=boundary):

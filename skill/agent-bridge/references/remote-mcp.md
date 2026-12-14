@@ -135,6 +135,12 @@ both specified minima. Subsequent maintenance removes payload/result details but
 retains operation/key/hash tombstones for the ledger lifetime. Unknown/in-flight
 records are never aged out. Detail expiry cannot recycle a key.
 
+## Reopen a dedicated Codex session
+
+`bridge_session_reopen` uses the existing `bridge:session:create` scope. Pass the opaque `agent_session_id` of an archived dedicated Codex session owned by this connection and an `idempotency_key`. An optional `title` replaces the saved title and `timeout` sets the number of seconds (1–180, default 60). The operation only restores within the session's approved workspace and reuses the existing reply route. The local CLI accepts a workspace override. The remote tool inherits the saved workspace under the existing grant.
+
+Poll `bridge_operation_get` for `kind: session_reopen` and `result.type: session_reopened`. Repeating the same key returns the existing operation. After an unknown outcome, ask the local operator to inspect the native archive and route status. After verified restore with a failed registration, the local operator can finish registration using the native identity. Provider UUIDs and local paths stay local.
+
 ## Session model selection
 
 Call `bridge_models_list({workspace_alias, agent_type?})` with `bridge:read` to

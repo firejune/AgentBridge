@@ -491,6 +491,16 @@ When no operator will take the handoff, for example because the operator chat wa
 
 Run the supplied `close-operator MESSAGE_ID` in the enrolled chat to claim the control request. It verifies enrollment, caller thread and the broker’s exact closing target and generation. Then verify the native target, archive it and finish with the returned identifiers. After verified route removal, `operator_receipt: needs_reconciliation` and exit 1 mean the completion receipt needs to be recorded manually. Inspect the archive and route before resolving the control message.
 
+## Reopening a Codex session
+
+```sh
+python3 "$bridge_cli" reopen codex-worker --project my-app --session CODEX_UUID
+```
+
+The CLI requires the default local Desktop store and the signed bundled Codex CLI. With `--session` omitted, it reads the project's retro ledger and refuses different UUIDs for the runner. Use `--state-dir` for a broker with a custom state directory. The saved cwd must still exist or be replaced with an existing absolute `--cwd`. A changed cwd goes through native `thread/resume` and is refused when another registered route already binds that thread. Omit `--title` to keep the saved name. The operation defaults to 60 seconds and accepts `--timeout` up to 180 seconds.
+
+An occupied or closing route is refused before restore. The CLI invokes `codex unarchive` once, confirms the archive bit and exact rollout in `sessions/`, reports changed descendant archive bits in `restored_descendants`, and uses the same saved-workspace check as existing-route queue delivery. A workspace-check failure identifies the reason and leaves the route unregistered. After an uncertain unarchive, use the returned `readback` and inspect the saved rollout location before taking further action. After a verified restore with a failed registration, resolve the reported cause and use the exact `recovery` command. If registration itself is uncertain, inspect current routes first. Codex Desktop may need a sidebar refresh before the thread appears. Claude and Antigravity reopen are tracked in #345 and #344.
+
 ## Waking an Idle-Closed Claude Session (issue #115)
 
 ```bash
