@@ -219,9 +219,11 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
             # whether the running Desktop has loaded the restored thread (#347).
             recovery = shlex.join(['register', name, '--project', project, '--transport',
                                    'codex', '--session', sid, '--discover'])
-            result.update(stage='desktop_reload_required', cwd=str(folder), title=name_readback,
-                          recovery=recovery, error='Reload Codex Desktop and verify the exact restored '
-                          'thread is visible before running recovery')
+            result.update(stage='desktop_resume_required', cwd=str(folder), title=name_readback,
+                          recovery=recovery, error='Reload Codex Desktop if the exact restored thread '
+                          'is not visible. Run recovery to register the route. If the first message '
+                          'stays queued under "Queue paused because the turn was interrupted", '
+                          'press Resume once in that thread.')
     except Refusal as error:
         result['error'] = str(error)
     except codex_queue.QueueUnavailable as error:
