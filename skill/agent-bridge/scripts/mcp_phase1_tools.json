@@ -1251,7 +1251,7 @@
     },
     {
       "name": "bridge_session_reopen",
-      "description": "Asynchronously restore saved state for an archived, dedicated Codex session owned by this connection. Poll bridge_operation_get with the returned operation ID for Desktop reload and queue Resume guidance. The local operator verifies the restored thread before registering its route. Omit title to keep it. Never replay a native restore after an unknown outcome.",
+      "description": "Asynchronously restore saved state for an archived, dedicated Codex session owned by this connection. Poll bridge_operation_get with the returned operation ID for Desktop reload and queue Resume guidance. The local operator reloads Desktop if the restored thread is not visible, then registers its route. If the first message stays queued under \"Queue paused because the turn was interrupted\", the operator presses Resume once in that thread. Omit title to keep it. Never replay a native restore after an unknown outcome.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",

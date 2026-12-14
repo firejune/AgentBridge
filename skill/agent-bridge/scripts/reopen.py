@@ -221,8 +221,9 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
                                    'codex', '--session', sid, '--discover'])
             result.update(stage='desktop_resume_required', cwd=str(folder), title=name_readback,
                           recovery=recovery, error='Reload Codex Desktop if the exact restored thread '
-                          'is not visible. Press Resume in that thread’s queue panel if it is paused, '
-                          'then run recovery to register the route.')
+                          'is not visible. Run recovery to register the route. If the first message '
+                          'stays queued under "Queue paused because the turn was interrupted", '
+                          'press Resume once in that thread.')
     except Refusal as error:
         result['error'] = str(error)
     except codex_queue.QueueUnavailable as error:
