@@ -1056,8 +1056,9 @@ class Engine:
             raise Fault('NOT_AUTHORIZED', 'Reopen requires a dedicated session owned by this connection')
         agent_type = session.get('agent_type', 'claude')
         if agent_type != 'codex' or session.get('transport', 'codex') != 'codex':
-            issue = '#344' if agent_type == 'agy' else '#345'
-            raise Fault('INVALID_ARGUMENT', f'This session provider has a separate reopen card ({issue})')
+            if agent_type == 'agy':
+                raise Fault('INVALID_ARGUMENT', 'This session provider has a separate reopen card (#344)')
+            raise Fault('INVALID_ARGUMENT', 'Reopen Claude sessions with the local bridge CLI')
         return session
 
     def allowed(self, session):

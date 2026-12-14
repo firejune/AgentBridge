@@ -4,8 +4,10 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
+import threading
 import unittest
 from unittest.mock import Mock, patch
 import uuid
@@ -257,14 +259,143 @@ class ReopenTests(unittest.TestCase):
         project = self.root / 'projects' / 'example'
         project.mkdir(parents=True)
         (project / f'{self.sid}.jsonl').touch()
-        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.root)}):
-            self.assertIn('#345', self.run_reopen()[1]['error'])
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.root),
+                                     'CLAUDE_DESKTOP_SESSIONS_DIR': str(self.root / 'no-desktop')}):
+            self.assertIn('No Claude Desktop session maps', self.run_reopen()[1]['error'])
         conversations = self.root / 'conversations'
         conversations.mkdir()
         (conversations / f'{self.sid}.db').touch()
         with patch.dict(os.environ, {'AGY_HOME': str(self.root), 'CLAUDE_CONFIG_DIR': str(self.root / 'none')}):
             self.assertIn('#344', self.run_reopen()[1]['error'])
         self.unarchive.assert_not_called()
+
+    def save_metadata(self, data=None, **fields):
+        """Replace the Desktop metadata file atomically, as the app's own save does."""
+        data = {**(json.loads(self.metadata.read_text()) if data is None else data), **fields}
+        tmp = self.metadata.with_suffix('.tmp')
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, self.metadata)
+
+    def claude_session(self, archived=True, cwd=None, **extra):
+        """A Claude Desktop session fixture: transcript, Desktop metadata and a fake Desktop opener."""
+        config = self.root / 'claude'
+        desktop = self.root / 'desktop' / 'account' / 'org'
+        desktop.mkdir(parents=True, exist_ok=True)
+        self.stack.enter_context(patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(config),
+                                                        'CLAUDE_DESKTOP_SESSIONS_DIR': str(self.root / 'desktop')}))
+        self.patch(reopen, 'CLAUDE_SETTLE', new=0.05)
+        self.patch(reopen, 'CLAUDE_POLL', new=0.01)
+        sid = str(uuid.uuid4())
+        transcript = config / 'projects' / 'example' / f'{sid}.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text(json.dumps({'type': 'user', 'sessionId': sid, 'entrypoint': 'claude-desktop'}) + '\n')
+        host = f'local_{uuid.uuid4()}'
+        self.metadata = desktop / f'{host}.json'
+        self.save_metadata({'sessionId': host, 'cliSessionId': sid, 'cwd': str(cwd or self.cwd),
+                            'title': 'Desktop title', 'isArchived': archived, **extra})
+        self.desktop_restore = lambda: self.save_metadata(isArchived=False)
+        self.opened = self.patch(reopen.sessions, 'open_url_background',
+                                 side_effect=lambda url, timeout: self.desktop_restore())
+        self.openers = [*getattr(self, 'openers', []), self.opened]
+        self.sid, self.transcript, self.host = sid, transcript, host
+        return sid
+
+    def test_claude_restore_reads_back_desktop_unarchive_and_prints_recovery(self):
+        self.claude_session()
+        self.assertEqual(reopen.sessions.claude_wake_target(self.sid, 'closed')['code'], 'archived')
+        status, result = self.run_reopen('--title', 'Restored title')
+        self.assertEqual(status, 0, result)
+        self.assertNotIn('error', result)
+        self.assertEqual(result['stage'], 'restored')
+        self.assertTrue(result['restored'])
+        self.assertFalse(result['uncertain'])
+        self.assertFalse(result['registered'])
+        self.assertEqual(result['cwd'], str(self.cwd))
+        self.assertEqual(result['title'], 'Restored title')
+        self.opened.assert_called_once()
+        self.assertEqual(self.opened.call_args.args[0], f'claude://resume?session={self.sid}')
+        self.assertEqual(result['recovery'], f'register worker --project demo --transport claude-peer '
+                                             f'--session {self.sid} --cwd {self.cwd}')
+        self.assertEqual(self.routes(), [])
+        self.unarchive.assert_not_called()
+        titles = [json.loads(line) for line in self.transcript.read_text().splitlines()
+                  if 'custom-title' in line]
+        self.assertEqual(titles, [{'type': 'custom-title', 'customTitle': 'Restored title', 'sessionId': self.sid}])
+        # Wake no longer refuses the restored session as archived.
+        self.assertNotEqual(reopen.sessions.claude_wake_target(self.sid, 'closed').get('code'), 'archived')
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(bridge.main(['--socket', self.broker.path, *shlex.split(result['recovery'])]), 0)
+        self.assertEqual([(route['transport'], route['session'], route['cwd']) for route in self.routes()],
+                         [('claude-peer', self.sid, str(self.cwd))])
+
+    def test_claude_readback_failure_is_uncertain_and_never_retried(self):
+        self.claude_session()
+        self.desktop_restore = lambda: None  # The link reached nothing that restored the session.
+        status, result = self.run_reopen('--timeout', '0.3', '--title', 'Restored title')
+        self.assertEqual(status, 1, result)
+        self.assertEqual(result['stage'], 'readback')
+        self.assertIn('did not read back', result['error'])
+        self.assertFalse(result['restored'])
+        self.assertTrue(result['uncertain'])
+        self.opened.assert_called_once()
+        self.assertNotIn('recovery', result)
+        self.assertNotIn('custom-title', self.transcript.read_text())
+        self.assertEqual(self.routes(), [])
+
+    def test_claude_rearchive_during_settle_window_is_not_restored(self):
+        self.claude_session()
+        writes = []
+
+        def flap():
+            writes.append(1)
+            self.save_metadata(isArchived=False)
+            threading.Timer(0.02, lambda: self.save_metadata(isArchived=True)).start()
+        self.desktop_restore = flap
+        self.patch(reopen, 'CLAUDE_SETTLE', new=0.2)
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1, result)
+        self.assertIn('archived the session again', result['error'])
+        self.assertFalse(result['restored'])
+        self.assertTrue(result['uncertain'])
+        self.assertEqual(writes, [1])
+
+    def test_claude_refusals_before_restore_never_open_desktop(self):
+        self.claude_session(archived=False)
+        self.assertIn('already unarchived', self.run_reopen()[1]['error'])
+        self.claude_session()
+        other = self.root / 'other'
+        other.mkdir()
+        self.assertIn('cannot move', self.run_reopen('--cwd', str(other))[1]['error'])
+        self.assertIn('--title must be nonblank', self.run_reopen('--title', ' ')[1]['error'])
+        self.broker.call('register', project='elsewhere', name='holder', transport='claude-peer',
+                         session=self.sid, cwd=str(self.cwd))
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1, result)
+        self.assertIn('already binds this Claude session', result['error'])
+        self.claude_session(scheduledTaskId='task')
+        self.assertIn('scheduled task', self.run_reopen()[1]['error'])
+        self.claude_session(cwd=self.root / 'gone')
+        self.assertIn('Saved workspace is missing', self.run_reopen()[1]['error'])
+        self.claude_session()
+        self.broker.call('register', project='demo', name='worker', cwd=str(self.cwd))
+        status, result = self.run_reopen()
+        self.assertEqual(result['error'], broker.REGISTER_CONFLICT_ERROR)
+        self.assertEqual(json.loads(self.metadata.read_text())['isArchived'], True)
+        self.assertEqual(len(self.openers), 5)
+        for opener in self.openers:
+            opener.assert_not_called()
+        self.unarchive.assert_not_called()
+
+    def test_claude_live_session_is_refused_before_restore(self):
+        self.claude_session()
+        registry = self.root / 'claude' / 'sessions'
+        registry.mkdir(parents=True)
+        (registry / f'{os.getpid()}.json').write_text(json.dumps({'sessionId': self.sid, 'pid': os.getpid()}))
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1, result)
+        self.assertIn('is running', result['error'])
+        self.opened.assert_not_called()
 
     def test_mcp_reports_queue_pause_for_exact_owned_session_and_hides_native_ids(self):
         self.append_turn_events(('task_started', None), ('turn_aborted', 'interrupted'))

@@ -944,7 +944,7 @@ def find_claude_desktop_session(sid, desktop_dir=None, *, require_unique_cwd=Fal
     return {'host_session_id': hosts.pop(),
             'archived': any(row.get('isArchived') is True for row in rows),
             'scheduled_task': next((row['scheduledTaskId'] for row in rows if row.get('scheduledTaskId')), None),
-            'cwd': cwd}
+            'cwd': cwd, 'title': next((row['title'] for row in rows if isinstance(row.get('title'), str)), None)}
 
 
 def claude_projects_dir(projects_dir=None):
