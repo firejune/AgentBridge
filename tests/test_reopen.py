@@ -110,12 +110,18 @@ class ReopenTests(unittest.TestCase):
         prior_active = self.add(parent=self.sid, archived=False)
         control = self.add()
         status, result = self.run_reopen(explicit=False)
-        self.assertEqual(status, 0, result)
+        self.assertEqual(status, 1, result)
+        self.assertEqual(result['stage'], 'desktop_reload_required')
+        self.assertTrue(result['restored'])
+        self.assertFalse(result['registered'])
         self.assertEqual(result['restored_descendants'], sorted([child, grandchild]))
         self.assertEqual(result['title'], 'Saved title')
         self.native.assert_not_called()
         self.unarchive.assert_called_once()
-        self.assertEqual(self.routes()[0]['session'], self.sid)
+        self.assertEqual(self.routes(), [])
+        self.assertFalse(result['uncertain'])
+        self.assertEqual(result['recovery'],
+                         f'register worker --project demo --transport codex --session {self.sid} --discover')
         self.assertEqual(self.execute('SELECT archived FROM threads WHERE id IN (?, ?) ORDER BY archived',
                                       (prior_active, control)), [(0,), (1,)])
 
@@ -127,7 +133,7 @@ class ReopenTests(unittest.TestCase):
         self.assertIn(self.sid, result['error'])
         self.assertIn(other, result['error'])
         self.unarchive.assert_not_called()
-        self.assertEqual(self.run_reopen()[0], 0)
+        self.assertEqual(self.run_reopen()[1]['stage'], 'desktop_reload_required')
 
     def test_occupied_route_precedes_invalid_workspace(self):
         self.broker.call('register', project='demo', name='worker', transport='realtime', cwd=str(self.cwd))
@@ -152,11 +158,13 @@ class ReopenTests(unittest.TestCase):
         self.assertIn('Saved workspace is missing', result['error'])
         self.unarchive.assert_not_called()
         status, result = self.run_reopen('--cwd', str(self.cwd), '--title', 'Changed title')
-        self.assertEqual(status, 0, result)
+        self.assertEqual(status, 1, result)
+        self.assertEqual(result['stage'], 'desktop_reload_required')
         self.native.assert_called_once()
         self.assertEqual(self.native.call_args.args[1:5], (self.sid, self.cwd, True, 'Changed title'))
         self.assertEqual(result['title'], 'Changed title')
-        self.assertEqual(self.routes()[0]['cwd'], str(self.cwd))
+        self.assertEqual(result['cwd'], str(self.cwd))
+        self.assertEqual(self.routes(), [])
 
     def test_queue_workspace_check_rejects_restored_thread_without_registering(self):
         def restore_with_wrong_cwd(*args, **kwargs):
@@ -205,23 +213,17 @@ class ReopenTests(unittest.TestCase):
         self.assertTrue(result['uncertain'])
         self.assertEqual(self.routes(), [])
 
-    def test_registration_race_returns_exact_recovery(self):
-        original = self.restore
-
-        def restore_and_claim(*args, **kwargs):
-            result = original(*args, **kwargs)
-            self.broker.call('register', project='demo', name='worker', transport='codex',
-                             cwd=str(self.cwd), session=self.sid)
-            return result
-
-        self.unarchive.side_effect = restore_and_claim
+    def test_registered_descendant_blocks_restore(self):
+        child = self.add(parent=self.sid)
+        self.broker.call('register', project='other', name='worker', transport='codex',
+                         cwd=str(self.cwd), session=child)
         status, result = self.run_reopen()
         self.assertEqual(status, 1)
-        self.assertTrue(result['restored'])
+        self.assertEqual(result['stage'], 'routes')
+        self.assertIn('registered route already binds', result['error'])
+        self.assertFalse(result['restored'])
         self.assertFalse(result['registered'])
-        self.assertFalse(result['uncertain'])
-        self.assertEqual(result['recovery'],
-                         f'register worker --project demo --transport codex --session {self.sid} --discover')
+        self.unarchive.assert_not_called()
 
     def test_claude_and_antigravity_refusals_use_local_records(self):
         self.execute('DELETE FROM threads')
@@ -237,7 +239,7 @@ class ReopenTests(unittest.TestCase):
             self.assertIn('#344', self.run_reopen()[1]['error'])
         self.unarchive.assert_not_called()
 
-    def test_mcp_reopens_exact_owned_session_once_and_hides_native_ids(self):
+    def test_mcp_reports_reload_for_exact_owned_session_and_hides_native_ids(self):
         config = {'principal': 'owner', 'tunnel_id': 'test-tunnel', 'writes_enabled': True,
                   'scopes': list(set(mcp_phase1.SCOPES.values())), 'state_dir': str(self.root / 'mcp'),
                   'workspaces': {'demo': {'root': str(self.root), 'cwd': str(self.cwd),
@@ -267,14 +269,16 @@ class ReopenTests(unittest.TestCase):
         self.assertTrue(accepted['ok'], accepted)
         engine.tick()
         outcome = tool('bridge_operation_get', {'operation_id': accepted['data']['operation_id']})
-        self.assertEqual(outcome['data']['status'], 'succeeded', outcome)
-        self.assertEqual(outcome['data']['result'], {'type': 'session_reopened', 'agent_session_id': handle})
+        self.assertEqual(outcome['data']['status'], 'failed', outcome)
+        self.assertIsNone(outcome['data']['result'])
+        self.assertEqual(outcome['data']['failure']['code'], 'BACKEND_UNAVAILABLE')
+        self.assertIn('reload Desktop', outcome['data']['failure']['message'])
         self.assertNotIn(self.sid, json.dumps(outcome))
         self.assertTrue(engine.call('bridge_session_reopen', args)['data']['replayed'])
         self.assertEqual(engine.call('bridge_session_reopen', {**args, 'title': 'Other'})['error']['code'],
                          'IDEMPOTENCY_CONFLICT')
         self.unarchive.assert_called_once()
-        self.assertEqual({route['name'] for route in self.routes()}, {'worker', 'worker-replies'})
+        self.assertEqual({route['name'] for route in self.routes()}, {'worker-replies'})
 
     def test_mcp_refuses_descendant_outside_workspace_before_unarchive(self):
         allowed = self.root / 'allowed'

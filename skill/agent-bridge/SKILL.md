@@ -328,7 +328,7 @@ Codex `open` / `register --new` does not register a route when permission verifi
 
 ### Reopening an archived Codex session (#343)
 
-Run `reopen NAME --project P --session UUID` on the local bridge. Omit the session only when the runner's project retro rows identify one UUID. The saved cwd and title are inherited unless overridden. Use an existing absolute `--cwd` if the old worktree is gone. An occupied or closing route is refused. The bundled Codex CLI restores the thread, then Bridge verifies the active rollout and the existing-route queue workspace binding before registration. Follow `readback` after an uncertain unarchive and `recovery` if the thread was restored but registration failed. Claude and Antigravity reopen are tracked in #345 and #344.
+Run `reopen NAME --project P --session UUID` on the local bridge. Omit the session only when the runner's project retro rows identify one UUID. The saved cwd and title are inherited unless overridden. Use an existing absolute `--cwd` if the old worktree is gone. An occupied name or a route already bound to the thread or its descendants is refused. The bundled CLI restores the saved thread and Bridge verifies the active rollout and queue workspace. The command returns `desktop_reload_required` without registering a route. Reload Desktop and verify the exact thread is visible before running `recovery`. Follow `readback` after an uncertain unarchive. Claude and Antigravity reopen are tracked in #345 and #344.
 
 ### Project retrospectives and closing (#139)
 
