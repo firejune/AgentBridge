@@ -1,4 +1,4 @@
-"""Restore one exact archived Codex thread or Claude Desktop session and verify its saved state."""
+"""Restore one exact archived Codex thread, Claude Desktop session or Antigravity conversation and verify its state."""
 from contextlib import contextmanager
 import fcntl
 import math
@@ -11,6 +11,7 @@ import tempfile
 import time
 import uuid
 
+import agy_live
 import broker
 import codex_archive
 import codex_preview
@@ -59,30 +60,36 @@ def claude_transcript(sid):
     return next(sessions.claude_projects_dir().glob(f'*/{sid}.jsonl'), None) is not None
 
 
-def require_codex(snapshot, sid):
+def detect_provider(snapshot, sid):
     if snapshot is not None and sid in snapshot.rows:
-        return
-    # Reuse offline identity lookup, without making a live provider call.
+        return 'codex'
+    if claude_transcript(sid):
+        return 'claude'
+    # Reuse offline identity lookup before making any live Antigravity RPC.
     try:
         session_usage._agy_record_path(sid)
     except ValueError:
-        pass
+        if os.environ.get('AGENT_BRIDGE_AGY_URL'):
+            return 'agy'
     else:
-        raise Refusal('Antigravity session reopen is tracked in #344')
-    raise Refusal('No saved Codex thread matches this exact session')
+        return 'agy'
+    raise Refusal('No saved Codex, Claude or Antigravity session matches this exact session')
 
 
-def preflight_routes(routes, project, name, sid, descendants, transport='codex'):
+def preflight_routes(routes, project, name, sid, descendants=frozenset(), *, transport='codex'):
     holder = next((row for row in routes if (row['project'], row['name']) == (project, name)), None)
     aliases = [row for row in routes if row['transport'] == transport
-               and row['session'] in descendants | {sid}]
+               and row['session'] in set(descendants) | {sid}]
     if (holder is not None and 'closing' in holder) or any('closing' in row for row in aliases):
         raise Refusal(broker.CLOSING_ROUTE_ERROR)
     if holder is not None:
         return {key: holder.get(key) for key in ('transport', 'session', 'cwd')}
     if aliases:
-        raise Refusal('A registered route already binds this Claude session' if transport == 'claude-peer'
-                      else 'A registered route already binds this Codex thread or one of its descendants')
+        if transport == 'claude-peer':
+            raise Refusal('A registered route already binds this Claude session')
+        if transport == 'agy':
+            raise Refusal('A registered route already binds this Antigravity session')
+        raise Refusal('A registered route already binds this Codex thread or one of its descendants')
     return None
 
 
@@ -94,7 +101,7 @@ def native_lock():
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
-            raise Refusal('The Codex reopen lock is not owner-private')
+            raise Refusal('The reopen lock is not owner-private')
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -223,11 +230,92 @@ CLAUDE_ERRORS = {
 }
 
 
+def _reopen_agy(request, result, name, project, sid, cwd, title, remaining, authorize):
+    result['stage'] = 'routes'
+    routes = request({'op': 'reopen-routes', 'project': project, 'sessions': [sid], 'transport': 'agy'})
+    conflict = preflight_routes(routes, project, name, sid, transport='agy')
+    if conflict is not None:
+        result['route_conflict'] = conflict
+        raise Refusal(broker.REGISTER_CONFLICT_ERROR)
+    result['stage'] = 'preflight'
+    server, row = agy_live.resolve_agy(sid, timeout=remaining(), require_cwd=True)
+    if row['status'] == 'running':
+        raise Refusal(f'Antigravity session {sid} is running; reopen it after the turn ends')
+    result['stage'] = 'workspace'
+    saved = workspace(row['cwd'], inherited=True)
+    folder = workspace(row['cwd'] if cwd is None else cwd, inherited=cwd is None)
+    if folder != saved:
+        raise Refusal('Antigravity conversations cannot move to a different workspace; '
+                      'omit --cwd or pass the saved workspace')
+    if authorize:
+        authorize({'cwd': str(saved)}, folder, [])
+    if not row.get('archived'):
+        raise Refusal('The Antigravity session is already unarchived. Use register --discover if needed')
+    summary = (server.get('summaries') or {}).get(sid) or {}
+    before_annotations = summary.get('annotations') if isinstance(summary.get('annotations'), dict) else {}
+    if before_annotations.get('archived') is not True:
+        raise Refusal('This Antigravity session is hidden by an archived parent conversation; '
+                      'reopen the parent instead')
+    result['stage'] = 'unarchive'
+    annotations = {'archived': False}
+    clean_title = title.strip() if title is not None else None
+    if clean_title is not None:
+        annotations['title'] = clean_title
+    budget = remaining()
+    result['uncertain'] = True
+    result['readback'] = shlex.join(['session', 'agy', sid])
+    try:
+        agy_live.rpc_call(
+            server['url'], server['csrf'], 'UpdateConversationAnnotations',
+            {'cascadeId': sid, 'annotations': annotations, 'mergeAnnotations': True},
+            timeout=budget,
+        )
+    except agy_live.DeliveryError as error:
+        raise Refusal('Antigravity restore failed after it was sent; inspect readback before any '
+                      f'further action: {error}') from None
+    result['stage'] = 'readback'
+    try:
+        data = agy_live.rpc_call(server['url'], server['csrf'], 'GetAllCascadeTrajectories', {},
+                                 timeout=remaining())
+    except agy_live.DeliveryError as error:
+        raise Refusal('Antigravity restore was sent but could not be read back; inspect readback '
+                      f'before any further action: {error}') from None
+    summaries = agy_live.trajectory_summaries(data)
+    after_item = (summaries or {}).get(sid)
+    if not isinstance(after_item, dict):
+        raise Refusal('Antigravity did not return the restored conversation on readback')
+    after_annotations = after_item.get('annotations') if isinstance(after_item.get('annotations'), dict) else {}
+    if (after_annotations.get('archived') is True
+            or agy_live._is_effectively_archived(sid, after_item, summaries)):
+        raise Refusal('Antigravity did not confirm the restored archive bit')
+    result.update(restored=True, uncertain=False)
+    result.pop('readback', None)
+    if clean_title is not None and after_annotations.get('title') != clean_title:
+        raise Refusal('Antigravity title readback differs from the requested title')
+    name_readback = after_annotations.get('title') or after_item.get('summary') or row.get('name')
+    route = {'project': project, 'name': name, 'transport': 'agy', 'session': sid, 'cwd': str(folder)}
+    result['stage'] = 'registration'
+    remaining()
+    try:
+        registered = request({'op': 'register', 'require_unused': True, **route})
+        if any(registered.get(key) != value for key, value in route.items()):
+            raise broker.BrokerResponseError('Unexpected register result')
+    except (ValueError, OSError, TypeError, AttributeError, KeyboardInterrupt) as error:
+        if isinstance(error, broker.BrokerConnectError):
+            raise Refusal('Broker unavailable before registration') from None
+        if str(error) in (broker.REGISTER_CONFLICT_ERROR, broker.CLOSING_ROUTE_ERROR):
+            raise Refusal(str(error)) from None
+        result['uncertain'] = True
+        raise Refusal('Registration could not be confirmed. Inspect routes before binding') from None
+    result.update(stage='complete', registered=True, cwd=str(folder), title=name_readback)
+
+
 def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=None, timeout=60,
            authorize=None):
     result = {'stage': 'input', 'restored': False, 'registered': False,
               'uncertain': False, 'restored_descendants': []}
     deadline = time.monotonic() + timeout
+    provider = None
 
     def remaining():
         budget = deadline - time.monotonic()
@@ -262,11 +350,14 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
             state = codex_archive.sweep_store()
             before = (codex_archive.preview_snapshot(state, include_rollouts=True)
                       if state.exists() else None)
-            if (before is None or sid not in before.rows) and claude_transcript(sid):
+            provider = detect_provider(before, sid)
+            if provider == 'claude':
                 reopen_claude(result, request, lambda: deadline - time.monotonic(),
                               sid, name, project, cwd, title, authorize)
                 return result
-            require_codex(before, sid)
+            if provider == 'agy':
+                _reopen_agy(request, result, name, project, sid, cwd, title, remaining, authorize)
+                return result
             original = before.rows[sid]
             descendants = before.descendants(sid)
             if not descendants <= before.rows.keys():
@@ -332,6 +423,8 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
                           'press Resume once in that thread.')
     except Refusal as error:
         result['error'] = str(error)
+    except agy_live.DeliveryError as error:
+        result['error'] = str(error)
     except codex_queue.QueueUnavailable as error:
         result['error'] = error.summary
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError,
@@ -342,10 +435,18 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
             'session': 'The saved session or project retro could not be verified',
             'routes': 'The broker routes could not be verified',
             'workspace': 'The requested workspace could not be verified',
-            'preflight': 'The default Codex Desktop state could not be verified',
-            'unarchive': 'Codex unarchive could not be confirmed. Inspect readback before any further action',
-            'readback': 'The restored Codex thread or active rollout could not be verified',
+            'preflight': ('The Antigravity session could not be verified' if provider == 'agy'
+                          else 'The default Codex Desktop state could not be verified'),
+            'unarchive': ('Antigravity restore could not be confirmed. Inspect readback before any further action'
+                          if provider == 'agy' else
+                          'Codex unarchive could not be confirmed. Inspect readback before any further action'),
+            'readback': ('The restored Antigravity conversation could not be verified' if provider == 'agy'
+                         else 'The restored Codex thread or active rollout could not be verified'),
             'settings': 'Codex workspace or title update could not be confirmed',
             'delivery_check': 'The restored Codex route did not pass the delivery workspace check',
+            'registration': 'Registration could not be confirmed. Inspect routes before binding',
         }.get(result['stage'], 'Reopen could not be confirmed')
+    if provider == 'agy' and result['restored'] and result['stage'] == 'registration':
+        result['recovery'] = shlex.join(['register', name, '--project', project, '--transport',
+                                        'agy', '--session', result['session'], '--discover'])
     return result

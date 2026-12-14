@@ -1626,9 +1626,8 @@ def archive_agy(sid, timeout=5):
     if annotations.get('archived') is not True:
         raise ArchiveUncertain('Archive was sent but the conversation does not read back as archived')
     return {'closed': True, 'method': 'archive', 'archived': True, 'session': row['id'], 'host': server.get('app_dir'),
-            'archived_at': annotations.get('archivalStatusTimestamp'), 'restore_confirmed': False,
-            'note': 'Hidden from the agent panel. Restoring from outside the panel is not confirmed; '
-                    'permanent deletion is left to the owner.'}
+            'archived_at': annotations.get('archivalStatusTimestamp'),
+            'note': 'Hidden from the agent panel. Restore with reopen; permanent deletion is left to the owner.'}
 
 
 class ArchiveUncertain(DeliveryError):

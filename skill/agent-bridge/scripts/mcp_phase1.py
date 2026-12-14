@@ -1055,9 +1055,8 @@ class Engine:
         if session.get('pinned') or session.get('discovered'):
             raise Fault('NOT_AUTHORIZED', 'Reopen requires a dedicated session owned by this connection')
         agent_type = session.get('agent_type', 'claude')
-        if agent_type != 'codex' or session.get('transport', 'codex') != 'codex':
-            if agent_type == 'agy':
-                raise Fault('INVALID_ARGUMENT', 'This session provider has a separate reopen card (#344)')
+        transport = session.get('transport', agent_type)
+        if agent_type not in ('codex', 'agy') or transport != agent_type:
             raise Fault('INVALID_ARGUMENT', 'Reopen Claude sessions with the local bridge CLI')
         return session
 
@@ -1280,23 +1279,28 @@ class Engine:
         except Fault as error:
             self.fail(op, error.payload['code'], unknown=False, message=error.payload['message'])
             return
+        if result.get('registered'):
+            self.registered(op, session, result_type='session_reopened')
+            return
         if result['stage'] == 'desktop_resume_required':
             message = ('Codex saved state was restored. Ask the local operator to reload Desktop '
                        'if the exact restored thread is not visible, then register the route. '
                        'If the first message stays queued under "Queue paused because the turn '
                        'was interrupted", press Resume once in that thread.')
+        elif result['restored']:
+            message = result['error'] + ' The session was restored. Ask the local operator to verify and register the route.'
         elif result['uncertain']:
             message = result['error'] + ' Ask the local operator to inspect the native archive status before retrying.'
         else:
             message = result['error']
         self.fail(op, 'BACKEND_UNAVAILABLE', unknown=result['uncertain'], message=message)
 
-    def registered(self, op, session):
+    def registered(self, op, session, *, result_type='session_created'):
         with self.transaction():
             session['registered'] = True
             self.db.execute('UPDATE owned_sessions SET doc=? WHERE id=?',(json.dumps(session),session['id']))
             op.update(stage='registered',status='succeeded',failure=None,
-                      result={'type':'session_created','agent_session_id':session['id']})
+                      result={'type':result_type,'agent_session_id':session['id']})
             self.save(op)
 
     def recover_registration(self, oid):
