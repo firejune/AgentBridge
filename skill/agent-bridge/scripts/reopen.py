@@ -230,17 +230,41 @@ CLAUDE_ERRORS = {
 }
 
 
+def agy_descendants(sid, summaries):
+    """Every conversation whose parent or root chain reaches `sid`."""
+    if not isinstance(summaries, dict):
+        return set()
+    found = set()
+    for other, item in summaries.items():
+        if other == sid:
+            continue
+        seen, stack = {other}, list(agy_live._parent_ids(item))
+        while stack:
+            parent = stack.pop()
+            if parent in seen:
+                continue
+            if parent == sid:
+                found.add(other)
+                break
+            seen.add(parent)
+            stack.extend(agy_live._parent_ids(summaries.get(parent)))
+    return found
+
+
 def _reopen_agy(request, result, name, project, sid, cwd, title, remaining, authorize):
-    result['stage'] = 'routes'
-    routes = request({'op': 'reopen-routes', 'project': project, 'sessions': [sid], 'transport': 'agy'})
-    conflict = preflight_routes(routes, project, name, sid, transport='agy')
-    if conflict is not None:
-        result['route_conflict'] = conflict
-        raise Refusal(broker.REGISTER_CONFLICT_ERROR)
     result['stage'] = 'preflight'
     server, row = agy_live.resolve_agy(sid, timeout=remaining(), require_cwd=True)
     if row['status'] == 'running':
-        raise Refusal(f'Antigravity session {sid} is running; reopen it after the turn ends')
+        raise Refusal('The Antigravity session is running; reopen it after the turn ends')
+    # Restoring a parent also brings back its idle descendants, so their bindings count too.
+    descendants = agy_descendants(sid, server.get('summaries'))
+    result['stage'] = 'routes'
+    routes = request({'op': 'reopen-routes', 'project': project, 'sessions': [sid, *sorted(descendants)],
+                      'transport': 'agy'})
+    conflict = preflight_routes(routes, project, name, sid, descendants, transport='agy')
+    if conflict is not None:
+        result['route_conflict'] = conflict
+        raise Refusal(broker.REGISTER_CONFLICT_ERROR)
     result['stage'] = 'workspace'
     saved = workspace(row['cwd'], inherited=True)
     folder = workspace(row['cwd'] if cwd is None else cwd, inherited=cwd is None)
@@ -270,16 +294,16 @@ def _reopen_agy(request, result, name, project, sid, cwd, title, remaining, auth
             {'cascadeId': sid, 'annotations': annotations, 'mergeAnnotations': True},
             timeout=budget,
         )
-    except agy_live.DeliveryError as error:
+    except agy_live.DeliveryError:
         raise Refusal('Antigravity restore failed after it was sent; inspect readback before any '
-                      f'further action: {error}') from None
+                      'further action') from None
     result['stage'] = 'readback'
     try:
         data = agy_live.rpc_call(server['url'], server['csrf'], 'GetAllCascadeTrajectories', {},
                                  timeout=remaining())
-    except agy_live.DeliveryError as error:
+    except agy_live.DeliveryError:
         raise Refusal('Antigravity restore was sent but could not be read back; inspect readback '
-                      f'before any further action: {error}') from None
+                      'before any further action') from None
     summaries = agy_live.trajectory_summaries(data)
     after_item = (summaries or {}).get(sid)
     if not isinstance(after_item, dict):
@@ -423,8 +447,8 @@ def reopen(socket, state_dir, name, project, *, session=None, cwd=None, title=No
                           'press Resume once in that thread.')
     except Refusal as error:
         result['error'] = str(error)
-    except agy_live.DeliveryError as error:
-        result['error'] = str(error)
+    except agy_live.DeliveryError:
+        result['error'] = 'The Antigravity language server could not be reached or verified'
     except codex_queue.QueueUnavailable as error:
         result['error'] = error.summary
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError,

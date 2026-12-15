@@ -658,6 +658,35 @@ class AntigravityReopenTests(unittest.TestCase):
         self.assertIn('already binds this Antigravity session', result['error'])
         self.assertEqual(self.updates, [])
 
+    def test_bound_descendant_refused_before_update(self):
+        child = str(uuid.uuid4())
+        self.summaries[child] = {
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'summary': 'Child',
+            'workspaces': [{'workspaceFolderAbsoluteUri': self.cwd.as_uri()}],
+            'annotations': {},
+            'trajectoryMetadata': {'parentConversationId': self.sid},
+        }
+        self.broker.call('register', project='other', name='child', transport='agy',
+                         cwd=str(self.cwd), session=child)
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertEqual(result['stage'], 'routes')
+        self.assertIn('already binds this Antigravity session', result['error'])
+        self.assertEqual(self.updates, [])
+
+    def test_refusals_keep_native_ids_and_provider_errors_local(self):
+        self.summaries[self.sid]['status'] = 'CASCADE_RUN_STATUS_RUNNING'
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertNotIn(self.sid, result['error'])
+        self.summaries[self.sid]['status'] = 'CASCADE_RUN_STATUS_IDLE'
+        self.update_error = reopen.agy_live.DeliveryError('POST http://127.0.0.1:59999 pid 4242 timed out')
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertNotIn('127.0.0.1', result['error'])
+        self.assertNotIn('4242', result['error'])
+
     def test_readback_failure_is_uncertain_and_never_retried(self):
         self.ignore_unarchive = True
         status, result = self.run_reopen()
