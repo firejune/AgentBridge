@@ -183,6 +183,7 @@ When close is refused:
 - A thread whose archive bit is set while its rollout is still in `sessions/` cannot be closed through Agent Bridge yet. The queue refuses it as archived. Leave it and report it.
 
 `--handoff` and an enrolled operator remain available for owners who set them up. [Closing a session](skill/agent-bridge/references/usage.md#closing-a-session).
+After the operator removes the route, `close --finish` with the original close ID and session returns exit 0 and `already_finished: true` when the matching receipt is still `done` and the native archive is verified.
 
 Use `archive-sweep --cwd-prefix /absolute/workspace` to preview Codex archive candidates and refusals. Apply only with `archive-sweep --apply --manifest FILE` after reviewing the private JSON. Codex close verifies the native archive (archive bit and rollout under `archived_sessions`) and never writes Codex state; the sweep verifies archive bits. Undo can also affect descendants. [Codex archive sweep](skill/agent-bridge/references/usage.md#codex-archive-sweep).
 

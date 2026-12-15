@@ -877,6 +877,52 @@ class CloseCodexTests(unittest.TestCase):
         code, done = self.close(*finish)
         self.assertEqual((code, done['route_removed'], done['operator_receipt']), (0, True, 'done'))
 
+    def test_finish_after_native_operator_completed(self):
+        self.enroll(prefer_native=True)
+        with mock.patch.object(codex_archive, 'executable', return_value=self.executable), \
+                mock.patch.object(codex_preview, 'state_path', return_value=self.db), \
+                mock.patch.object(codex_archive.wt, 'open_files', return_value=[]), \
+                mock.patch.object(codex_live, 'deliver', return_value={'delivery_mode': 'idle'}):
+            code, prepared = self.close('--archive', '--state-dir', self.server.state_dir)
+        self.assertEqual((code, prepared['status']), (1, 'awaiting_native_archive'))
+        mid = prepared['operator_message_id']
+        with mock.patch.object(codex_archive.wt, 'open_files', return_value=[]):
+            self.assertEqual(self.operator(mid, self.operator_sid)[0], 0)
+        self.saved_archive('thread/archive', {'threadId': self.sid})
+        finish = ('--finish', prepared['close_id'], '--expect-session', self.sid)
+        code, done = self.close(*finish)
+        self.assertEqual((code, done['route_removed'], done['operator_receipt']), (0, True, 'done'))
+        self.server.restart()
+        self.assertEqual(self.server.call('routes', project='p'), [])
+        self.assertEqual(self.server.call('show', id=mid)['state'], 'done')
+
+        mismatch = (1, {'error': 'Codex close generation or session does not match the closing route'})
+        self.assertEqual(self.close('--finish', prepared['close_id'], '--expect-session', str(uuid.uuid4())),
+                         mismatch)
+        self.assertEqual(self.close('--finish', str(uuid.uuid4()), '--expect-session', self.sid), mismatch)
+        self.assertEqual(self.close(*finish, '--requeue-self-archive'), mismatch)
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('UPDATE threads SET archived=0 WHERE id=?', (self.sid,))
+        self.assertEqual(self.close(*finish), mismatch)
+        self.archive.rename(self.rollout)
+        self.record_archive(self.rollout)
+        self.assertEqual(self.close(*finish), mismatch)
+        self.rollout.rename(self.archive)
+        self.record_archive(self.archive)
+
+        code, confirmed = self.close(*finish)
+        self.assertEqual(code, 0, confirmed)
+        self.assertEqual(confirmed, {
+            'project': 'p', 'name': 'target', 'transport': 'codex', 'method': 'archive',
+            'status': 'closed', 'closed': True, 'archived': True, 'resumable': True,
+            'session': self.sid, 'close_id': prepared['close_id'], 'route_removed': True,
+            'operator_receipt': 'done', 'rollout_format': 'jsonl', 'identity': 'session_meta',
+            'already_finished': True,
+        })
+        self.register('target')
+        self.assertEqual(self.close(*finish), mismatch)
+
     def test_native_operator_preflight_refusal_leaves_root_and_descendants_untouched(self):
         self.enroll(prefer_native=True)
         descendant = self.add_descendant()

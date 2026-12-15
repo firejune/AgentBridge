@@ -501,6 +501,8 @@ Codex 직접 자기 보관에서 큐 접수가 불확실하거나 제한 시간 
 
 큐 접수는 알림 제출을 확인한다. 직접 종료의 인계가 대기 중이면 `status: "awaiting_native_archive"`와 종료 코드 1을 반환한다. 반환된 담당자 메시지 ID로 `wait MESSAGE_ID --timeout 60`을 실행하거나, 원래 라우트와 반환된 식별자를 사용해 `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`로 완료를 확인한다. 전달이 실패하거나 중단되면 수동 확인을 위해 종료 대기 라우트가 남는다. 전달 결과가 불명확하면 자동으로 재전송하지 않는다.
 
+담당자가 이미 라우트를 제거했다면, finish는 프로젝트, 라우트, 종료 ID, 세션이 모두 일치하는 `done` 기록이 남아 있고 해당 세션의 네이티브 보관이 다시 확인될 때 종료 코드 0과 `already_finished: true`를 반환한다.
+
 담당자 채팅이 보관됐거나 전달이 실패해서 인계를 받을 담당자가 없으면 Codex에서 스레드를 네이티브로 보관한 뒤 `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`를 실행한다. 이 명령은 네이티브 보관을 확인한 뒤 라우트를 제거한다. 외부에서 Codex 상태에 보관 비트를 기록하던 `--saved-state` 해제는 제거됐다(#212). Codex가 실제로 보관한 적이 없어 `codex unarchive`와 Codex 큐가 그 스레드를 거부했기 때문이다. 이제 `--finish --saved-state`는 그 사유와 함께 종료 코드 1로 끝난다. 명시적 `--handoff`는 라우트를 예약하기 전에 등록된 담당자를 확인하고, IPC로 닿지 않으면 거부한다.
 
 등록된 채팅에서 전달받은 `close-operator MESSAGE_ID`를 실행한다. 이 명령은 등록 정보, 호출자 대화, 종료 대상과 세대를 대조한다. 대상이 대기 중인지 확인한 뒤 보관하고, 반환받은 식별자로 finish를 실행한다. 라우트 제거를 확인한 뒤 `operator_receipt: needs_reconciliation`과 종료 코드 1이 표시되면 완료 기록을 수동으로 남겨야 한다. 보관과 라우트 상태를 확인한 뒤 제어 요청을 완료로 처리한다.
