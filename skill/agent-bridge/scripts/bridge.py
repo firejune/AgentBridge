@@ -675,7 +675,7 @@ def close_participant(args):
                   'closed': True, 'session': closed['session'], 'close_id': closed['closing']}
         result.update({key: closed[key] for key in ('route_removed', 'correspondence_cleanup',
                        'cleanup_error', 'route_error', 'operator_receipt', 'operator_error',
-                       'rollout_format', 'identity') if key in closed})
+                       'rollout_format', 'identity', 'already_finished') if key in closed})
         return close_worktree(args, result, closed)
     route = registered_route(args)
     if args.expect_session and str(uuid.UUID(args.expect_session)) != route['session']:

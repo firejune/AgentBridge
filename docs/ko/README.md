@@ -169,6 +169,7 @@ Codex 종료는 스레드의 보관 비트와 `archived_sessions` 아래에 연�
 - 보관 비트는 켜져 있는데 rollout이 아직 `sessions/`에 있는 스레드는 지금은 Agent Bridge로 닫을 수 없다. 큐가 보관된 스레드로 보고 거절한다. 그대로 두고 보고한다.
 
 `--handoff`와 등록된 담당자는 그것을 설정한 소유자에게 계속 열려 있다. [세션 닫기](usage.md#세션-닫기) 참고.
+담당자가 라우트를 제거한 뒤 원래 종료 ID와 세션으로 `close --finish`를 실행하면, 일치하는 완료 기록이 `done`으로 남아 있고 네이티브 보관이 확인될 때 종료 코드 0과 `already_finished: true`를 반환한다.
 
 `archive-sweep --cwd-prefix /absolute/workspace`로 Codex 보관 후보와 거부 사유를 읽기 전용으로 확인한다. 비공개 JSON을 검토한 뒤 `archive-sweep --apply --manifest FILE`로 적용한다. Codex 종료는 네이티브 보관(보관 비트와 `archived_sessions`로 옮겨진 rollout)을 확인하며 Codex 상태에 쓰지 않는다. 일괄 보관은 보관 비트를 다시 읽어 확인한다. 되돌리기는 하위 스레드에도 영향을 줄 수 있다. [Codex 일괄 보관](usage.md#codex-일괄-보관).
 

@@ -48,6 +48,7 @@ INBOX_TOTAL_BYTES = 16 * 1024 * 1024
 INBOX_PAGE_BYTES = 128 * 1024
 INBOX_MAX_RECEIPTS = 8192
 CLOSE_KEY_PREFIX = 'agent-bridge-close:'
+CLOSE_ROUTE_MISMATCH = 'Codex close generation or session does not match the closing route'
 INBOX_REPLY_KEY_PREFIX = 'agent-bridge-inbox-reply:'
 LEGACY_MCP_SENDER = re.compile(r'mcp-(?:[0-9a-f]{16}|[0-9a-f]{32})')
 PROVIDER_NOTICE_KEY_PREFIXES = tuple(event + ':' for event in (
@@ -2195,8 +2196,21 @@ class State:
         current = self.endpoints.get(key)
         if (not current or 'closing' not in current or current['closing'] != args['close_id']
                 or current['session'] != args['session']):
-            raise ValueError('Codex close generation or session does not match the closing route')
+            raise ValueError(CLOSE_ROUTE_MISMATCH)
         return current
+
+    def finished_close_target(self, args):
+        key = (identifier(args['project']), identifier(args['name']))
+        if key in self.endpoints:
+            return None
+        message = self.close_message(args['close_id'])
+        if message is None or message['state'] != 'done':
+            return None
+        target = message['close_request']['target']
+        if ((target['project'], target['name']) == key and target['session'] == args['session']
+                and target['transport'] == 'codex'):
+            return target
+        return None
 
 
 class NativeCloseSubtreeProtected(ValueError):
@@ -2207,7 +2221,8 @@ HANDOFF_ARCHIVE_STEP = 'Archive the thread in Codex Desktop or have an enrolled 
 
 
 async def finish_close(state, args, *, requeue=False):
-    route = state.closing_route(args)
+    finished_target = None if requeue else state.finished_close_target(args)
+    route = finished_target if finished_target is not None else state.closing_route(args)
     timeout = args.get('timeout', 10)
     if not 0 < timeout <= 600:
         raise ValueError('Timeout must be between 0 and 600 seconds')
@@ -2216,6 +2231,16 @@ async def finish_close(state, args, *, requeue=False):
         raise ValueError(SAVED_STATE_REMOVED)
     if requeue:
         return await requeue_self_archive(state, args, timeout)
+    if finished_target is not None:
+        try:
+            proof = await asyncio.wait_for(asyncio.to_thread(codex_preview.verify_archive, route), timeout)
+        except (asyncio.TimeoutError, ValueError):
+            raise ValueError(CLOSE_ROUTE_MISMATCH) from None
+        if state.finished_close_target(args) != route:
+            raise ValueError(CLOSE_ROUTE_MISMATCH)
+        return {**route, 'closing': args['close_id'], 'route_removed': True, 'already_finished': True,
+                'operator_receipt': 'done', 'rollout_format': proof['rollout_format'],
+                'identity': proof['identity']}
     if route.get('closing_self_archive'):
         return await finish_self_archive(state, args, route, timeout)
     try:
