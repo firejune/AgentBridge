@@ -304,9 +304,9 @@ fork·subagent는 `subagent_history_start_ordinal` 경계 또는 부모 snapshot
 Codex `open` / `register --new`는 권한 확인에 실패하면 라우트를 등록하지 않는다. 성공·실패 단계와 확인된 `approvalPolicy`, 샌드박스 유형을 stderr 한 줄에 출력한다.
 
 
-### 보관된 Codex 세션 다시 열기 (#343)
+### 보관된 Codex · Claude Desktop · Antigravity 세션 다시 열기 (#343, #345, #344)
 
-로컬 브릿지에서 `reopen NAME --project P --session UUID`를 실행한다. 프로젝트 회고 원장의 러너 세션이 하나로 확인될 때 UUID를 생략할 수 있다. 기본값은 저장된 작업 디렉터리와 제목이다. 예전 워크트리가 사라졌다면 기존 절대 경로를 `--cwd`로 지정한다. 사용 중인 이름이나 해당 스레드 또는 하위 스레드에 연결된 라우트는 거부한다. 번들 CLI로 복원한 뒤 활성 rollout과 큐 작업 디렉터리를 확인한다. 라우트 등록을 보류하고 `desktop_resume_required`를 반환한다. 정확한 복원 스레드가 안 보이면 Desktop을 다시 불러온다. 출력된 등록 명령을 실행한다. 첫 메시지가 “Queue paused because the turn was interrupted” 배너 아래에 계속 대기하면 해당 스레드에서 Resume을 한 번 누른다. 복원 결과가 불확실하면 `readback`을 확인한다. 보관된 Claude Desktop 세션은 Desktop 자체의 재개 링크를 한 번 열고 `isArchived=false`가 안정화 구간 동안 유지될 때까지 기다린다. 저장된 작업 디렉터리는 바꿀 수 없다. 복원이 확인되면 `stage: restored`와 종료 코드 0을 반환한다. 출력된 등록 명령으로 라우트를 등록한다. Antigravity는 #344에서 다룬다.
+로컬 브릿지에서 `reopen NAME --project P --session UUID`를 실행한다. 프로젝트 회고 원장의 러너 세션이 하나로 확인될 때 UUID를 생략할 수 있다. 기본값은 저장된 작업 디렉터리와 제목이다. Codex는 예전 워크트리가 사라졌다면 기존 절대 경로를 `--cwd`로 지정할 수 있으며, 사용 중인 이름이나 해당 스레드 또는 하위 스레드에 연결된 라우트는 거부한다. 번들 CLI로 복원한 뒤 활성 rollout과 큐 작업 디렉터리를 확인하고 라우트 등록을 보류한 채 `desktop_resume_required`를 반환한다(정확한 복원 스레드가 안 보이면 Desktop을 다시 불러온 뒤 출력된 등록 명령을 실행하고, 첫 메시지가 “Queue paused because the turn was interrupted” 배너 아래에 대기하면 Resume을 한 번 누른다). 보관된 Claude Desktop 세션은 Desktop 자체의 재개 링크를 한 번 열고 `isArchived=false`가 안정화 구간 동안 유지될 때까지 기다린다. 저장된 작업 디렉터리는 바꿀 수 없다. 복원이 확인되면 `stage: restored`와 종료 코드 0을 반환하고, 출력된 등록 명령으로 라우트를 등록한다. Antigravity는 실행 중인 대화와 다른 `--cwd`를 거부하고, `UpdateConversationAnnotations`(`archived: false`, 선택적 `title`)를 `mergeAnnotations: true`로 한 번 보낸 뒤 `GetAllCascadeTrajectories`로 확인하고 라우트를 등록한다(등록 실패 시 `recovery` 명령 출력). 복원 결과가 불확실하면 `readback`을 확인한다.
 
 ### 프로젝트 회고와 종료 (#139)
 

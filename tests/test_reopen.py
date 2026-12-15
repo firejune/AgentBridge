@@ -254,7 +254,7 @@ class ReopenTests(unittest.TestCase):
         self.assertFalse(result['registered'])
         self.unarchive.assert_not_called()
 
-    def test_claude_and_antigravity_refusals_use_local_records(self):
+    def test_claude_refusal_uses_local_records(self):
         self.execute('DELETE FROM threads')
         project = self.root / 'projects' / 'example'
         project.mkdir(parents=True)
@@ -262,11 +262,6 @@ class ReopenTests(unittest.TestCase):
         with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.root),
                                      'CLAUDE_DESKTOP_SESSIONS_DIR': str(self.root / 'no-desktop')}):
             self.assertIn('No Claude Desktop session maps', self.run_reopen()[1]['error'])
-        conversations = self.root / 'conversations'
-        conversations.mkdir()
-        (conversations / f'{self.sid}.db').touch()
-        with patch.dict(os.environ, {'AGY_HOME': str(self.root), 'CLAUDE_CONFIG_DIR': str(self.root / 'none')}):
-            self.assertIn('#344', self.run_reopen()[1]['error'])
         self.unarchive.assert_not_called()
 
     def save_metadata(self, data=None, **fields):
@@ -480,3 +475,305 @@ class NativeSettingsTests(unittest.TestCase):
             self.assertEqual(reopen.native_title('/fixture/codex', sid, root, 'Native title', lambda: 5),
                              'Native title')
             client.call.assert_called_once_with('thread/read', {'threadId': sid, 'includeTurns': False})
+
+
+class AntigravityReopenTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.broker = self.stack.enter_context(RunningBroker())
+        self.root = Path(self.broker.temp.name).resolve()
+        self.cwd = self.root / 'workspace'
+        self.cwd.mkdir()
+        self.other_cwd = self.root / 'other-workspace'
+        self.other_cwd.mkdir()
+        self.retros = Path(self.broker.state_dir) / 'retros'
+        self.retros.mkdir()
+        self.agy_home = self.root / 'agy-home'
+        (self.agy_home / 'conversations').mkdir(parents=True)
+        self.sid = str(uuid.uuid4())
+        (self.agy_home / 'conversations' / f'{self.sid}.db').touch()
+        self.patch(reopen.tempfile, 'gettempdir', return_value=str(self.root))
+        self.stack.enter_context(patch.dict(os.environ, {
+            'CODEX_HOME': str(self.root / 'no-codex'),
+            'CODEX_SQLITE_HOME': str(self.root / 'no-codex'),
+            'CLAUDE_CONFIG_DIR': str(self.root / 'no-claude'),
+            'AGY_HOME': str(self.agy_home),
+        }))
+        self.summaries = {
+            self.sid: {
+                'status': 'CASCADE_RUN_STATUS_IDLE',
+                'summary': 'Saved agy title',
+                'workspaces': [{'workspaceFolderAbsoluteUri': self.cwd.as_uri()}],
+                'annotations': {
+                    'archived': True,
+                    'archivalStatusTimestamp': '2026-12-14T20:03:11Z',
+                    'title': 'Saved agy title',
+                },
+            }
+        }
+        self.updates = []
+        self.ignore_unarchive = False
+        self.ignore_title = False
+        self.drop_on_readback = False
+        self.update_error = None
+        self.readback_error = None
+        self.patch(reopen.agy_live, 'discover_servers', side_effect=self.fake_discover)
+        self.rpc_mock = self.patch(reopen.agy_live, 'rpc_call', side_effect=self.fake_rpc)
+
+    def patch(self, obj, name, **kwargs):
+        return self.stack.enter_context(patch.object(obj, name, **kwargs))
+
+    def fake_discover(self, timeout=5):
+        return [{
+            'pid': 4242,
+            'ppid': 100,
+            'orphaned': False,
+            'app_dir': 'antigravity',
+            'host': 'desktop',
+            'add_dirs': (),
+            'url': 'http://127.0.0.1:59999',
+            'csrf': 'fixture-csrf',
+            'summaries': json.loads(json.dumps(self.summaries)),
+        }]
+
+    def fake_rpc(self, url, csrf, method, payload, timeout=5):
+        if method == 'UpdateConversationAnnotations':
+            self.updates.append(payload)
+            if self.update_error is not None:
+                raise self.update_error
+            cid = payload['cascadeId']
+            ann = payload.get('annotations') or {}
+            item = self.summaries.get(cid)
+            if item is not None:
+                current = dict(item.get('annotations') or {})
+                if 'archived' in ann and not self.ignore_unarchive:
+                    current['archived'] = ann['archived']
+                    current['archivalStatusTimestamp'] = '2026-12-14T20:03:16Z'
+                if 'title' in ann and not self.ignore_title:
+                    current['title'] = ann['title']
+                    item['summary'] = ann['title']
+                item['annotations'] = current
+            return {}
+        if method == 'GetAllCascadeTrajectories':
+            if self.readback_error is not None:
+                raise self.readback_error
+            data = json.loads(json.dumps(self.summaries))
+            if self.drop_on_readback:
+                data.pop(self.sid, None)
+            return {'trajectorySummaries': data}
+        raise AssertionError(f'Unexpected RPC method: {method}')
+
+    def ledger(self, *sessions):
+        rows = [{'project': 'demo', 'runner': 'worker', 'session': sid} for sid in sessions]
+        (self.retros / 'demo.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+    def run_reopen(self, *args, explicit=True):
+        argv = ['--socket', self.broker.path, 'reopen', 'worker', '--project', 'demo',
+                '--state-dir', self.broker.state_dir]
+        if explicit:
+            argv.extend(['--session', self.sid])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            status = bridge.main([*argv, *args])
+        return status, json.loads(out.getvalue())
+
+    def routes(self):
+        return self.broker.call('routes', project='demo')
+
+    def test_restore_success_via_retro_binds_route_and_preserves_title(self):
+        self.ledger(self.sid)
+        status, result = self.run_reopen(explicit=False)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result['stage'], 'complete')
+        self.assertTrue(result['restored'])
+        self.assertTrue(result['registered'])
+        self.assertFalse(result['uncertain'])
+        self.assertEqual(result['title'], 'Saved agy title')
+        self.assertEqual(result['cwd'], str(self.cwd))
+        self.assertEqual(self.updates, [{
+            'cascadeId': self.sid,
+            'annotations': {'archived': False},
+            'mergeAnnotations': True,
+        }])
+        self.assertEqual(len(self.routes()), 1)
+        self.assertEqual(self.routes()[0]['transport'], 'agy')
+        self.assertEqual(self.routes()[0]['session'], self.sid)
+
+    def test_title_override_merges_and_reads_back(self):
+        status, result = self.run_reopen('--title', 'Renamed agy title')
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result['stage'], 'complete')
+        self.assertEqual(result['title'], 'Renamed agy title')
+        self.assertEqual(self.updates, [{
+            'cascadeId': self.sid,
+            'annotations': {'archived': False, 'title': 'Renamed agy title'},
+            'mergeAnnotations': True,
+        }])
+
+    def test_differing_cwd_refused_and_same_cwd_allowed(self):
+        status, result = self.run_reopen('--cwd', str(self.other_cwd))
+        self.assertEqual(status, 1)
+        self.assertIn('cannot move to a different workspace', result['error'])
+        self.assertEqual(self.updates, [])
+        self.assertEqual(self.routes(), [])
+        status, result = self.run_reopen('--cwd', str(self.cwd))
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result['stage'], 'complete')
+
+    def test_running_conversation_refused_without_update(self):
+        self.summaries[self.sid]['status'] = 'CASCADE_RUN_STATUS_RUNNING'
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertIn('is running', result['error'])
+        self.assertFalse(result['restored'])
+        self.assertFalse(result['uncertain'])
+        self.assertEqual(self.updates, [])
+
+    def test_already_unarchived_and_archived_parent_refused(self):
+        self.summaries[self.sid]['annotations']['archived'] = False
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertIn('already unarchived', result['error'])
+        self.assertEqual(self.updates, [])
+        parent = str(uuid.uuid4())
+        self.summaries[parent] = {
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'summary': 'Parent',
+            'workspaces': [{'workspaceFolderAbsoluteUri': self.cwd.as_uri()}],
+            'annotations': {'archived': True},
+        }
+        self.summaries[self.sid]['trajectoryMetadata'] = {'parentConversationId': parent}
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertIn('archived parent', result['error'])
+        self.assertEqual(self.updates, [])
+
+    def test_occupied_route_and_bound_alias_refused_before_update(self):
+        self.broker.call('register', project='other', name='alias', transport='agy',
+                         cwd=str(self.cwd), session=self.sid)
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertEqual(result['stage'], 'routes')
+        self.assertIn('already binds this Antigravity session', result['error'])
+        self.assertEqual(self.updates, [])
+
+    def test_bound_descendant_refused_before_update(self):
+        child = str(uuid.uuid4())
+        self.summaries[child] = {
+            'status': 'CASCADE_RUN_STATUS_IDLE',
+            'summary': 'Child',
+            'workspaces': [{'workspaceFolderAbsoluteUri': self.cwd.as_uri()}],
+            'annotations': {},
+            'trajectoryMetadata': {'parentConversationId': self.sid},
+        }
+        self.broker.call('register', project='other', name='child', transport='agy',
+                         cwd=str(self.cwd), session=child)
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertEqual(result['stage'], 'routes')
+        self.assertIn('already binds this Antigravity session', result['error'])
+        self.assertEqual(self.updates, [])
+
+    def test_refusals_keep_native_ids_and_provider_errors_local(self):
+        self.summaries[self.sid]['status'] = 'CASCADE_RUN_STATUS_RUNNING'
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertNotIn(self.sid, result['error'])
+        self.summaries[self.sid]['status'] = 'CASCADE_RUN_STATUS_IDLE'
+        self.update_error = reopen.agy_live.DeliveryError('POST http://127.0.0.1:59999 pid 4242 timed out')
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertNotIn('127.0.0.1', result['error'])
+        self.assertNotIn('4242', result['error'])
+
+    def test_readback_failure_is_uncertain_and_never_retried(self):
+        self.ignore_unarchive = True
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertEqual(result['stage'], 'readback')
+        self.assertTrue(result['uncertain'])
+        self.assertFalse(result['restored'])
+        self.assertFalse(result['registered'])
+        self.assertEqual(result['readback'], f'session agy {self.sid}')
+        self.assertEqual(len(self.updates), 1)
+        self.assertEqual(self.routes(), [])
+
+    def test_uncertain_update_never_retried(self):
+        self.update_error = reopen.agy_live.DeliveryError('timed out')
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertEqual(result['stage'], 'unarchive')
+        self.assertTrue(result['uncertain'])
+        self.assertFalse(result['restored'])
+        self.assertFalse(result['registered'])
+        self.assertEqual(result['readback'], f'session agy {self.sid}')
+        self.assertEqual(len(self.updates), 1)
+        self.assertEqual(self.routes(), [])
+
+    def test_title_readback_mismatch_leaves_route_unregistered(self):
+        self.ignore_title = True
+        status, result = self.run_reopen('--title', 'Renamed agy title')
+        self.assertEqual(status, 1)
+        self.assertEqual(result['stage'], 'readback')
+        self.assertTrue(result['restored'])
+        self.assertFalse(result['uncertain'])
+        self.assertFalse(result['registered'])
+        self.assertIn('title readback differs', result['error'])
+        self.assertEqual(self.routes(), [])
+
+    def test_registration_failure_returns_recovery_command(self):
+        real_request = reopen.broker.request
+
+        def flaky_request(path, payload, **kwargs):
+            if payload.get('op') == 'register':
+                raise reopen.broker.BrokerConnectError('broker offline')
+            return real_request(path, payload, **kwargs)
+
+        self.patch(reopen.broker, 'request', side_effect=flaky_request)
+        status, result = self.run_reopen()
+        self.assertEqual(status, 1)
+        self.assertEqual(result['stage'], 'registration')
+        self.assertTrue(result['restored'])
+        self.assertFalse(result['registered'])
+        self.assertEqual(result['recovery'],
+                         f'register worker --project demo --transport agy --session {self.sid} --discover')
+
+    def test_archive_agy_drops_restore_confirmed_and_old_note(self):
+        self.summaries[self.sid]['annotations']['archived'] = False
+        closed = reopen.agy_live.archive_agy(self.sid)
+        self.assertEqual(closed['method'], 'archive')
+        self.assertTrue(closed['archived'])
+        self.assertNotIn('restore_confirmed', closed)
+        self.assertIn('reopen', closed['note'])
+
+    def test_mcp_reopen_agy_succeeds_and_hides_native_ids(self):
+        config = {'principal': 'owner', 'tunnel_id': 'test-tunnel', 'writes_enabled': True,
+                  'scopes': list(set(mcp_phase1.SCOPES.values())), 'state_dir': str(self.root / 'mcp'),
+                  'workspaces': {'demo': {'root': str(self.root), 'cwd': str(self.cwd),
+                                          'project': 'demo', 'agent_type': 'agy'}}}
+        backend = mcp_phase1.Backend(self.broker.path)
+        handle = 'as_' + 'b' * 32
+        session = {'id': handle, 'uuid': self.sid, 'alias': 'demo', 'workspace': config['workspaces']['demo'],
+                   'transport': 'agy', 'agent_type': 'agy', 'route': 'worker', 'sender': 'worker-replies',
+                   'registered': False}
+        self.broker.call('register', project='demo', name=session['sender'], cwd=str(self.cwd))
+        engine = mcp_phase1.Engine(config, backend, start=False)
+        self.addCleanup(engine.close)
+        with engine.transaction():
+            engine.db.execute('INSERT INTO owned_sessions VALUES (?,?,?)', (handle, 'owner', json.dumps(session)))
+        args = {'agent_session_id': handle, 'idempotency_key': 'reopen_agy_0000001', 'title': 'MCP restored'}
+
+        def tool(name, arguments):
+            request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                       'params': {'name': name, 'arguments': arguments}}
+            return mcp_server.handle(request, self.broker.path, engine)['result']['structuredContent']
+
+        accepted = tool('bridge_session_reopen', args)
+        self.assertTrue(accepted['ok'], accepted)
+        engine.tick()
+        outcome = tool('bridge_operation_get', {'operation_id': accepted['data']['operation_id']})
+        self.assertEqual(outcome['data']['status'], 'succeeded', outcome)
+        self.assertEqual(outcome['data']['result'], {'type': 'session_reopened', 'agent_session_id': handle})
+        self.assertNotIn(self.sid, json.dumps(outcome))
+        self.assertEqual({route['name'] for route in self.routes()}, {'worker', 'worker-replies'})

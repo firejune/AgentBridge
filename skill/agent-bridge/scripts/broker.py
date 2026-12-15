@@ -1480,8 +1480,16 @@ class State:
         if op == 'reopen-routes':
             project = identifier(args['project'])
             sessions = {str(uuid.UUID(sid)) for sid in args['sessions']}
+            # Without a transport, Codex and Claude reopen both read cross-project aliases.
+            transport = args.get('transport')
+            if transport is None:
+                transports = ('codex', 'claude-peer')
+            elif transport in ('codex', 'claude-peer', 'agy'):
+                transports = (transport,)
+            else:
+                raise ValueError(f'Unsupported reopen transport {transport!r}')
             return [route for route in self.endpoints.values() if route['project'] == project
-                    or (route['transport'] in ('codex', 'claude-peer') and route['session'] in sessions)]
+                    or (route['transport'] in transports and route['session'] in sessions)]
         if op in ('unregister', 'unregister-if-current', 'unregister-archived'):
             return self.unregister_route(args)
         if op == 'channel-bind':

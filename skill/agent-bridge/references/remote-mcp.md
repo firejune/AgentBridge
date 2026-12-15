@@ -135,11 +135,11 @@ both specified minima. Subsequent maintenance removes payload/result details but
 retains operation/key/hash tombstones for the ledger lifetime. Unknown/in-flight
 records are never aged out. Detail expiry cannot recycle a key.
 
-## Reopen a dedicated Codex session
+## Reopen a dedicated Codex or Antigravity session
 
-`bridge_session_reopen` uses the existing `bridge:session:create` scope. Pass the opaque `agent_session_id` of an archived dedicated Codex session owned by this connection and an `idempotency_key`. An optional `title` replaces the saved title and `timeout` sets the number of seconds (1–180, default 60). The operation only restores within the session's approved workspace and reuses the existing reply route. The local CLI accepts a workspace override. The remote tool inherits the saved workspace under the existing grant.
+`bridge_session_reopen` uses the existing `bridge:session:create` scope. Pass the opaque `agent_session_id` of an archived dedicated Codex or Antigravity session owned by this connection and an `idempotency_key`. An optional `title` replaces the saved title and `timeout` sets the number of seconds (1–180, default 60). The operation only restores within the session's approved workspace and reuses the existing reply route. The local CLI accepts a workspace override for Codex (Antigravity refuses a differing `--cwd`). The remote tool inherits the saved workspace under the existing grant.
 
-Poll `bridge_operation_get` for `kind: session_reopen`. A verified saved restore reports `BACKEND_UNAVAILABLE` and leaves registration to the local operator. The local operator reloads Desktop if the exact restored thread is not visible, then registers the route. If the first message stays queued under “Queue paused because the turn was interrupted”, the operator presses Resume once in that thread. Repeating the same key returns the existing operation. After an unknown outcome, ask the local operator to inspect the native archive and route status. Provider UUIDs and local paths stay local.
+Poll `bridge_operation_get` for `kind: session_reopen`. For Antigravity, a verified restore registers the route and completes with `result.type: session_reopened`. For Codex, a verified saved restore reports `BACKEND_UNAVAILABLE` and leaves registration to the local operator (reload Desktop if the exact restored thread is not visible, register the route, and press Resume once if queued under “Queue paused because the turn was interrupted”). Repeating the same key returns the existing operation. After an unknown outcome, ask the local operator to inspect the native archive and route status. Provider UUIDs and local paths stay local.
 
 ## Session model selection
 

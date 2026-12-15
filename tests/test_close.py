@@ -252,7 +252,9 @@ class ArchiveAgyTests(unittest.TestCase):
     def test_archives_idle_conversation_and_reads_it_back(self):
         with FakeAgyServer(self.root, self.sid) as fake, self.env(fake):
             closed = agy_live.archive_agy(fake.other_sid)
-        self.assertEqual((closed['method'], closed['restore_confirmed']), ('archive', False))
+        self.assertEqual(closed['method'], 'archive')
+        self.assertNotIn('restore_confirmed', closed)
+        self.assertIn('reopen', closed['note'])
         self.assertEqual(closed['archived_at'], '2026-10-24T09:16:35Z')
         sent = [b for p, _, b in fake.requests if p.endswith('/UpdateConversationAnnotations')]
         self.assertEqual(sent, [{'cascadeId': fake.other_sid, 'annotations': {'archived': True}, 'mergeAnnotations': True}])
