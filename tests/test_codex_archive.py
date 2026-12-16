@@ -230,6 +230,9 @@ class CodexArchiveTests(unittest.TestCase):
         config.write_text('not = [toml')
         self.assertEqual(archive.configured_mcp_commands(config), set())
         self.assertEqual(archive.configured_mcp_commands(self.cwd.parent / 'missing.toml'), set())
+        config.write_text('[mcp_servers.game]\ncommand = "/opt/bin/bun"\n')
+        with patch.object(archive, 'tomllib', None):
+            self.assertEqual(archive.configured_mcp_commands(config), set())
 
     def test_close_ignores_a_configured_mcp_server_desktop_started_in_the_thread_folder(self):
         self.cwd.mkdir(parents=True)

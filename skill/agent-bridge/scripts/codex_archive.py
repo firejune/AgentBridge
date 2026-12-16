@@ -9,7 +9,6 @@ import shlex
 import sqlite3
 import subprocess
 import time
-import tomllib
 import uuid
 
 import codex_preview
@@ -18,6 +17,11 @@ import codex_rollout
 import route_store
 import sessions
 import wt
+
+try:
+    import tomllib
+except ImportError:  # Python 3.10: no MCP server is exempt.
+    tomllib = None
 
 MIN_AGE = 24 * 60 * 60
 NATIVE_ERRORS = (ValueError, OSError, subprocess.TimeoutExpired)
@@ -122,6 +126,8 @@ def configured_mcp_commands(config=None):
 
     Desktop starts each one in the thread's folder. Anything unreadable exempts nothing.
     """
+    if tomllib is None:
+        return set()
     if config is None:
         config = codex_queue.default_stores()[0].parent / 'config.toml'
     try:
