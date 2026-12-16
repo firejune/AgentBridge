@@ -9,6 +9,7 @@ import shlex
 import sqlite3
 import subprocess
 import time
+import tomllib
 import uuid
 
 import codex_preview
@@ -116,12 +117,39 @@ def preview_snapshot(path, *, include_rollouts=False):
 DESKTOP_HELPER = codex_queue.APP / 'Contents/Resources/cua_node/bin/node_repl'
 
 
-def desktop_helpers(rows):
-    """PIDs among lsof rows that are Desktop's per-thread helpers: the bundled binary run by the queue owner.
+def configured_mcp_commands(config=None):
+    """Exact command lines of the stdio MCP servers in the default Codex config.
 
-    Anything unverified is not exempt: no single Desktop owner, another parent, another binary.
+    Desktop starts each one in the thread's folder. Anything unreadable exempts nothing.
     """
-    candidates = sorted({pid for pid, command, _ in rows if command == DESKTOP_HELPER.name})
+    if config is None:
+        config = codex_queue.default_stores()[0].parent / 'config.toml'
+    try:
+        servers = tomllib.loads(Path(config).read_text()).get('mcp_servers', {})
+    except (OSError, ValueError):
+        return set()
+    commands = set()
+    for server in servers.values() if isinstance(servers, dict) else ():
+        command, args = (server.get('command'), server.get('args', [])) if isinstance(server, dict) else (None, None)
+        if (isinstance(command, str) and command and isinstance(args, list)
+                and all(isinstance(arg, str) for arg in args)):
+            commands.add(' '.join([command, *args]))
+    return commands
+
+
+def desktop_helpers(rows):
+    """PIDs among lsof rows that are Desktop's per-thread helpers run by the queue owner.
+
+    These are the bundled node_repl and the stdio MCP servers named in the Codex config.
+    Anything unverified is not exempt: no single Desktop owner, another parent, another command line.
+    """
+    try:
+        mcp = configured_mcp_commands()
+    except ValueError:
+        mcp = set()
+    allowed = {str(DESKTOP_HELPER), *mcp}
+    names = {Path(command.split(' ', 1)[0]).name for command in allowed}
+    candidates = sorted({pid for pid, command, _ in rows if command in names})
     if not candidates:
         return set()
     read = codex_queue.checked_output
@@ -136,7 +164,7 @@ def desktop_helpers(rows):
     for line in listing.splitlines():
         fields = line.split(None, 3)
         if (len(fields) == 4 and fields[1] == owner[0] and fields[2] == str(os.getuid())
-                and fields[3] == str(DESKTOP_HELPER)):
+                and fields[3] in allowed):
             helpers.add(int(fields[0]))
     return helpers
 

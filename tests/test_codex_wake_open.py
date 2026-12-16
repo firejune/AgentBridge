@@ -146,6 +146,19 @@ class DesktopWakeAttestationTests(unittest.TestCase):
         with self.assertRaises(codex_wake_open.WakeError):
             self.feed(startup_records(model='other-model'))
 
+    def test_desktop_reasoning_configuration_update_inside_the_turn_still_attests(self):
+        # Desktop 26.1212 writes this response item between the queued input and the answer.
+        startup = startup_records()
+        startup.insert(-2, {'type': 'response_item', 'payload': {
+            'type': 'configuration_update', 'reasoning': {'effort': 'medium'}}})
+        self.assertEqual(self.feed(startup)[0]['turn_id'], TURN)
+
+    def test_unknown_response_item_inside_the_turn_cannot_attest(self):
+        startup = startup_records()
+        startup.insert(-2, {'type': 'response_item', 'payload': {'type': 'function_call'}})
+        with self.assertRaises(codex_wake_open.WakeError):
+            self.feed(startup)
+
     def test_final_marker_with_extra_text_cannot_attest(self):
         startup = startup_records()
         startup[-2]['payload']['item']['content'][0]['text'] = REPLY + ' Extra text.'

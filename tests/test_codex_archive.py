@@ -220,6 +220,41 @@ class CodexArchiveTests(unittest.TestCase):
         self.assertEqual(self.calls, [('thread/archive', root)])
         self.assertEqual((result['closed'], result['count']), (True, 1))
 
+    def test_configured_stdio_mcp_servers_are_read_as_exact_command_lines(self):
+        config = self.cwd.parent / 'config.toml'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('[mcp_servers.game]\ncommand = "/opt/bin/bun"\nargs = ["/srv/game/mcp.ts"]\n'
+                          '[mcp_servers.remote]\nurl = "https://example.invalid/mcp"\n'
+                          '[mcp_servers.bad]\ncommand = "/opt/bin/tool"\nargs = [1]\n')
+        self.assertEqual(archive.configured_mcp_commands(config), {'/opt/bin/bun /srv/game/mcp.ts'})
+        config.write_text('not = [toml')
+        self.assertEqual(archive.configured_mcp_commands(config), set())
+        self.assertEqual(archive.configured_mcp_commands(self.cwd.parent / 'missing.toml'), set())
+
+    def test_close_ignores_a_configured_mcp_server_desktop_started_in_the_thread_folder(self):
+        self.cwd.mkdir(parents=True)
+        root = self.add(1)
+        route = self.route(root)
+        self.register(route)
+        uid, mcp = archive.os.getuid(), '/opt/bin/bun /srv/game/mcp.ts'
+        listing = f'  51 900 {uid} {mcp}\n'
+        owner = patch.object(archive.codex_queue, 'desktop_queue_owner', return_value=('900', '899', 'Codex'))
+        stores = patch.object(archive.codex_queue, 'default_stores', return_value=(self.db, self.db))
+        configured = patch.object(archive, 'configured_mcp_commands', return_value={mcp})
+        cases = (('an MCP server another parent started', listing.replace(' 900 ', ' 901 ', 1)),
+                 ('the same binary with other arguments', listing.replace('mcp.ts', 'other.ts', 1)))
+        self.holders.return_value = [(51, 'bun', str(self.cwd))]
+        for label, table in cases:
+            with self.subTest(label), owner, stores, configured, patch.object(
+                    archive.codex_queue, 'checked_output', return_value=table):
+                result = archive.close(route, self.routes, 1)
+                self.assertEqual(result['results'][0]['refusals'][0]['reason'], 'running_process_cwd')
+                self.assertEqual(self.calls, [])
+        with owner, stores, configured, patch.object(archive.codex_queue, 'checked_output', return_value=listing):
+            result = archive.close(route, self.routes, 1)
+        self.assertEqual(self.calls, [('thread/archive', root)])
+        self.assertTrue(result['closed'])
+
     def test_close_never_writes_codex_state_when_desktop_holds_the_writer(self):
         def held(method, sid):
             raise archive.sessions.CodexRpcError(method, {
