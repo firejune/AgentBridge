@@ -288,7 +288,8 @@ class _Attestation:
                     or payload.get('root_turn_id') != self.turn or payload.get('last_agent_message') != MARKER):
                 raise WakeError(EVIDENCE_ERROR)
             return {'model': self.model, 'permission_settings': self.permissions, 'turn_id': self.turn}
-        elif kind == 'response_item' and payload.get('type') not in ('additional_tools', 'message', 'reasoning'):
+        elif kind == 'response_item' and payload.get('type') not in (
+                'additional_tools', 'configuration_update', 'message', 'reasoning'):
             raise WakeError(EVIDENCE_ERROR)
         return None
 
