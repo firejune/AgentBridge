@@ -491,6 +491,8 @@ If the operator has already removed the route, finish returns exit 0 and `alread
 
 When no operator will take the handoff, for example because the operator chat was archived or the dispatch failed, archive the thread natively in Codex and then run `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`, which verifies that native archive before it removes the route. The former `--saved-state` release, which wrote the archive bit into Codex state from outside, was removed (#212): Codex never archived those threads, so `codex unarchive` and the Codex queue refused them. `--finish --saved-state` now exits 1 with that reason. An explicit `--handoff` checks the enrolled operator before it reserves the route and refuses when the operator cannot be reached over IPC.
 
+With `prefer_native_for_direct` enabled, a terminal descendant whose exact Desktop writer refusal and unchanged rollout were verified can be deferred to the root archive. `close-operator` rechecks the reviewed subtree, workspace processes, descendant queues, and turn stability before returning the root. Use the same root archive and finish commands. Finish keeps the route if the root or any descendant lacks verified native archive evidence.
+
 Run the supplied `close-operator MESSAGE_ID` in the enrolled chat to claim the control request. It verifies enrollment, caller thread and the broker’s exact closing target and generation. Then verify the native target, archive it and finish with the returned identifiers. After verified route removal, `operator_receipt: needs_reconciliation` and exit 1 mean the completion receipt needs to be recorded manually. Inspect the archive and route before resolving the control message.
 
 ## Reopening a Codex session

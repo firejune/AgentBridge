@@ -56,6 +56,7 @@ PROVIDER_NOTICE_KEY_PREFIXES = tuple(event + ':' for event in (
     provider_failures.UNSAFE, provider_failures.UNCERTAIN, codex_turn_errors.EVENT))
 CLOSE_OPERATOR_FILE = 'close-operator.json'
 CLOSE_OPERATOR_GUARD_VERSION = 1
+CLOSE_OPERATOR_CASCADE_GUARD_VERSION = 1
 CLOSING_ROUTE_ERROR = 'Codex route is closing'
 CODEX_STOP_TTL = 30
 CODEX_STOP_LIMIT = 256
@@ -2042,6 +2043,8 @@ class State:
                 raise ValueError('Codex route is closing; inspect the existing archive handoff')
             return {'route': current, 'message': self.close_message(current['closing'])}
         native_root_only = native_scope is not None
+        if 'cascade' in args and not native_root_only:
+            raise ValueError('A Codex archive cascade requires a reviewed subtree')
         operator = None if self_archive else self.close_operator(prefer_native_for_direct=native_root_only)
         if self_archive and not native_root_only:
             raise ValueError('Codex self-archive requires a reviewed subtree')
@@ -2050,10 +2053,12 @@ class State:
         self.check_close_scope(current, operator)
         cascade = None
         if native_root_only:
-            if self_archive and 'cascade' in args:
-                if self.close_operator(prefer_native_for_direct=True) is not None:
+            if 'cascade' in args:
+                if self_archive and self.close_operator(prefer_native_for_direct=True) is not None:
                     raise ValueError('The enrolled Codex close operator is preferred for this route')
                 cascade = self.check_cascade_review(current, native_scope, args['cascade'])
+                if not self_archive and not cascade['closing_cascade_deferred']:
+                    raise ValueError('A Codex operator cascade requires deferred descendants')
             else:
                 self.check_native_close(current, native_scope)
         if args.get('check_only') is True:
@@ -2061,10 +2066,10 @@ class State:
         route = dict(current, closing=str(uuid.uuid4()))
         if native_root_only:
             route['closing_native_scope'] = native_scope
+        if cascade is not None:
+            route.update(cascade)
         if self_archive:
             route['closing_self_archive'] = True
-            if cascade is not None:
-                route.update(cascade)
             if 'retro' in args:
                 stage_close_retro(self, route, args['retro'])
         route = self.routing_change('endpoints', key, route)
@@ -2173,6 +2178,12 @@ class State:
         operator = self.close_operator(prefer_native_for_direct=native_scope is not None)
         if operator != {'route': message['route'], 'sender': message['return_route']}:
             raise ValueError('Enrolled Codex close operator changed; closing route kept')
+        if 'closing_reviewed_descendants' in target:
+            reviewed = target['closing_reviewed_descendants']
+            deferred = target['closing_cascade_deferred']
+            codex_archive.self_archive_scope(target, reviewed, deferred, native_scope)
+            self.check_native_routes(target, reviewed)
+            return {**request, 'native_scope': native_scope, 'cascade': {'reviewed': reviewed, 'deferred': deferred}}
         if native_scope is not None:
             self.check_native_close(target, native_scope)
             return {**request, 'native_scope': native_scope}
@@ -2186,6 +2197,9 @@ class State:
         version = args.get('native_guard_version')
         if 'native_scope' in request and (type(version) is not int or version != CLOSE_OPERATOR_GUARD_VERSION):
             raise ValueError('Guarded Codex close requires an updated close-operator CLI. Closing route kept.')
+        version = args.get('cascade_guard_version')
+        if 'cascade' in request and (type(version) is not int or version != CLOSE_OPERATOR_CASCADE_GUARD_VERSION):
+            raise ValueError('Codex operator cascade requires an updated close-operator CLI. Closing route kept.')
         if message['state'] not in ('dispatching', 'submitted', 'uncertain'):
             raise ValueError('Codex close request cannot be claimed again')
         self.status(message, 'in_progress', 'Enrolled Codex operator accepted the native archive handoff')
@@ -2243,6 +2257,8 @@ async def finish_close(state, args, *, requeue=False):
                 'identity': proof['identity']}
     if route.get('closing_self_archive'):
         return await finish_self_archive(state, args, route, timeout)
+    if 'closing_reviewed_descendants' in route:
+        return await state.serialized(commit_operator_cascade, state, args, route, timeout)
     try:
         proof = await asyncio.wait_for(asyncio.to_thread(codex_preview.verify_archive, route), timeout)
     except asyncio.TimeoutError:
@@ -2667,6 +2683,21 @@ def check_close_commit(state, args, route):
 async def commit_close(state, args, route):
     check_close_commit(state, args, route)
     return await commit_verified_close(state, route)
+
+
+async def commit_operator_cascade(state, args, route, timeout):
+    check_close_commit(state, args, route)
+    report, error = await read_self_archive(route, timeout)
+    if error is not None:
+        raise ValueError(f'Codex native subtree verification failed ({error}); closing route kept')
+    if not report['complete']:
+        raise ValueError('Codex native subtree archive is incomplete; closing route kept. '
+                         'Rerun the same finish command after verifying the subtree in Codex Desktop.')
+    state.check_native_routes(route, [row['id'] for row in report['results'][:-1]])
+    result = await commit_verified_close(state, route)
+    root = report['results'][-1]
+    return {**result, **self_archive_fields(report),
+            **{key: root[key] for key in ('rollout_format', 'identity') if key in root}}
 
 
 async def commit_verified_close(state, route):

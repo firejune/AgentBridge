@@ -324,7 +324,9 @@ class CodexArchiveTests(unittest.TestCase):
                                          'The parent was not archived and the route is kept.')
         child_receipt, parent_receipt = result['results']
         self.assertEqual((child_receipt['id'], child_receipt['status'], child_receipt['reason']),
-                         (child, 'not_archived', 'desktop_holds_thread'))
+                         (child, 'refused', 'descendant_turn_unknown'))
+        self.assertEqual(child_receipt['provider_error'],
+                         {'kind': 'rpc_rejected', 'code': -32600, 'active_writer': True})
         self.assertEqual(parent_receipt, {'id': root, 'status': 'descendant_not_archived'})
         self.assertEqual(self.db.read_bytes(), before)
         self.assertTrue((self.sessions / f'{child}.jsonl').is_file())

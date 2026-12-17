@@ -675,7 +675,7 @@ def close_participant(args):
                   'closed': True, 'session': closed['session'], 'close_id': closed['closing']}
         result.update({key: closed[key] for key in ('route_removed', 'correspondence_cleanup',
                        'cleanup_error', 'route_error', 'operator_receipt', 'operator_error',
-                       'rollout_format', 'identity', 'already_finished') if key in closed})
+                       'rollout_format', 'identity', 'already_finished', 'root_archived', 'count', 'results') if key in closed})
         return close_worktree(args, result, closed)
     route = registered_route(args)
     if args.expect_session and str(uuid.UUID(args.expect_session)) != route['session']:
@@ -788,8 +788,8 @@ def close_registered_participant(args, address, route, *, self_archive_timeout):
                 return queue_archive_refusal(result, error)
     if result.get('status') == 'awaiting_native_archive':
         scope = result.pop('native_scope')
+        cascade = result.pop('cascade', None)
         if self_archive:
-            cascade = result.pop('cascade')
             # The process scan exempts the calling CLI's PID.
             try:
                 codex_archive.check_native_operator_processes(route, scope, cascade=cascade)
@@ -841,11 +841,11 @@ def close_registered_participant(args, address, route, *, self_archive_timeout):
                     'count': result['count'] + int(finished['archived'])}
         try:
             prepare_archive_handoff(args, address, route, expected_operator=operator, native_scope=scope,
-                                    check_only=True)
+                                    cascade=cascade, check_only=True)
             if retro is not None:
                 result.update(record_retro(args, retro))
             result.update(prepare_archive_handoff(args, address, route, expected_operator=operator,
-                                                  native_scope=scope))
+                                                  native_scope=scope, cascade=cascade))
         except (broker.BrokerResponseError, OSError):
             result.update(status='native_archive_preparation_unconfirmed', route_removed=False,
                           operator_error='Native archive handoff could not be confirmed; inspect the route')
@@ -978,11 +978,14 @@ def preflight_native_close_operator(args, target, *, explicit=False):
     return operator
 
 
-def prepare_archive_handoff(args, address, route, *, expected_operator=None, native_scope=None, check_only=False):
+def prepare_archive_handoff(args, address, route, *, expected_operator=None, native_scope=None, cascade=None,
+                            check_only=False):
     expected = {key: value for key, value in route.items() if key not in ('closing', 'closing_native_scope')}
     request = {'op': 'close-prepare', **address, 'expected_route': expected}
     if native_scope is not None:
         request.update(native_scope=native_scope, expected_operator=expected_operator)
+    if cascade is not None:
+        request['cascade'] = cascade
     if check_only:
         request['check_only'] = True
     prepared = broker.request(args.socket, request)
@@ -1558,10 +1561,20 @@ def close_operator_command(args):
         raise ValueError('Run close-operator from the enrolled Codex Desktop chat')
     request = broker.request(args.socket, {'op':'close-operator', 'id':str(uuid.UUID(args.id)),
                               'operator_session':str(uuid.UUID(caller)),
-                              'native_guard_version':broker.CLOSE_OPERATOR_GUARD_VERSION})
+                              'native_guard_version':broker.CLOSE_OPERATOR_GUARD_VERSION,
+                              'cascade_guard_version':broker.CLOSE_OPERATOR_CASCADE_GUARD_VERSION})
     target = request['target']
+    cascade = request.get('cascade')
     if 'native_scope' in request:
-        codex_archive.check_native_operator_processes(target, request['native_scope'])
+        codex_archive.check_native_operator_processes(target, request['native_scope'], cascade=cascade)
+    if cascade is not None:
+        scoped_target = {**target, 'closing_native_scope': request['native_scope'],
+                         'closing_reviewed_descendants': cascade['reviewed'],
+                         'closing_cascade_deferred': cascade['deferred']}
+        try:
+            codex_archive.check_cascade_quiescence(scoped_target, time.monotonic() + broker.SELF_ARCHIVE_TIMEOUT)
+        except codex_archive.DescendantRefusal as error:
+            raise ValueError(f"{error.fields['reason']}. Closing route kept.") from None
     output({key: target[key] for key in ('project', 'name', 'session', 'cwd')}
            | {'close_id': request['close_id']})
     return 0
