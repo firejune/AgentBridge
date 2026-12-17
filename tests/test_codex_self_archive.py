@@ -172,6 +172,10 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prepared['results'][0]['status'], 'deferred_active_writer')
         self.saved.assert_called_once_with('thread/archive', {'threadId': child[0]})
         self.assertEqual(json.loads(self.store.path.read_text())['version'], 8)
+        # Repeating the close returns the reserved handoff instead of a changed-endpoint refusal.
+        code, repeated = await self.cascade_close()
+        self.assertEqual((code, repeated.get('status'), repeated.get('operator_message_id')),
+                         (1, 'awaiting_native_archive', prepared['operator_message_id']), repeated)
         self.state = broker.State(store=self.store)
         mid = prepared['operator_message_id']
         with self.assertRaisesRegex(ValueError, 'updated close-operator'):

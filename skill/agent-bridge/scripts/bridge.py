@@ -980,7 +980,7 @@ def preflight_native_close_operator(args, target, *, explicit=False):
 
 def prepare_archive_handoff(args, address, route, *, expected_operator=None, native_scope=None, cascade=None,
                             check_only=False):
-    expected = {key: value for key, value in route.items() if key not in ('closing', 'closing_native_scope')}
+    expected = route_store.route_record(route)
     request = {'op': 'close-prepare', **address, 'expected_route': expected}
     if native_scope is not None:
         request.update(native_scope=native_scope, expected_operator=expected_operator)
