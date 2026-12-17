@@ -425,7 +425,8 @@ def self_archive_readback(route):
     # Version 4/5 reservations without a reviewed list have already matched
     # the original full-membership digest, so none of their members are late.
     late = descendants.difference(reviewed) if reviewed is not None else set()
-    cascade = deferred and route.get('closing_self_archive_enqueued')
+    operator_cascade = reviewed is not None and not route.get('closing_self_archive')
+    cascade = deferred and (operator_cascade or route.get('closing_self_archive_enqueued'))
     for sid in members:
         bit = snapshot.rows[sid]['archived']
         proof = archive_row_proof(snapshot, sid)
@@ -614,10 +615,8 @@ def archive_group(binary, path, directory, prefix, item, timeout, close_route=No
             if any(not archive_row_proof(before, key)['verified'] for key in subtrees[sid] - deferred):
                 check['status'] = 'descendant_not_archived'
                 return None
-            # An already-proven root needs no operator. Only a reviewed
-            # self-archive with unfinished deferred rows still needs the
-            # broker's readback reservation; it checks the bit before enqueue.
-            pending_cascade = sid == root and defer_native_root and self_archive and deferred
+            # A proven root still needs subtree readback if deferred rows remain.
+            pending_cascade = sid == root and defer_native_root and deferred
             if already_archived and not pending_cascade:
                 check['status'] = 'already_archived'
                 return None
@@ -689,7 +688,7 @@ def archive_group(binary, path, directory, prefix, item, timeout, close_route=No
             if (error or {}).get('shutdown_unconfirmed'):
                 receipt.setdefault('status', 'provider_shutdown_unconfirmed')
             receipt.setdefault('status', 'archived' if proof['verified'] and not missing else 'not_archived')
-            if self_archive and error:
+            if defer_native_root and error:
                 if (receipt['status'] == 'not_archived' and not row['archived'] and not missing and not late
                         and error == {'kind': 'rpc_rejected', 'code': -32600, 'active_writer': True}
                         and after.descendants(sid) == subtrees[sid]
@@ -698,7 +697,7 @@ def archive_group(binary, path, directory, prefix, item, timeout, close_route=No
                     require_terminal(after, sid)
                     receipt['status'] = 'deferred_active_writer'
                     deferred.add(sid)
-                elif receipt['status'] == 'archived':
+                elif self_archive and receipt['status'] == 'archived':
                     receipt['status'] = 'provider_archive_unconfirmed'
         except DescendantRefusal as error:
             receipt.update(status='refused', **error.fields)
@@ -744,6 +743,7 @@ def close(route, directory, timeout, *, prefer_native=None):
         raise ValueError('Codex native thread workspace or identity does not match the route')
     guard = Protections(directory, close_route=route)
     item = group(snapshot, guard, sid, 'explicit_close')
+    preference = False
     if item['refusals']:
         results, stopped = [{'id': sid, 'status': 'refused', 'refusals': item['refusals']}], False
     else:
@@ -776,7 +776,11 @@ def close(route, directory, timeout, *, prefer_native=None):
     elif final.get('reason') == 'desktop_holds_thread':
         note = 'Codex Desktop holds this thread; it was not archived and the route is kept.'
     elif final.get('status') == 'descendant_not_archived' and any(
-            result.get('reason') == 'desktop_holds_thread' and result.get('archived') is False for result in results):
+            result.get('archived') is False
+            and (result.get('reason') == 'desktop_holds_thread'
+                 or (preference is True and 'descendant_state' in result
+                     and (result.get('provider_error') or {}).get('active_writer')))
+            for result in results):
         note = 'Codex Desktop holds an unarchived descendant. The parent was not archived and the route is kept.'
     incomplete = any(result['status'] not in ('archived', 'already_archived') for result in results)
     result = {'closed': archived, 'method': 'archive', 'archived': archived,
@@ -788,12 +792,13 @@ def close(route, directory, timeout, *, prefer_native=None):
         result.update(status='awaiting_native_archive',
                       native_scope=native_handoff_digest(path, item['descendants']),
                       note='The enrolled Codex Desktop operator archives the root.')
-        if preference == 'self_archive':
-            held = sorted(row['id'] for row in results if row['status'] == 'deferred_active_writer')
+        held = sorted(row['id'] for row in results if row['status'] == 'deferred_active_writer')
+        if preference == 'self_archive' or held:
             deferred = sorted(held + [row['id'] for row in results if row['status'] == 'deferred_cascade_ancestor'])
             result.update(cascade={'reviewed': item['descendants'], 'deferred': deferred, 'held': held},
-                          native_scope=cascade_digest(path, route, snapshot, item['descendants'], deferred),
-                          note='The root self-archive covers the reviewed Codex subtree.')
+                          native_scope=cascade_digest(path, route, snapshot, item['descendants'], deferred))
+            result['note'] = ('The root self-archive covers the reviewed Codex subtree.' if preference == 'self_archive'
+                              else 'The enrolled Codex Desktop operator archives the reviewed subtree through its root.')
     elif (refusal := next((row for row in results if 'descendant_state' in row), None)):
         result.update(status='not_archived', archive_path='not_archived')
         result.update({key: refusal[key] for key in ('reason', 'descendant', 'descendant_state')})

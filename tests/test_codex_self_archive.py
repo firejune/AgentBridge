@@ -146,6 +146,82 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             db.execute('INSERT INTO thread_spawn_edges VALUES (?, ?)', (parent or self.sid, sid))
         return sid, path
 
+    def configure_operator_cascade(self):
+        self.configure_cascade()
+        self.operator_sid = str(uuid.uuid4())
+        self.patch(route_store.sessions, 'inspect_session',
+                   side_effect=lambda provider, sid, *args, **kwargs: {'session': {'id': sid, 'cwd': str(self.cwd)}})
+        self.state.action({'op': 'register', 'project': 'p', 'name': 'operator', 'transport': 'codex',
+                           'cwd': str(self.cwd), 'session': self.operator_sid})
+        config = self.store.directory / broker.CLOSE_OPERATOR_FILE
+        config.write_text(json.dumps({'project': 'p', 'name': 'operator', 'session': self.operator_sid,
+                                      'sender': 'caller', 'prefer_native_for_direct': True}), encoding='utf-8')
+        config.chmod(0o600)
+        self.patch(bridge.codex_live, 'deliver', return_value={'delivery_mode': 'idle', 'turn_id': 'fixture'})
+
+    async def claim_operator_cascade(self, prepared):
+        with mock.patch.dict(os.environ, {'CODEX_THREAD_ID': self.operator_sid}):
+            return await asyncio.to_thread(run, ['--socket', str(self.cwd.parent / 'fixture.sock'),
+                                                 'close-operator', prepared['operator_message_id']])
+
+    async def test_operator_cascade_verifies_whole_subtree_after_restart(self):
+        self.configure_operator_cascade()
+        child = self.add_cascade_child()
+        _, prepared = await self.cascade_close()
+        self.assertEqual(prepared.get('status'), 'awaiting_native_archive', prepared)
+        self.assertEqual(prepared['results'][0]['status'], 'deferred_active_writer')
+        self.saved.assert_called_once_with('thread/archive', {'threadId': child[0]})
+        self.assertEqual(json.loads(self.store.path.read_text())['version'], 8)
+        # Repeating the close returns the reserved handoff instead of a changed-endpoint refusal.
+        code, repeated = await self.cascade_close()
+        self.assertEqual((code, repeated.get('status'), repeated.get('operator_message_id')),
+                         (1, 'awaiting_native_archive', prepared['operator_message_id']), repeated)
+        self.state = broker.State(store=self.store)
+        mid = prepared['operator_message_id']
+        with self.assertRaisesRegex(ValueError, 'updated close-operator'):
+            self.state.claim_close({'id': mid, 'operator_session': self.operator_sid, 'native_guard_version': 1})
+        code, claim = await self.claim_operator_cascade(prepared)
+        self.assertEqual((code, claim.get('session')), (0, self.sid), claim)
+        self.record_native_archive()
+        self.archive_cascade_child(child)
+        code, finished = await self.cascade_finish(prepared)
+        self.assertEqual((code, finished.get('route_removed'), finished.get('operator_receipt')), (0, True, 'done'))
+        self.assertEqual(finished['count'], 2)
+        self.assertEqual({row['method'] for row in finished['results']}, {'root_cascade'})
+        self.enqueue.assert_not_called()
+
+    async def test_operator_cascade_refuses_nonterminal_child(self):
+        self.configure_operator_cascade()
+        self.add_cascade_child(events=[('task_started', '1')])
+        code, refused = await self.cascade_close()
+        self.assertEqual((code, refused.get('reason')), (1, 'descendant_turn_open'), refused)
+        self.assertNotIn('operator_message_id', refused)
+        self.assertNotIn('closing', self.state.endpoints[('p', 'target')])
+
+    async def test_operator_cascade_claim_refuses_changed_child(self):
+        self.configure_operator_cascade()
+        sid, path = self.add_cascade_child()
+        _, prepared = await self.cascade_close()
+        self.assertEqual(prepared.get('status'), 'awaiting_native_archive', prepared)
+        self.sleep.side_effect = lambda _: self.write_rollout(path, sid, ('task_started', '2'), ('task_complete', '2'))
+        code, refused = await self.claim_operator_cascade(prepared)
+        self.assertEqual(code, 1, refused)
+        self.assertIn('descendant_turn_unknown', refused['error'])
+        self.assertIn('closing', self.state.endpoints[('p', 'target')])
+
+    async def test_operator_cascade_finish_keeps_route_when_child_is_unarchived(self):
+        self.configure_operator_cascade()
+        self.add_cascade_child()
+        _, prepared = await self.cascade_close()
+        self.assertEqual(prepared.get('status'), 'awaiting_native_archive', prepared)
+        self.assertEqual((await self.claim_operator_cascade(prepared))[0], 0)
+        self.record_native_archive()
+        code, pending = await self.cascade_finish(prepared)
+        self.assertEqual(code, 1, pending)
+        self.assertIn('subtree archive is incomplete', pending['error'])
+        self.assertIn('closing', self.state.endpoints[('p', 'target')])
+        self.assertEqual(self.state.get(prepared['operator_message_id'])['state'], 'in_progress')
+
     def archive_cascade_child(self, child, *, move=True):
         sid, path = child
         if move:

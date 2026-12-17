@@ -505,6 +505,8 @@ Codex 직접 자기 보관에서 큐 접수가 불확실하거나 제한 시간 
 
 담당자 채팅이 보관됐거나 전달이 실패해서 인계를 받을 담당자가 없으면 Codex에서 스레드를 네이티브로 보관한 뒤 `close NAME --project PROJECT --finish CLOSE_ID --expect-session UUID`를 실행한다. 이 명령은 네이티브 보관을 확인한 뒤 라우트를 제거한다. 외부에서 Codex 상태에 보관 비트를 기록하던 `--saved-state` 해제는 제거됐다(#212). Codex가 실제로 보관한 적이 없어 `codex unarchive`와 Codex 큐가 그 스레드를 거부했기 때문이다. 이제 `--finish --saved-state`는 그 사유와 함께 종료 코드 1로 끝난다. 명시적 `--handoff`는 라우트를 예약하기 전에 등록된 담당자를 확인하고, IPC로 닿지 않으면 거부한다.
 
+`prefer_native_for_direct`가 켜져 있으면 Desktop의 정확한 writer 거절이 확인되고 턴이 종료된 자식의 롤아웃이 그대로일 때 루트 보관으로 넘길 수 있다. `close-operator`는 루트를 반환하기 전에 검토한 하위 트리, 작업 경로를 쓰는 프로세스, 자식의 큐와 턴 상태를 다시 확인한다. 기존과 같은 루트 보관 및 finish 명령을 사용한다. 루트나 자식 중 하나라도 네이티브 보관 증거가 확인되지 않으면 finish는 라우트를 유지한다.
+
 등록된 채팅에서 전달받은 `close-operator MESSAGE_ID`를 실행한다. 이 명령은 등록 정보, 호출자 대화, 종료 대상과 세대를 대조한다. 대상이 대기 중인지 확인한 뒤 보관하고, 반환받은 식별자로 finish를 실행한다. 라우트 제거를 확인한 뒤 `operator_receipt: needs_reconciliation`과 종료 코드 1이 표시되면 완료 기록을 수동으로 남겨야 한다. 보관과 라우트 상태를 확인한 뒤 제어 요청을 완료로 처리한다.
 
 ## 유휴로 닫힌 Claude 세션 깨우기 (이슈 #115)
