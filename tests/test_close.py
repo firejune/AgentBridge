@@ -18,6 +18,7 @@ import agy_live
 import codex_live
 import codex_archive
 import codex_preview
+import codex_queue
 import sessions
 from support import RunningBroker
 from test_agy_live import CSRF, FakeAgyServer
@@ -713,6 +714,52 @@ class CloseCodexTests(unittest.TestCase):
         self.assertEqual(result['results'][0]['reason'], 'rollout_not_archived')
         self.assertTrue(self.rollout.is_file())
         self.assertEqual(len(self.server.call('routes', project='p')), 1)
+
+    def test_direct_close_removes_verified_native_archive_with_foreign_cwd(self):
+        self.saved_archive('thread/archive', {'threadId': self.sid})
+        before = self.db.read_bytes()
+        store = self.home / 'retros.jsonl'
+        retro = self.home / 'retro.md'
+        retro.write_text('Verified native archive fixture.\n', encoding='utf-8')
+        args = ['--socket', self.server.path, 'close', 'target', '--project', 'p', '--state-dir', self.server.state_dir,
+                '--archive', '--expect-session', self.sid, '--retro-file', str(retro), '--store', str(store)]
+        with mock.patch.object(codex_archive, 'executable', return_value=self.executable), \
+                mock.patch.object(codex_preview, 'state_path', return_value=self.db), \
+                mock.patch.object(codex_archive, 'process_cwds', return_value=(1, {self.cwd})), \
+                mock.patch.object(codex_queue, 'owner_refusal', return_value=None), \
+                mock.patch.object(sessions, 'CodexClient') as client:
+            code, result = run(args)
+
+        self.assertEqual((code, result.get('closed'), result.get('route_removed')), (0, True, True), result)
+        self.assertEqual(result['results'][0]['status'], 'already_archived')
+        self.assertNotIn('close_id', result)
+        self.assertEqual(self.server.call('routes', project='p'), [])
+        self.assertEqual(json.loads(store.read_text())['id'], result['retro_id'])
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(self.archive.read_text(), self.transcript)
+        client.assert_not_called()
+
+    def test_direct_close_keeps_unverified_archive_with_foreign_cwd(self):
+        with mock.patch.object(codex_archive, 'executable', return_value=self.executable), \
+                mock.patch.object(codex_preview, 'state_path', return_value=self.db), \
+                mock.patch.object(codex_archive, 'process_cwds', return_value=(1, {self.cwd})), \
+                mock.patch.object(codex_queue, 'owner_refusal', return_value=None), \
+                mock.patch.object(sessions, 'CodexClient') as client:
+            for archived in (False, True):
+                with self.subTest(archived=archived):
+                    if archived:
+                        self.record_archive(self.rollout)  # Bit set, rollout still in sessions/.
+                    before = self.db.read_bytes()
+                    code, result = self.close('--archive', '--expect-session', self.sid,
+                                              '--state-dir', self.server.state_dir)
+                    self.assertEqual((code, result.get('closed'), result.get('route_removed')),
+                                     (1, False, False), result)
+                    self.assertEqual(result['results'][0]['refusals'][0]['reason'], 'running_process_cwd')
+                    route, = self.server.call('routes', project='p')
+                    self.assertEqual(route['session'], self.sid)
+                    self.assertNotIn('closing', route)
+                    self.assertEqual(self.db.read_bytes(), before)
+        client.assert_not_called()
 
     def test_explicit_handoff_refuses_an_unavailable_operator_before_reserving(self):
         self.enroll()

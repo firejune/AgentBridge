@@ -736,7 +736,8 @@ def close(route, directory, timeout, *, prefer_native=None):
     route = route_store.endpoint_record(route)
     binary = executable()
     path = codex_preview.state_path(binary).resolve()
-    snapshot = preview_snapshot(path) if prefer_native is not None else Snapshot(path)
+    read_snapshot = preview_snapshot if prefer_native is not None else Snapshot
+    snapshot = read_snapshot(path, include_rollouts=True)
     sid = thread_id(route['session'])
     row = snapshot.rows.get(sid)
     if row is None or absolute_path(row['cwd']) != absolute_path(route['cwd']):
@@ -746,6 +747,14 @@ def close(route, directory, timeout, *, prefer_native=None):
     preference = False
     if item['refusals']:
         results, stopped = [{'id': sid, 'status': 'refused', 'refusals': item['refusals']}], False
+        if all(refusal['reason'] == 'running_process_cwd' for refusal in item['refusals']):
+            # Readback can finish an already archived subtree without asking Codex to archive anything.
+            members = [*item['descendants'], sid]
+            proofs = {member: archive_row_proof(snapshot, member) for member in members}
+            if all(proof['verified'] for proof in proofs.values()):
+                results = [{'id': member, 'status': 'already_archived', 'archived': True,
+                            'archived_at': snapshot.rows[member]['archived_at'], **archive_evidence(proofs[member])}
+                           for member in members]
     else:
         preference = prefer_native() if prefer_native is not None else False
         defer_native_root = bool(preference)
