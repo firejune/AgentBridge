@@ -152,7 +152,7 @@ PENDING_ATTENTION_SECONDS = 3600
 AUTO_DELIVERY_GRACE = 60
 STALE_DELIVERY_LIMIT = 20
 ARCHIVE_BLOCKED_ERROR = 'Archive cleanup blocked by an active delivery, provider continuation or wait'
-SELF_ARCHIVE_TIMEOUT = 120
+SELF_ARCHIVE_TIMEOUT = 180
 
 
 def delivery_destination(route):
@@ -2486,7 +2486,7 @@ def queue_self_archive(route, deadline):
 
 
 def check_self_archive_queue(route, deadline):
-    codex_queue.check_available(route)
+    codex_queue.check_available(route, deadline=deadline)
     if 'closing_reviewed_descendants' in route:
         codex_archive.check_cascade_quiescence(route, deadline, clock=time.monotonic)
     else:

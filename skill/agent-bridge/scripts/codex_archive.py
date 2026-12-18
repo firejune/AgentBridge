@@ -158,7 +158,7 @@ def desktop_helpers(rows):
     candidates = sorted({pid for pid, command, _ in rows if command in names})
     if not candidates:
         return set()
-    read = codex_queue.checked_output
+    read = codex_queue.probe_output
     try:
         owner = codex_queue.desktop_queue_owner(codex_queue.default_stores()[1], read)
         if owner is None:

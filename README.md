@@ -63,6 +63,8 @@ The bridge uses the Desktop queue path when the default IPC socket is missing or
 
 A Desktop queue CLI signature refusal keeps its existing summary and reports one cause: `timeout` when codesign times out, `requirement_not_met` when codesign exits unsuccessfully, or `probe_error` for other probe failures. The timeout note says a manual retry is safe because the queue entry was never submitted.
 
+Read-only queue preflight probes for codesign, lsof, and ps use a load-scaled limit of 10 to 30 seconds per subprocess, bounded by the operation's remaining time. Timeout details include the applied limit and the one-minute load. CLI Codex open and register --new default to 300 seconds. After queue acceptance, the independent Desktop wake budget is 80 seconds.
+
 Delivery, queued archive, and open recheck competing queue holders for up to 10 seconds within the applicable owner-check deadline. The recheck only reads the holder list. The queue operation can proceed once a fresh check verifies Desktop as the sole holder. A persistent conflict is refused with the observed holder list.
 
 The broker makes the claimed `dispatching` message readable from the exact addressed Codex thread before submitting the queue notice. `receive-codex` reads it immediately without waiting for `submitted`, sleeping, or retrying. The command distinguishes socket access denial, other connection failure, an unusable broker response, invalid input, and why addressed correspondence cannot be received (not dispatched yet, already complete, archived, expired, or a close handoff). Unknown message IDs and messages for a different thread share the same no-match error. A restricted automatic Desktop turn may be unable to connect to the local Unix socket even though it received the notice.
@@ -155,7 +157,7 @@ Restore an archived Codex thread, Claude Desktop session or Antigravity conversa
 
 After archive is confirmed, the broker removes eligible retained correspondence for the exact session, including aliases, and expires inbox snapshots affected by removal. Provider transcripts remain available. Ordinary close preserves correspondence. Direct archive with `--keep-route` still cleans correspondence. Confirmed archive and the requested route operation succeed when only uncertain correspondence remains, and the broker keeps those records and their idempotency keys.
 
-Queued Codex self-archive defaults to 120 seconds for the broker reservation, queue checks, submission, and archive verification. Other close paths, including `--finish`, default to 10 seconds. An explicit `--timeout` overrides the default. If the close reports that the deadline expired before queue submission, retry with `--timeout 120`. No queue entry was submitted.
+Queued Codex self-archive defaults to 180 seconds for the broker reservation, queue checks, submission, and archive verification. Other close paths, including `--finish`, default to 10 seconds. An explicit `--timeout` overrides the default. If the close reports that the deadline expired before queue submission, retry with `--timeout 180`. No queue entry was submitted.
 
 By default, direct Codex `close --archive` queues one fixed self-archive entry for the exact thread. The thread archives itself with the native Desktop tool, and the sidebar entry disappears without a restart. The route is removed only after Agent Bridge reads back the archive bit and the rollout under `archived_sessions`. Agent Bridge only reads Codex state and never writes it. The result's `archive_path` says what happened:
 

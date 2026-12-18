@@ -373,6 +373,9 @@ class DefaultDesktopFixture(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in OVERRIDES:
             os.environ.pop(name, None)
+        load = patch.object(codex_queue.os, 'getloadavg', return_value=(0, 0, 0))
+        load.start()
+        self.addCleanup(load.stop)
 
         def checked(argv, timeout=2):
             self.assertEqual(argv[:3], ['/usr/bin/codesign', '--verify', '--strict'])
@@ -391,6 +394,44 @@ class DefaultDesktopFixture(unittest.TestCase):
 
 
 class QueueRouteTests(DefaultDesktopFixture):
+    def test_read_only_probe_budget_at_low_high_and_extreme_load(self):
+        for load, expected in ((4, 10), (8, 10), (16, 20), (24, 30), (96, 30)):
+            with (self.subTest(load=load),
+                  patch.object(codex_queue.os, 'getloadavg', return_value=(load, 0, 0)),
+                  patch.object(codex_queue.os, 'cpu_count', return_value=8)):
+                self.assertEqual(codex_queue.probe_budget(), (expected, load))
+
+    def test_signature_timeout_reports_the_applied_limit_and_load(self):
+        with (patch.object(codex_queue.os, 'getloadavg', return_value=(16, 0, 0)),
+              patch.object(codex_queue.os, 'cpu_count', return_value=8),
+              patch.object(codex_queue, 'checked_output',
+                           side_effect=subprocess.TimeoutExpired(['private details'], 17)) as read,
+              self.assertRaisesRegex(codex_queue.QueueSignatureUnavailable, r'limit 17.00 s, load 16.00')):
+            codex_queue.check_cli_signature(timeout=17)
+        self.assertEqual(read.call_args.kwargs['timeout'], 17)
+        read.assert_called_once()
+
+    def test_shared_queue_deadline_caps_the_owner_probe_after_signature_check(self):
+        now = 100
+        timeouts = []
+
+        def slow_read(argv, timeout):
+            nonlocal now
+            timeouts.append(timeout)
+            if argv[0] == '/usr/bin/codesign':
+                now += 25
+                return ''
+            self.assertEqual(argv[0], '/usr/sbin/lsof')
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with (patch.object(codex_queue.time, 'monotonic', lambda: now),
+              patch.object(codex_queue, 'probe_budget', return_value=(30, 96)),
+              patch.object(codex_queue, 'checked_output', slow_read),
+              patch.object(codex_queue, 'desktop_queue_owner', self.real_owner),
+              self.assertRaisesRegex(codex_queue.QueueOwnerUnavailable, 'limit 5.00 s, load 96.00')):
+            codex_queue.check_available(self.route, deadline=130)
+        self.assertEqual(timeouts, [30, 5])
+
     def test_signature_refusal_detail_includes_cause_data_without_raw_probe_output(self):
         private = 'private diagnostic'
         cases = (
@@ -497,7 +538,7 @@ class QueueRouteTests(DefaultDesktopFixture):
         private = 'private diagnostic'
         cases = (
             (subprocess.TimeoutExpired([private], 10, stderr=private),
-             'timeout (limit 10 s). Safe to retry because no queue entry was submitted.'),
+             'timeout (limit 10.00 s, load 0.00). Safe to retry because no queue entry was submitted.'),
             (subprocess.CalledProcessError(1, [private], stderr=private), 'requirement_not_met (exit code 1).'),
             (OSError(private), 'probe_error (could not start codesign).'),
         )
@@ -834,8 +875,39 @@ class WakePreflightTests(DefaultDesktopFixture):
         with (patch.object(codex_wake_open.time, 'monotonic', lambda: now),
               patch.object(codex_queue, 'checked_output', read),
               patch.object(codex_queue, 'desktop_queue_owner', side_effect=self.real_owner)):
-            self.assertEqual(codex_wake_open.prepare().owner, ('4242', '77', helper))
+            self.assertEqual(codex_wake_open.prepare(10).owner, ('4242', '77', helper))
         self.assertEqual(timeouts, [10, 4.5, 4, 3.75, 1.25, 1.25])
+
+    def test_loaded_default_preflight_and_queued_wake_fit_their_deadlines(self):
+        now = 0
+        timeouts = []
+        checked = codex_queue.checked_output
+        helper = str(self.app) + HELPER[HELPER.index('/Contents/Frameworks/'):]
+        read_processes = processes(parent=f'  {UID} {helper}\n')
+
+        def slow_read(argv, timeout):
+            nonlocal now
+            timeouts.append(timeout)
+            duration = 9 if argv[-1] == '--help' else 29
+            if timeout <= duration:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            now += duration
+            if argv[0] == '/usr/bin/codesign' or argv[-1] == '--help':
+                return checked(argv, timeout)
+            return read_processes(argv)
+
+        with (patch.object(codex_wake_open.time, 'monotonic', lambda: now),
+              patch.object(codex_queue, 'checked_output', slow_read),
+              patch.object(codex_queue, 'probe_budget', return_value=(30, 96)),
+              patch.object(codex_queue, 'desktop_queue_owner', side_effect=self.real_owner),
+              patch.object(codex_wake_open, '_open_wake_url') as opener):
+            self.assertEqual(codex_wake_open.prepare().owner, ('4242', '77', helper))
+            self.assertEqual(timeouts, [30, 30, 10, 30, 30, 30])
+            timeouts.clear()
+            thread = str(uuid.uuid4())
+            codex_wake_open.request_queued_wake(thread)
+            self.assertEqual(timeouts, [30, 30, 10])
+            opener.assert_called_once_with(thread, 13)
 
     def test_probe_timeouts_name_the_failing_stage_without_paths(self):
         checked = codex_queue.checked_output
@@ -857,8 +929,10 @@ class WakePreflightTests(DefaultDesktopFixture):
                         self.assertIn('queue owner check timed out: lsof (whole-host scan: lsof -t -- FILE) '
                                       '(budget 10.00 s, elapsed ', error)
                         self.assertNotIn(str(self.queue), error)
-                    else:
+                    elif label == 'queue help check':
                         self.assertEqual(error, f'Codex Desktop {label} timed out after 10.00 s')
+                    else:
+                        self.assertEqual(error, f'Codex Desktop {label} timed out (limit 10.00 s, load 0.00)')
 
     def test_overrides_bad_signatures_other_stores_and_missing_owners_share_the_context_refusal(self):
         refusals = []
