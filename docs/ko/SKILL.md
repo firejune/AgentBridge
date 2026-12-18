@@ -175,7 +175,7 @@ python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.
   종료가 거절될 때:
 
   - `unfinished correspondence`: 오류에 종료를 막는 메시지 ID가 표시된다. 해당 메시지를 읽고 처리한다. `received` 상태의 단방향 메시지와 회신은 종료 검사에서 완료로 본다. 해당 경로에서 보낸 `codex_turn_error` 알림은 그 경로의 미완료 서신 검사에서 제외한다. 알림을 발송 중일 때는 활성 전송 보호가 적용된다. 발신자를 종료할 때는 라이브 `claude-peer` 또는 `agy` 세션에 직접 전송한 `submitted` 회신도 완료로 본다.
-  - `running_process_cwd`: Desktop의 `node_repl` 도우미가 아닌 프로세스가 작업 폴더를 CWD로 쓰고 있다. `lsof`로 찾고, 멈추기 전에 그 주인에게 묻는다.
+  - `running_process_cwd`: 보관을 확인하지 못한 상태에서 Desktop의 `node_repl` 도우미가 아닌 프로세스가 작업 폴더를 CWD로 쓰고 있다. `lsof`로 찾고, 멈추기 전에 그 주인에게 묻는다. 루트와 모든 하위 스레드의 네이티브 보관이 확인되면 해당 프로세스가 있어도 같은 `close --archive` 명령으로 라우트를 제거한다.
   - Desktop이 미보관 하위 스레드를 점유해 부모 보관을 막으면, 부모의 종료 결과 `note`에 그 이유가 표시되고 부모 라우트는 유지된다.
   - 큐를 쓸 수 없다(`not_archived`): `lsof -t -- ~/.codex/queue_1.sqlite`를 확인한다. 소유자가 둘 이상이면 보통 어떤 스레드가 CUA로 자기 `codex app-server`를 띄운 것이다(#210). 브라우저 도구가 종료될 때까지 기다린다. 그 프로세스는 주인의 승인을 받은 뒤에만 멈춘다.
   - 보관 비트는 켜져 있는데 rollout이 아직 `sessions/`에 있는 스레드는 지금은 Agent Bridge로 닫을 수 없다. 큐가 보관된 스레드로 보고 거절한다. 그대로 두고 보고한다.
