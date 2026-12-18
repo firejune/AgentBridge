@@ -167,7 +167,7 @@ Codex 종료는 스레드의 보관 비트와 `archived_sessions` 아래에 연�
 
 - `unfinished correspondence`: 오류에 종료를 막는 메시지 ID가 표시된다. 해당 메시지를 읽고 처리한다. `received` 상태의 단방향 메시지와 회신은 종료 검사에서 완료로 본다. 해당 경로에서 보낸 `codex_turn_error` 알림은 그 경로의 미완료 서신 검사에서 제외한다. 알림을 발송 중일 때는 활성 전송 보호가 적용된다. 발신자를 종료할 때는 라이브 `claude-peer` 또는 `agy` 세션에 직접 전송한 `submitted` 회신도 완료로 본다.
 - `running_process_cwd`: 보관을 확인하지 못한 상태에서 Desktop의 `node_repl` 도우미가 아닌 프로세스가 작업 폴더를 CWD로 쓰고 있다. `lsof`로 찾고, 멈추기 전에 그 주인에게 묻는다. 루트와 모든 하위 스레드의 네이티브 보관이 확인되면 해당 프로세스가 있어도 같은 `close --archive` 명령으로 라우트를 제거한다.
-- 큐를 쓸 수 없다(`not_archived`): `lsof -t -- ~/.codex/queue_1.sqlite`를 확인한다. 소유자가 둘 이상이면 보통 어떤 스레드가 CUA로 자기 `codex app-server`를 띄운 것이다(#210). 브라우저 도구가 종료될 때까지 기다린다. 그 프로세스는 주인의 승인을 받은 뒤에만 멈춘다. 러너의 브라우저 도구(Desktop의 `exec-server` 아래에서 실행되는 `node_repl --require-browser-access`)도 같은 두 번째 app-server를 띄운다. 도구가 실행되는 동안 Codex 스레드 전달이 거절되며, 도구가 종료되면 거절이 해제된다.
+- 큐를 쓸 수 없다(`not_archived`): `lsof -t -- ~/.codex/queue_1.sqlite`를 확인한다. 소유자가 둘 이상이면 보통 어떤 스레드가 CUA로 자기 `codex app-server`를 띄운 것이다(#210). 브라우저 도구가 종료될 때까지 기다린다. 그 프로세스는 주인의 승인을 받은 뒤에만 멈춘다. 러너의 브라우저 도구(Desktop의 `exec-server` 아래에서 실행되는 `node_repl --require-browser-access`)도 같은 두 번째 app-server를 띄운다. 도구가 실행되는 동안 Codex 스레드 전달이 거절되며, 도구가 종료되면 거절이 해제된다. ChatGPT Dot(ChatGPT.app 안의 `Spot.app`)도 실행되는 동안 자기 stdio app-server로 큐를 붙잡는다. 거절 메시지가 그것을 이름으로 밝히며, ChatGPT Dot을 종료하면 해제된다(#364).
 - 보관 비트는 켜져 있는데 rollout이 아직 `sessions/`에 있는 스레드는 지금은 Agent Bridge로 닫을 수 없다. 큐가 보관된 스레드로 보고 거절한다. 그대로 두고 보고한다.
 
 `--handoff`와 등록된 담당자는 그것을 설정한 소유자에게 계속 열려 있다. [세션 닫기](usage.md#세션-닫기) 참고.

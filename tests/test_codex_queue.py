@@ -119,6 +119,71 @@ class QueueOwnerTests(unittest.TestCase):
                          'pid 4242 (Desktop app-server, parent pid 77, elapsed 02:04), '
                          'pid 4243 (bundled app-server, parent pid 78, elapsed 01:05).')
 
+    def chatgpt_dot_read(self, spot, *, args='--listen stdio://', pids='4243\n4242\n'):
+        def read(argv):
+            if argv[0].endswith('lsof'):
+                return pids
+            if argv[-1] == 'uid=,ppid=,command=':
+                if argv[3] == '4242':
+                    return f'  {UID}  77 {SERVER}\n'
+                return f'  {UID}  78 {codex_queue.CLI} app-server {args}\n'
+            if argv[-1].endswith('command='):
+                rows = (f'4242 {UID} 77 02:04 {SERVER}\n'
+                        f'4243 {UID} 78 01:05 {codex_queue.CLI} app-server {args}\n')
+                return ''.join(row for row in rows.splitlines(True) if row.split()[0] in argv[3].split(','))
+            if argv[3] == '77':
+                return f'  {UID} {HELPER}\n'
+            if argv[3] == '78':
+                return f'  {UID} {spot}\n'
+            return (f'77 {UID} {HELPER}\n78 {UID} {spot}\n'
+                    f'4242 {UID} {codex_queue.CLI}\n4243 {UID} {codex_queue.CLI}\n')
+        return read
+
+    def test_chatgpt_dot_app_server_is_named_and_still_refused(self):
+        # Rows in queue_1.sqlite carry only a thread ID, and ChatGPT Dot's own app-server shares
+        # the Desktop's CODEX_HOME, so it is not exempt from the single-owner check (#364).
+        message_id = str(uuid.uuid4())
+        with self.assertRaises(codex_queue.QueueOwnerUnavailable) as raised:
+            codex_queue.desktop_queue_owner('queue', self.chatgpt_dot_read(codex_queue.SPOT), explain=True,
+                                            message_id=message_id)
+        self.assertEqual(str(raised.exception), 'No unique local Desktop queue owner. Queue holders: '
+                         'pid 4242 (Desktop app-server, parent pid 77, elapsed 02:04), '
+                         'pid 4243 (ChatGPT Dot stdio app-server, parent pid 78, elapsed 01:05). '
+                         'ChatGPT Dot keeps its own Codex app-server on the queue store while it runs. '
+                         'Quit ChatGPT Dot to clear the conflict, then retry a refused message with: '
+                         f'bridge.py deliver {message_id}')
+        self.assertIsNone(codex_queue.desktop_queue_owner('queue', self.chatgpt_dot_read(codex_queue.SPOT)))
+        joined = self.chatgpt_dot_read(codex_queue.SPOT, args='--listen=stdio://')
+        with self.assertRaisesRegex(codex_queue.QueueOwnerUnavailable, r'pid 4243 \(ChatGPT Dot stdio'):
+            codex_queue.desktop_queue_owner('queue', joined, explain=True)
+
+    def test_chatgpt_dot_look_alikes_are_not_named(self):
+        cases = {
+            'unknown stdio parent': self.chatgpt_dot_read('/tmp/other-tool'),
+            'Spot outside the app': self.chatgpt_dot_read('/tmp/Spot.app/Contents/MacOS/Spot'),
+            'Spot in another app': self.chatgpt_dot_read(
+                '/Applications/Other.app/Contents/Resources/Spot.app/Contents/MacOS/Spot'),
+            'Spot with another listener': self.chatgpt_dot_read(codex_queue.SPOT, args='--listen ws://x'),
+            'Spot with extra arguments': self.chatgpt_dot_read(codex_queue.SPOT, args='--listen stdio:// --x'),
+        }
+        for name, read in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(codex_queue.QueueOwnerUnavailable) as raised:
+                    codex_queue.desktop_queue_owner('queue', read, explain=True)
+                detail = str(raised.exception)
+                self.assertIn('pid 4242 (Desktop app-server', detail)
+                self.assertIn('pid 4243 (bundled app-server, parent pid 78', detail)
+                self.assertNotIn('ChatGPT Dot', detail)
+                self.assertIsNone(codex_queue.desktop_queue_owner('queue', read))
+
+    def test_chatgpt_dot_alone_is_not_a_desktop_owner(self):
+        read = self.chatgpt_dot_read(codex_queue.SPOT, pids='4243\n')
+        self.assertIsNone(codex_queue.desktop_queue_owner('queue', read))
+        with self.assertRaises(codex_queue.QueueOwnerUnavailable) as raised:
+            codex_queue.desktop_queue_owner('queue', read, explain=True)
+        self.assertEqual(str(raised.exception), 'No unique local Desktop queue owner. Queue holders: '
+                         'pid 4243 (ChatGPT Dot stdio app-server, parent pid 78, elapsed 01:05).')
+
     def test_refusal_retains_pids_when_processes_exit_and_handles_zero_holders(self):
         def disappeared(argv):
             if argv[0].endswith('lsof'):

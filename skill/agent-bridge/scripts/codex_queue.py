@@ -16,6 +16,8 @@ APP = Path('/Applications/ChatGPT.app')
 CLI_BUNDLE = APP / 'Contents/Resources/codex-cli/CodexCLI.app'
 CLI = CLI_BUNDLE / 'Contents/MacOS/codex'
 NODE_REPL = APP / 'Contents/Resources/cua_node/bin/node_repl'
+# ChatGPT Dot (bundle com.openai.sky.app) starts its own stdio app-server on the shared CODEX_HOME.
+SPOT = APP / 'Contents/Resources/Spot.app/Contents/MacOS/Spot'
 SIGNATURE = 'anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2" and identifier "codex"'
 DELIVERY_PATH = 'codex-desktop-queue'
 UNAVAILABLE = 'Codex Desktop notification queue could not be verified. Message was not delivered.'
@@ -170,6 +172,9 @@ def holder_command(executable, command):
     return name
 
 
+STDIO_ARGS = (['--listen', 'stdio://'], ['--listen=stdio://'])
+
+
 def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID', include_command=False):
     if not pids:
         return 'No process holds the queue store.'
@@ -186,7 +191,7 @@ def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID', include_command=
             if len(fields) == 3 and fields[0] in process_ids and fields[1] == str(os.getuid()):
                 executables[fields[0]] = fields[2]
     details = []
-    cua = False
+    cua = dot = False
     for pid in pids:
         uid, parent, elapsed, command = holders.get(pid, ('', 'unknown', '', ''))
         role = 'unverified'
@@ -196,10 +201,14 @@ def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID', include_command=
             if desktop_helper(executables.get(parent, '')) and not any(
                     arg == '--listen' or arg.startswith('--listen=') for arg in args):
                 role = 'Desktop app-server'
-            elif executables.get(parent) == str(NODE_REPL) and args in (
-                    ['--listen', 'stdio://'], ['--listen=stdio://']):
+            elif executables.get(parent) == str(NODE_REPL) and args in STDIO_ARGS:
                 role = 'bundled node_repl browser/CUA stdio app-server'
                 cua = True
+            elif executables.get(parent) == str(SPOT) and args in STDIO_ARGS:
+                # Named, not exempt: queue rows carry only a thread ID and this server shares
+                # the Desktop's CODEX_HOME, so it could load a Desktop thread (#364).
+                role = 'ChatGPT Dot stdio app-server'
+                dot = True
         age = elapsed if re.fullmatch(r'(?:[0-9]{1,10}-)?(?:[0-9]{2}:)?[0-9]{2}:[0-9]{2}',
                                      elapsed) else 'unknown'
         process = f'pid {pid} ({role}, parent pid {parent}, elapsed {age}'
@@ -210,6 +219,10 @@ def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID', include_command=
     if cua and len(pids) > 1:
         detail += (' The browser/CUA conflict is transient and clears when that tool’s server exits. '
                    f'Wait for it to exit, then retry a refused message with: bridge.py deliver {message_id}')
+    if dot and len(pids) > 1:
+        detail += (' ChatGPT Dot keeps its own Codex app-server on the queue store while it runs. '
+                   'Quit ChatGPT Dot to clear the conflict, then retry a refused message with: '
+                   f'bridge.py deliver {message_id}')
     return detail
 
 
