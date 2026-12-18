@@ -498,7 +498,7 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
                 # The saved app-server can hold the same queue database open.
                 scope.close()
                 result['adoption_mode'] = QUEUE_ADOPTION
-                wake = codex_wake_open.prepare(remaining())
+                wake = codex_wake_open.prepare(remaining(codex_wake_open.PREFLIGHT_TIMEOUT))
                 if wake is None:
                     raise CreationError('Codex Desktop wake preflight returned no verified owner')
                 result.update(desktop_app_version=wake.app_version, desktop_app_build=wake.app_build)

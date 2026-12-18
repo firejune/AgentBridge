@@ -296,7 +296,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             db.execute('DELETE FROM queued_items WHERE thread_id=?', (child[0],))
         self.wake_archiving(child)
         reads = []
-        self.available.side_effect = lambda route: reads.append('availability')
+        self.available.side_effect = lambda route, *, deadline: reads.append('availability')
         self.sleep.side_effect = lambda _: reads.append('settle')
         with mock.patch.object(codex_archive, 'check_descendant_queue',
                                wraps=codex_archive.check_descendant_queue) as queue_check:
@@ -316,8 +316,9 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
             clock.monotonic.return_value = 100
 
-            def slow_queue_check(_route):
-                clock.monotonic.return_value = 112
+            def slow_queue_check(_route, *, deadline):
+                self.assertEqual(deadline, 280)
+                clock.monotonic.return_value = 230
 
             self.available.side_effect = slow_queue_check
             code, result = await self.cascade_close(timeout=None)
@@ -325,7 +326,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['archive_path'], 'self_archive')
         self.assertTrue(result['route_removed'])
         self.assert_only_root_entry()
-        self.assertEqual(self.enqueue.call_args.args[2], 108)
+        self.assertEqual(self.enqueue.call_args.args[2], 50)
 
     async def test_cascade_mixed_saved_previous_and_multiple_nested_workers(self):
         self.configure_cascade()
@@ -891,7 +892,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         parent, _ = self.add_cascade_child(archived=True)
         child, _ = self.add_cascade_child()
 
-        def reparent(_):
+        def reparent(_, *, deadline):
             with closing(sqlite3.connect(self.db)) as db, db:
                 db.execute('UPDATE thread_spawn_edges SET parent_thread_id=? WHERE child_thread_id=?', (parent, child))
 
@@ -917,7 +918,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cascade_queue_requires_exact_membership_even_if_late_child_is_archived(self):
         self.configure_cascade()
-        self.available.side_effect = lambda _: self.add_cascade_child(archived=True)
+        self.available.side_effect = lambda _, *, deadline: self.add_cascade_child(archived=True)
 
         code, result = await self.cascade_close()
 
@@ -1141,14 +1142,14 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
             clock.monotonic.return_value = 10
 
-            def expire_after_preflight(route):
+            def expire_after_preflight(route, *, deadline):
                 self.assertTrue(route['closing_self_archive'])
                 clock.monotonic.return_value = 12
 
             self.available.side_effect = expire_after_preflight
             result = await broker.start_self_archive(self.state, {**self.args, 'retro': retro})
         self.assert_refused_keeps_open_route(
-            result, 'Codex self-archive deadline expired before queue submission; retry with --timeout 120')
+            result, 'Codex self-archive deadline expired before queue submission; retry with --timeout 180')
         self.assert_retro_discarded(retro)
         self.enqueue.assert_not_called()
         self.opener.assert_not_called()
@@ -1159,14 +1160,15 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
             clock.monotonic.return_value = 100
 
-            def slow_queue_check(_route):
-                clock.monotonic.return_value = 112
+            def slow_queue_check(_route, *, deadline):
+                self.assertEqual(deadline, 280)
+                clock.monotonic.return_value = 230
 
             self.available.side_effect = slow_queue_check
             result = await broker.start_self_archive(self.state, args)
         self.assert_closed(result, 'self_archive', 'Queued self-archive verified')
         self.assert_only_root_entry()
-        self.assertEqual(self.enqueue.call_args.args[2], 108)
+        self.assertEqual(self.enqueue.call_args.args[2], 50)
 
     async def test_confirmed_enqueue_that_consumes_close_deadline_still_wakes(self):
         with mock.patch.object(broker, 'time', wraps=broker.time) as clock:

@@ -17,7 +17,11 @@ import codex_preview
 import codex_queue
 
 APP_SIGNATURE = codex_queue.SIGNATURE.replace('identifier "codex"', 'identifier "com.openai.codex"')
-QUEUED_WAKE_TIMEOUT = 30.0  # a loaded machine spends 4-5 s per codesign; leave time for the opener
+QUEUE_HELP_TIMEOUT = 10
+WAKE_CAPABILITY_TIMEOUT = 2 * codex_queue.MAX_PROBE_TIMEOUT + QUEUE_HELP_TIMEOUT
+QUEUED_WAKE_TIMEOUT = WAKE_CAPABILITY_TIMEOUT + 10  # leave time for the opener
+PREFLIGHT_TIMEOUT = (WAKE_CAPABILITY_TIMEOUT + codex_preview.CONFIG_TIMEOUT
+                     + 3 * codex_queue.MAX_PROBE_TIMEOUT + codex_queue.HOLDER_RECHECK_SECONDS + 5)
 MARKER = 'AB_WAKE_TEST_OK'
 PROMPT = (
     'Human-authorized Agent Bridge Desktop wake validation. '
@@ -64,10 +68,14 @@ def budget(timeout):
     return remaining
 
 
-def _preflight_probe(label, call, remaining, *args):
+def _preflight_probe(label, call, remaining, *args, limit=None):
     timeout = remaining()
+    if limit is not None:
+        timeout = min(timeout, limit)
     try:
         result = call(*args, timeout=timeout)
+    except codex_queue.ProbeTimeout as error:
+        raise WakeError(f'Codex Desktop {label} timed out ({error.detail})') from None
     except subprocess.TimeoutExpired:
         raise WakeError(f'Codex Desktop {label} timed out after {timeout:.2f} s') from None
     try:
@@ -84,8 +92,8 @@ def _owner(queue, remaining):
         try:
             left = remaining()
         except WakeError:
-            raise subprocess.TimeoutExpired(argv, 0) from None
-        return codex_queue.checked_output(argv, timeout=left if timeout is None else min(timeout, left))
+            left = 0
+        return codex_queue.probe_output(argv, timeout=left if timeout is None else min(timeout, left))
 
     try:
         owner = codex_queue.desktop_queue_owner(queue, read, explain=True, recheck_read=read,
@@ -115,7 +123,7 @@ def _verify_wake_capabilities(remaining):
     _preflight_probe('CLI signature check', codex_queue.verify_signature, remaining,
                      codex_queue.CLI_BUNDLE, codex_queue.SIGNATURE)
     queue_help = _preflight_probe('queue help check', codex_queue.checked_output, remaining,
-                                  [str(codex_queue.CLI), 'queue', '--help'])
+                                  [str(codex_queue.CLI), 'queue', '--help'], limit=QUEUE_HELP_TIMEOUT)
     # Clap renders option declarations in the Options section, at columns 2 and 6.
     options = re.search(r'^Options:[ \t]*\n(.*?)(?=^\S|\Z)', queue_help, re.MULTILINE | re.DOTALL)
     declarations = re.findall(r'^  (?:    |-[A-Za-z0-9], )?(--[a-z0-9-]+)(?=[ \t]|$)',
@@ -136,7 +144,7 @@ def _open_wake_url(thread, timeout):
                    timeout=timeout, check=True)
 
 
-def prepare(timeout=10):
+def prepare(timeout=PREFLIGHT_TIMEOUT):
     """Validate the sole supported local app and default owner/store before creation."""
     remaining = budget(timeout)
     try:
@@ -180,6 +188,7 @@ def request_queued_wake(thread, timeout=QUEUED_WAKE_TIMEOUT):
         _open_wake_url(thread, remaining())
     except (OSError, subprocess.SubprocessError):
         raise WakeError('The Codex Desktop wake request could not be confirmed') from None
+    remaining()
 
 
 def _saved_rollout(state, route):

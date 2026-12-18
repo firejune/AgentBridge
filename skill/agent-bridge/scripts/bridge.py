@@ -339,7 +339,8 @@ def registration(args):
         title = args.title
         if args.transport == 'agy' and (not isinstance(title, str) or not title.strip()):
             title = getattr(args, 'name', None)
-        observation = sessions.open_session(provider, cwd=args.cwd, title=title, model=args.model, timeout=args.timeout,
+        timeout = 180 if args.timeout is None else args.timeout
+        observation = sessions.open_session(provider, cwd=args.cwd, title=title, model=args.model, timeout=timeout,
                                             host=getattr(args, 'host', 'desktop'), ide=getattr(args, 'ide', None))
         args.session = observation['session']['id']
         args.cwd = observation['session']['cwd']
@@ -396,8 +397,9 @@ def open_codex_result(args):
         title = args.title
         if title is None and name:
             title = default_title = f'{args.project}/{name}'
+        timeout = 300 if args.timeout is None else args.timeout
         result = sessions.open_session('codex', cwd=args.cwd, title=title, model=args.model,
-            timeout=args.timeout, host=args.host, ide=args.ide, force_new=args.new, allow_queue_wake=True,
+            timeout=timeout, host=args.host, ide=args.ide, force_new=args.new, allow_queue_wake=True,
             queue_wake_workspace_write=getattr(args, 'queue_wake_workspace_write', False),
             codex_foreground=args.cmd == 'open')
     except RegistrationConflict as error:
@@ -1135,7 +1137,7 @@ def add_session_commands(sub):
     p.add_argument('--new',action='store_true',help='Open a new Antigravity, Claude Code, or Codex session and register it')
     p.add_argument('--title')
     p.add_argument('--model', help=f'New-session model (Codex: flag > AGENT_BRIDGE_CODEX_MODEL > policy defaults.codex > {codex_new.DEFAULT_MODEL})')
-    p.add_argument('--timeout',type=float,default=180,help='Seconds to wait for desktop session creation')
+    p.add_argument('--timeout',type=float,help='Seconds to wait for desktop session creation (Codex: 300, others: 180)')
     p.add_argument('--host',choices=['desktop','ide'],default='desktop',help='Host for --new (claude-peer, agy): desktop app or IDE. Claude desktop needs Enter; Claude IDE, agy desktop and agy IDE do not')
     p.add_argument('--ide',choices=sorted(sessions.CLAUDE_IDES),help=f'IDE for --host ide (default {sessions.DEFAULT_IDE})')
     p.add_argument('--codex-mode',choices=['auto','shared','saved'],default='auto')
@@ -1145,7 +1147,7 @@ def add_session_commands(sub):
     p.add_argument('--cwd',required=True)
     p.add_argument('--title')
     p.add_argument('--model', help=f'New-session model (Codex: flag > AGENT_BRIDGE_CODEX_MODEL > policy defaults.codex > {codex_new.DEFAULT_MODEL})')
-    p.add_argument('--timeout',type=float,default=180)
+    p.add_argument('--timeout',type=float,help='Seconds to wait for desktop session creation (Codex: 300, others: 180)')
     p.add_argument('--host',choices=['desktop','ide'],default='desktop',help='Host (claude, agy): desktop app or IDE. Claude desktop needs Enter; Claude IDE, agy desktop and agy IDE do not')
     p.add_argument('--ide',choices=sorted(sessions.CLAUDE_IDES),help=f'IDE for --host ide (default {sessions.DEFAULT_IDE})')
     p.add_argument('--state-dir')
@@ -1508,7 +1510,8 @@ def open_command(args):
     if args.register or args.project or args.new:
         raise ValueError('--register, --project and --new on open apply only to --provider codex')
     new_session_policy(args, args.provider)
-    result = sessions.open_session(args.provider,args.cwd,args.title,args.model,args.timeout,host=args.host,ide=args.ide)
+    timeout = 180 if args.timeout is None else args.timeout
+    result = sessions.open_session(args.provider,args.cwd,args.title,args.model,timeout,host=args.host,ide=args.ide)
     output(result)
     return 0
 

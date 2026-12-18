@@ -63,6 +63,8 @@ flowchart LR
 
 Desktop 큐 CLI 서명 검사가 거부되면 기존 요약을 유지하고 원인 하나를 표시한다. codesign 시간 초과는 `timeout`, 비정상 종료는 `requirement_not_met`, 그 밖의 검사 오류는 `probe_error`다. 시간 초과 안내에는 큐 항목을 제출하기 전에 거부됐으므로 수동 재시도가 안전하다고 표시한다.
 
+읽기 전용 큐 사전 검사의 codesign, lsof, ps는 부하에 따라 프로세스당 10~30초를 사용하며 작업의 남은 시간을 넘기지 않는다. 시간 초과 세부 정보에는 적용 한도와 1분 평균 부하가 표시된다. CLI의 Codex open과 register --new는 기본 300초를 사용한다. 큐가 항목을 수락한 뒤 Desktop 깨우기에는 별도 80초가 주어진다.
+
 전달, 큐를 통한 보관, open은 소유자 확인 기한 안에서 최대 10초 동안 큐 보유 프로세스를 다시 확인한다. 이때는 보유 프로세스 목록만 읽는다. 최신 확인에서 Desktop이 유일한 보유자로 검증되면 큐 작업을 진행한다. 충돌이 지속되면 관찰한 보유 프로세스 목록과 함께 작업을 거부한다.
 
 브로커는 큐 알림을 제출하기 전에 전달을 맡긴 `dispatching` 메시지를 정확한 수신 Codex 스레드에서 읽을 수 있게 한다. `receive-codex`는 `submitted`를 기다리거나, 지연을 넣거나, 재시도하지 않고 즉시 읽는다. 이 명령은 소켓 접근 거부, 그 밖의 연결 실패, 사용할 수 없는 브로커 응답, 잘못된 입력, 수신 서신을 읽을 수 없는 이유(아직 전달 전, 이미 완료, 보관됨, 본문 만료, 종료 인계)를 구분한다. 알 수 없는 메시지 ID와 다른 스레드로 보낸 메시지는 같은 불일치 오류를 반환한다. 권한이 제한된 Desktop 자동 턴은 알림을 받았어도 로컬 Unix 소켓에 연결하지 못할 수 있다.
@@ -147,7 +149,7 @@ python3 "$bridge_cli" wake claude-tower --project my-app [--timeout 30]
 
 보관이 확인되면 브로커는 별칭을 포함해 정확한 세션의 정리 가능한 서신을 삭제하고, 영향을 받은 수신함 스냅샷을 만료시킨다. 공급자 대화 원문은 유지한다. 일반 종료는 서신을 유지한다. 직접 보관에 `--keep-route`를 사용해도 서신 정리는 수행한다. 보관과 요청한 라우트 처리가 확인되면 전달 여부가 불명확한 서신만 남아도 성공으로 처리한다. 해당 서신과 멱등성 키는 유지한다.
 
-Codex 자기 보관의 큐 경로에서는 브로커 예약, 큐 검사, 제출, 보관 확인에 기본 120초를 사용한다. `--finish`를 포함한 다른 종료 경로의 기본값은 10초다. `--timeout`을 지정하면 해당 값을 사용한다. 큐 제출 전에 기한이 만료됐다는 결과가 나오면, 제출된 큐 항목이 없으므로 `--timeout 120`으로 다시 실행할 수 있다.
+Codex 자기 보관의 큐 경로에서는 브로커 예약, 큐 검사, 제출, 보관 확인에 기본 180초를 사용한다. `--finish`를 포함한 다른 종료 경로의 기본값은 10초다. `--timeout`을 지정하면 해당 값을 사용한다. 큐 제출 전에 기한이 만료됐다는 결과가 나오면, 제출된 큐 항목이 없으므로 `--timeout 180`으로 다시 실행할 수 있다.
 
 `reopen NAME --project P [--session UUID] [--cwd DIR] [--title TITLE]`로 보관된 Codex 스레드, Claude Desktop 세션이나 Antigravity 대화를 복원한다. UUID를 생략하면 프로젝트 회고 원장에서 해당 러너의 세션이 하나로 확인되어야 한다. 기본값은 저장된 작업 디렉터리와 제목이다. Codex는 CLI 복원을 확인하면 `desktop_resume_required`를 반환한다(정확한 복원 스레드가 안 보이면 Desktop을 다시 불러온 뒤 출력된 등록 명령을 실행하고, 첫 메시지가 “Queue paused because the turn was interrupted” 배너 아래에 대기하면 Resume을 한 번 누른다). Claude Desktop 세션은 Desktop 자체의 재개 링크로 복원하고 저장된 작업 디렉터리를 유지하며 `stage: restored`를 반환한다(출력된 등록 명령으로 라우트를 등록한다). Antigravity는 유휴 보관 대화를 `UpdateConversationAnnotations`로 한 번 복원하고 `GetAllCascadeTrajectories`로 확인한 뒤 라우트를 등록한다(다른 `--cwd`는 거부하며 `--title`은 `annotations.title`로 병합한다). [Codex · Antigravity 세션 다시 열기](usage.md#codex-세션-다시-열기) · [Claude Desktop 세션 다시 열기](usage.md#claude-desktop-세션-다시-열기)
 
