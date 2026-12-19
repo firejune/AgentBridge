@@ -85,7 +85,7 @@ def _preflight_probe(label, call, remaining, *args, limit=None):
     return result
 
 
-def _owner(queue, remaining):
+def _owner(queue, remaining, *, thread=None, unloaded_ok=False):
     codex_preview.require_owned_store(queue)
 
     def read(argv, timeout=None):
@@ -97,7 +97,7 @@ def _owner(queue, remaining):
 
     try:
         owner = codex_queue.desktop_queue_owner(queue, read, explain=True, recheck_read=read,
-                                                include_command=True)
+                                                include_command=True, thread=thread, unloaded_ok=unloaded_ok)
     except codex_queue.QueueOwnerUnavailable as error:
         raise WakeError(f'{CONTEXT_ERROR}. {error.detail}') from None
     if owner is None:
@@ -155,7 +155,8 @@ def prepare(timeout=PREFLIGHT_TIMEOUT):
         if codex_preview.state_path(str(codex_queue.CLI), min(remaining(), codex_preview.CONFIG_TIMEOUT)) != state:
             raise WakeError(CONTEXT_ERROR)
         codex_preview.require_owned_store(state)
-        owner = _owner(queue, remaining)
+        # ChatGPT Dot may share the queue; the new thread's writer lock is checked after its turn (#371).
+        owner = _owner(queue, remaining, unloaded_ok=True)
         remaining()
         return Desktop(state, queue, owner, version, build)
     except WakeError:
@@ -401,13 +402,14 @@ def adopt(preflight, route, expected_model, timeout):
             source.seek(initial.st_size - 1)
             if source.read(1) != b'\n' or os.fstat(source.fileno()).st_size != initial.st_size:
                 raise WakeError(TARGET_ERROR)
-            if _owner(preflight.queue, remaining) != preflight.owner:
+            if _owner(preflight.queue, remaining, thread=thread, unloaded_ok=True) != preflight.owner:
                 raise WakeError(CONTEXT_ERROR)
             proof = PROMPT + str(uuid.uuid4())
             codex_queue.enqueue(thread, proof, remaining())
             _open_wake_url(thread, remaining())
             result = _tail(source, path, initial, _Attestation(thread, cwd, expected_model, proof), remaining)
-            if (_owner(preflight.queue, remaining) != preflight.owner
+            # The Desktop that ran the proven turn now holds the thread's writer lock alone.
+            if (_owner(preflight.queue, remaining, thread=thread) != preflight.owner
                     or _saved_rollout(preflight.state, route) != (cwd, path)):
                 raise WakeError(CONTEXT_ERROR)
             remaining()
