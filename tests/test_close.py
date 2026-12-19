@@ -232,6 +232,12 @@ class CloseClaudeTests(unittest.TestCase):
                                           archive=True, desktop_dir=desktop)
                 for path in sorted(desktop.rglob('*'), reverse=True):
                     path.unlink() if path.is_file() else path.rmdir()
+        # An unreadable copy of the same host session is not proof either.
+        desktop = self.archived_meta(True, True)
+        (desktop / '1' / 'local_9abc.json').write_text('{"sessionId": "local_9abc", "isArchived": fal')
+        with self.assertRaisesRegex(ValueError, 'the session is not running'):
+            sessions.close_claude(self.sid, sessions_dir=self.root/'sessions', killer=mock.Mock(),
+                                  archive=True, desktop_dir=desktop)
 
     def test_refuses_own_session_unknown_host_and_never_escalates(self):
         self.fake()

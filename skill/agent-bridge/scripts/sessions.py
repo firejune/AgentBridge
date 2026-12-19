@@ -844,7 +844,7 @@ def archived_claude_desktop_close(sid, error, sessions_dir=None, desktop_dir=Non
     Archiving a running Desktop session from outside is not durable: the app rewrites its copy, so
     the user archives it in the app. After that the CLI is gone and resolve_claude_peer fails; this
     lets close still drop the route. Proof: no live process claims the sessionId, and every Desktop
-    metadata copy for it reads isArchived=true."""
+    metadata copy for it is readable and reads isArchived=true."""
     try:
         sid = str(uuid.UUID(sid))
     except (TypeError, ValueError, AttributeError):
@@ -860,6 +860,16 @@ def archived_claude_desktop_close(sid, error, sessions_dir=None, desktop_dir=Non
     desktop = find_claude_desktop_session(sid, desktop_dir)
     if not desktop or not desktop.get('all_archived'):
         return None
+    # The lookup skips unreadable files; here every copy of that host session must read archived.
+    root = Path(desktop_dir) if desktop_dir else claude_desktop_sessions_dir()
+    host = desktop['host_session_id']
+    for path in root.rglob(f'{host}.json'):
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get('isArchived') is not True:
+            return None
     return {'closed': True, 'session': sid, 'host': 'claude-desktop', 'pid': None, 'resumable': True,
             'method': 'archive', 'archived': True, 'status': 'already_archived',
             'host_session_id': desktop['host_session_id'],
