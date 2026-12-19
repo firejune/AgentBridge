@@ -193,6 +193,52 @@ class CloseClaudeTests(unittest.TestCase):
         self.assertEqual((result['archived'], result['status']), (False, 'archive_unconfirmed'))
         self.assertIn('read isArchived=null', result['note'])
 
+    def archived_meta(self, *flags):
+        desktop = self.root / 'claude-desktop-sessions' / 'acct' / 'org'
+        desktop.mkdir(parents=True, exist_ok=True)
+        for index, flag in enumerate(flags):
+            folder = desktop / str(index)
+            folder.mkdir()
+            (folder / 'local_9abc.json').write_text(json.dumps(
+                {'sessionId': 'local_9abc', 'cliSessionId': self.sid, 'isArchived': flag}), encoding='utf-8')
+        (self.root / 'sessions').mkdir(exist_ok=True)
+        return desktop
+
+    def test_a_session_the_app_archived_closes_without_a_process_or_a_write(self):
+        desktop = self.archived_meta(True)
+        before = sorted((p, p.read_bytes()) for p in desktop.rglob('*.json'))
+        kill = mock.Mock()
+        closed = sessions.close_claude(self.sid, sessions_dir=self.root/'sessions', killer=kill,
+                                       archive=True, desktop_dir=desktop)
+        self.assertEqual((closed['closed'], closed['archived'], closed['status'], closed['session'],
+                          closed['host'], closed['pid']),
+                         (True, True, 'already_archived', self.sid, 'claude-desktop', None))
+        kill.assert_not_called()
+        self.assertEqual(sorted((p, p.read_bytes()) for p in desktop.rglob('*.json')), before)
+        # A stale registry record whose pid is gone is the same proof.
+        (self.root/'sessions'/'999999.json').write_text(json.dumps({'pid': 999999, 'sessionId': self.sid}))
+        with mock.patch.object(sessions, 'pid_alive', return_value=False):
+            closed = sessions.close_claude(self.sid, sessions_dir=self.root/'sessions', killer=kill,
+                                           desktop_dir=desktop)
+        self.assertEqual(closed['status'], 'already_archived')
+        kill.assert_not_called()
+
+    def test_a_stopped_session_is_still_refused_unless_every_desktop_copy_is_archived(self):
+        for flags in ((), (False,), (True, False), (True, None)):
+            with self.subTest(flags=flags):
+                desktop = self.archived_meta(*flags)
+                with self.assertRaisesRegex(ValueError, 'the session is not running'):
+                    sessions.close_claude(self.sid, sessions_dir=self.root/'sessions', killer=mock.Mock(),
+                                          archive=True, desktop_dir=desktop)
+                for path in sorted(desktop.rglob('*'), reverse=True):
+                    path.unlink() if path.is_file() else path.rmdir()
+        # An unreadable copy of the same host session is not proof either.
+        desktop = self.archived_meta(True, True)
+        (desktop / '1' / 'local_9abc.json').write_text('{"sessionId": "local_9abc", "isArchived": fal')
+        with self.assertRaisesRegex(ValueError, 'the session is not running'):
+            sessions.close_claude(self.sid, sessions_dir=self.root/'sessions', killer=mock.Mock(),
+                                  archive=True, desktop_dir=desktop)
+
     def test_refuses_own_session_unknown_host_and_never_escalates(self):
         self.fake()
         kill = mock.Mock()
@@ -1140,6 +1186,27 @@ class CloseCommandTests(unittest.TestCase):
                              (False, 'archive_unconfirmed', False))
             self.assertEqual(result['cleanup_error'], 'Provider archival was not confirmed')
             self.assertEqual(server.call('routes', project='p'), routes)
+
+    def test_close_removes_the_route_of_a_session_archived_in_the_app(self):
+        for flags in ([], ['--archive']):
+            with self.subTest(flags=flags), RunningBroker() as server, tempfile.TemporaryDirectory() as cwd:
+                sid, host = str(uuid.uuid4()), 'local_' + str(uuid.uuid4())
+                (Path(cwd) / 'config' / 'sessions').mkdir(parents=True)
+                desktop = Path(cwd) / 'desktop' / 'acct' / 'org'
+                desktop.mkdir(parents=True)
+                (desktop / f'{host}.json').write_text(
+                    json.dumps({'sessionId': host, 'cliSessionId': sid, 'isArchived': True}), encoding='utf-8')
+                server.call('register', project='p', name='claude', cwd=cwd, transport='claude-peer', session=sid)
+                env = {'CLAUDE_CONFIG_DIR': str(Path(cwd) / 'config'),
+                       'CLAUDE_DESKTOP_SESSIONS_DIR': str(Path(cwd) / 'desktop')}
+                with mock.patch.dict(os.environ, env), mock.patch.object(sessions.os, 'kill') as kill:
+                    code, result = run(['--socket', server.path, 'close', 'claude', '--project', 'p',
+                                        '--no-retro', 'fixture', *flags])
+                self.assertEqual(code, 0, result)
+                self.assertEqual((result['status'], result['archived'], result['route_removed']),
+                                 ('already_archived', True, True))
+                kill.assert_not_called()
+                self.assertEqual(server.call('routes', project='p'), [])
 
     def test_a_failed_close_writes_no_retro_and_a_confirmed_one_writes_it_once(self):
         with RunningBroker() as server, tempfile.TemporaryDirectory() as cwd:
