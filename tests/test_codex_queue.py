@@ -184,6 +184,158 @@ class QueueOwnerTests(unittest.TestCase):
         self.assertEqual(str(raised.exception), 'No unique local Desktop queue owner. Queue holders: '
                          'pid 4243 (ChatGPT Dot stdio app-server, parent pid 78, elapsed 01:05).')
 
+    THREAD = '7f3c2a10-4b5d-4e6f-8a9b-0c1d2e3f4a5b'
+
+    def lock_read(self, base, lock_holders='4242\n', *, lock_after=None):
+        """`base` for the queue and ps; `lock_holders` for lsof on the thread's writer lock."""
+        lock = str(Path('queue').parent / codex_queue.WRITER_LOCKS / f'{self.THREAD}.lock')
+        scans = iter((lock_holders, lock_after if lock_after is not None else lock_holders))
+
+        def read(argv):
+            if argv[0].endswith('lsof') and argv[-1] == lock:
+                holders = next(scans)
+                if holders == '':
+                    raise subprocess.CalledProcessError(1, argv, output='', stderr='')
+                return holders
+            self.assertFalse(argv[-1].endswith('.lock'))
+            return base(argv)
+        return read
+
+    def owner_with_lock(self, read, state='exclusive', **kwargs):
+        with patch.object(codex_queue, 'query_writer_lock', return_value=state) as query:
+            return codex_queue.desktop_queue_owner('queue', read, thread=self.THREAD, **kwargs), query
+
+    def test_chatgpt_dot_is_allowed_when_the_desktop_holds_the_thread_writer_lock(self):
+        # Codex takes `flock(LOCK_EX | LOCK_NB)` on the thread lock before it loads a thread, and
+        # only loaded threads claim queued rows, so ChatGPT Dot cannot take this message (#366).
+        read = self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT))
+        owner, query = self.owner_with_lock(read)
+        self.assertEqual(owner, ('4242', '77', HELPER))
+        query.assert_called_once_with(Path('queue').parent / codex_queue.WRITER_LOCKS / f'{self.THREAD}.lock')
+        owner, _ = self.owner_with_lock(self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT)), explain=True)
+        self.assertEqual(owner, ('4242', '77', HELPER))
+
+    def test_chatgpt_dot_pair_does_not_wait_for_the_holder_recheck(self):
+        recheck = Mock(side_effect=AssertionError('no recheck'))
+        owner, _ = self.owner_with_lock(self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT)),
+                                        explain=True, recheck_read=recheck)
+        self.assertEqual(owner, ('4242', '77', HELPER))
+        recheck.assert_not_called()
+
+    def test_chatgpt_dot_is_refused_unless_only_the_desktop_holds_the_lock_exclusively(self):
+        cases = {
+            'lock held by ChatGPT Dot': ('4243\n', None, 'exclusive', 'not held by the Desktop app-server alone'),
+            'lock held by nobody': ('', None, 'missing', 'has not loaded this thread'),
+            'lock file left behind': ('', None, 'none', 'has not loaded this thread'),
+            'lock shared with ChatGPT Dot': ('4242\n4243\n', None, 'exclusive',
+                                             'not held by the Desktop app-server alone'),
+            'shared lock mode': ('4242\n', None, 'shared', 'not held exclusively'),
+            'lock open but not locked': ('4242\n', None, 'none', 'not held exclusively'),
+            'holder changed during the check': ('4242\n', '4243\n', 'exclusive',
+                                                'not held by the Desktop app-server alone'),
+        }
+        for name, (holders, after, state, reason) in cases.items():
+            def read():
+                return self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT), holders, lock_after=after)
+            with self.subTest(case=name):
+                with self.assertRaises(codex_queue.QueueOwnerUnavailable) as raised:
+                    self.owner_with_lock(read(), state, explain=True, message_id='MID')
+                detail = str(raised.exception)
+                self.assertIn(reason, detail)
+                self.assertIn('pid 4243 (ChatGPT Dot stdio app-server', detail)
+                self.assertIn('bridge.py deliver MID', detail)
+                self.assertNotIn(self.THREAD, detail)
+                self.assertIsNone(self.owner_with_lock(read(), state)[0])
+
+    def test_missing_lock_file_reads_as_not_loaded(self):
+        # lsof exits 1 with a status error on stderr for a missing file.
+        lock = str(Path('queue').parent / codex_queue.WRITER_LOCKS / f'{self.THREAD}.lock')
+        base = self.chatgpt_dot_read(codex_queue.SPOT)
+
+        def read(argv):
+            if argv[-1] == lock:
+                raise subprocess.CalledProcessError(1, argv, output='', stderr='lsof: status error')
+            return base(argv)
+        with (patch.object(codex_queue, 'query_writer_lock', return_value='missing'),
+              self.assertRaisesRegex(codex_queue.QueueOwnerUnavailable, 'has not loaded this thread')):
+            codex_queue.desktop_queue_owner('queue', read, thread=self.THREAD, explain=True)
+        with (patch.object(codex_queue.os.path, 'lexists', return_value=True),
+              patch.object(codex_queue, 'query_writer_lock', return_value='exclusive'),
+              self.assertRaisesRegex(codex_queue.QueueOwnerUnavailable, 'writer lock could not be verified')):
+            codex_queue.desktop_queue_owner('queue', read, thread=self.THREAD, explain=True)
+
+    def test_lock_check_errors_and_bad_thread_ids_are_refused(self):
+        read = self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT))
+        with (patch.object(codex_queue, 'query_writer_lock', side_effect=ValueError('private')),
+              self.assertRaises(codex_queue.QueueOwnerUnavailable) as raised):
+            codex_queue.desktop_queue_owner('queue', read, thread=self.THREAD, explain=True)
+        self.assertIn('writer lock could not be verified', str(raised.exception))
+        self.assertNotIn('private', str(raised.exception))
+        for thread in ('../x', self.THREAD.upper(), ''):
+            with self.subTest(thread=thread), patch.object(codex_queue, 'query_writer_lock') as query:
+                self.assertIsNone(codex_queue.desktop_queue_owner('queue', self.chatgpt_dot_read(codex_queue.SPOT),
+                                                                  thread=thread))
+                query.assert_not_called()
+
+    def test_desktop_with_any_other_second_holder_stays_refused_with_a_locked_thread(self):
+        cases = {
+            'unknown stdio parent': self.chatgpt_dot_read('/tmp/other-tool'),
+            'Spot outside the app': self.chatgpt_dot_read('/tmp/Spot.app/Contents/MacOS/Spot'),
+            'Spot with another listener': self.chatgpt_dot_read(codex_queue.SPOT, args='--listen ws://x'),
+            'Spot with extra arguments': self.chatgpt_dot_read(codex_queue.SPOT, args='--listen stdio:// --x'),
+            'Dot plus a third holder': self.chatgpt_dot_read(codex_queue.SPOT, pids='4243\n4242\n4244\n'),
+            'Dot without the Desktop': self.chatgpt_dot_read(codex_queue.SPOT, pids='4243\n'),
+        }
+        for name, base in cases.items():
+            with self.subTest(case=name):
+                with patch.object(codex_queue, 'query_writer_lock', return_value='exclusive') as query:
+                    self.assertIsNone(codex_queue.desktop_queue_owner('queue', self.lock_read(base), thread=self.THREAD))
+                    with self.assertRaises(codex_queue.QueueOwnerUnavailable):
+                        codex_queue.desktop_queue_owner('queue', self.lock_read(base), thread=self.THREAD,
+                                                        explain=True)
+                query.assert_not_called()
+
+    def test_new_thread_wake_preflight_still_refuses_chatgpt_dot(self):
+        # A new thread has no Desktop writer lock until the wake link loads it, after the enqueue.
+        base = self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT))
+        with (patch.object(codex_preview, 'require_owned_store'),
+              patch.object(codex_queue, 'HOLDER_RECHECK_SECONDS', 0),
+              patch.object(codex_queue, 'probe_output', lambda argv, timeout=None: base(argv)),
+              patch.object(codex_queue, 'query_writer_lock', return_value='exclusive') as query,
+              self.assertRaisesRegex(codex_wake_open.WakeError, 'ChatGPT Dot stdio app-server')):
+            codex_wake_open._owner('queue', lambda: 30)
+        query.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'F_GETLK reports flock locks on Darwin')
+    def test_writer_lock_query_reads_the_flock_mode_without_taking_a_lock(self):
+        holder = ('import fcntl, sys\nf = open(sys.argv[1], "r+")\n'
+                  'fcntl.flock(f, getattr(fcntl, sys.argv[2]))\nprint("held", flush=True)\nsys.stdin.read()\n')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'thread.lock'
+            self.assertEqual(codex_queue.query_writer_lock(path), 'missing')
+            path.write_text('')
+            self.assertEqual(codex_queue.query_writer_lock(path), 'none')
+            for mode, expected in (('LOCK_EX', 'exclusive'), ('LOCK_SH', 'shared')):
+                with self.subTest(mode=mode):
+                    process = subprocess.Popen([sys.executable, '-c', holder, str(path), mode],
+                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                    try:
+                        self.assertEqual(process.stdout.readline(), 'held\n')
+                        self.assertEqual(codex_queue.query_writer_lock(path), expected)
+                    finally:
+                        process.communicate('')
+            # The query took nothing: an exclusive flock is still free afterwards.
+            import fcntl
+            with path.open('r') as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            link = Path(directory) / 'link.lock'
+            link.symlink_to(path)
+            with self.assertRaises(OSError):
+                codex_queue.query_writer_lock(link)
+            os.mkfifo(Path(directory) / 'fifo.lock')
+            with self.assertRaises(ValueError):
+                codex_queue.query_writer_lock(Path(directory) / 'fifo.lock')
+
     def test_refusal_retains_pids_when_processes_exit_and_handles_zero_holders(self):
         def disappeared(argv):
             if argv[0].endswith('lsof'):
@@ -541,6 +693,11 @@ class QueueRouteTests(DefaultDesktopFixture):
         owner.assert_called_once()
         self.assertFalse(workspace.exists())
 
+    def test_route_check_names_the_target_thread_for_the_writer_lock_check(self):
+        with patch.object(codex_queue, 'desktop_queue_owner', return_value=('4242', '77', HELPER)) as owner:
+            codex_queue.check_route(self.route)
+        self.assertEqual(owner.call_args.kwargs['thread'], self.route['session'])
+
     def test_different_missing_saved_workspace_refuses_queue_delivery(self):
         self.route['cwd'] = str(self.cwd / 'removed-route')
         self.saved = (str(self.cwd / 'removed-saved'), 0)
@@ -587,7 +744,8 @@ class QueueRouteTests(DefaultDesktopFixture):
               patch.object(codex_queue, 'enqueue', return_value='receipt') as enqueue):
             receipt = codex_queue.deliver(self.route, thread, message, 10, False, before_queue=armed)
         self.assertEqual(receipt['queued_id'], 'receipt')
-        self.assertEqual(verified, ['4242', '77'])
+        # One role read for the two-holder set (not a Desktop + ChatGPT Dot pair), then the owner.
+        self.assertEqual(verified, ['4242,4243', '4242', '77'])
         self.assertEqual(pause.call_count, 2)
         armed.assert_called_once_with()
         enqueue.assert_called_once_with(thread, codex_queue.notice(message), 10)

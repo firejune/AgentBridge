@@ -1,9 +1,12 @@
 """Submit a pointer to a saved local Desktop thread through the official CLI queue."""
 from contextlib import contextmanager
+import fcntl
 import os
 from pathlib import Path
 import re
 import shlex
+import stat
+import struct
 import subprocess
 import sys
 import time
@@ -18,6 +21,9 @@ CLI = CLI_BUNDLE / 'Contents/MacOS/codex'
 NODE_REPL = APP / 'Contents/Resources/cua_node/bin/node_repl'
 # ChatGPT Dot (bundle com.openai.sky.app) starts its own stdio app-server on the shared CODEX_HOME.
 SPOT = APP / 'Contents/Resources/Spot.app/Contents/MacOS/Spot'
+# Codex takes `flock(LOCK_EX | LOCK_NB)` on <CODEX_HOME>/thread-writer-locks/<thread>.lock before it
+# creates or resumes a persisted thread, and only loaded threads start or claim queued rows (#366).
+WRITER_LOCKS = 'thread-writer-locks'
 SIGNATURE = 'anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2" and identifier "codex"'
 DELIVERY_PATH = 'codex-desktop-queue'
 UNAVAILABLE = 'Codex Desktop notification queue could not be verified. Message was not delivered.'
@@ -89,8 +95,9 @@ PROBE_TIMEOUT = 10
 MAX_PROBE_TIMEOUT = 30
 HOLDER_RECHECK_SECONDS = 10
 HOLDER_RECHECK_INTERVAL = 0.2
-# Signature, lsof, two owner ps reads and up to two diagnostic ps reads.
-QUEUE_CHECK_TIMEOUT = 6 * MAX_PROBE_TIMEOUT + HOLDER_RECHECK_SECONDS + codex_preview.CONFIG_TIMEOUT + 5
+# Signature, lsof, two owner ps reads and up to two diagnostic ps reads. With ChatGPT Dot also
+# holding the store: two role ps reads, two owner ps reads and two writer lock lsof reads (#366).
+QUEUE_CHECK_TIMEOUT = 8 * MAX_PROBE_TIMEOUT + HOLDER_RECHECK_SECONDS + codex_preview.CONFIG_TIMEOUT + 5
 
 
 def checked_output(args, timeout=PROBE_TIMEOUT):
@@ -173,11 +180,12 @@ def holder_command(executable, command):
 
 
 STDIO_ARGS = (['--listen', 'stdio://'], ['--listen=stdio://'])
+DOT_ROLE = 'ChatGPT Dot stdio app-server'
+CUA_ROLE = 'bundled node_repl browser/CUA stdio app-server'
 
 
-def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID', include_command=False):
-    if not pids:
-        return 'No process holds the queue store.'
+def holder_roles(pids, read):
+    """Return {pid: (role, parent, elapsed, command, executable)} for the given holder pids."""
     holders = {}
     for line in process_rows(read, pids, 'pid=,uid=,ppid=,etime=,command='):
         fields = line.split(None, 4)
@@ -190,8 +198,7 @@ def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID', include_command=
             fields = line.split(None, 2)
             if len(fields) == 3 and fields[0] in process_ids and fields[1] == str(os.getuid()):
                 executables[fields[0]] = fields[2]
-    details = []
-    cua = dot = False
+    roles = {}
     for pid in pids:
         uid, parent, elapsed, command = holders.get(pid, ('', 'unknown', '', ''))
         role = 'unverified'
@@ -202,37 +209,49 @@ def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID', include_command=
                     arg == '--listen' or arg.startswith('--listen=') for arg in args):
                 role = 'Desktop app-server'
             elif executables.get(parent) == str(NODE_REPL) and args in STDIO_ARGS:
-                role = 'bundled node_repl browser/CUA stdio app-server'
-                cua = True
+                role = CUA_ROLE
             elif executables.get(parent) == str(SPOT) and args in STDIO_ARGS:
-                # Named, not exempt: queue rows carry only a thread ID and this server shares
-                # the Desktop's CODEX_HOME, so it could load a Desktop thread (#364).
-                role = 'ChatGPT Dot stdio app-server'
-                dot = True
+                # Shares the Desktop's CODEX_HOME. It can share the queue store only with a
+                # thread whose writer lock the Desktop holds (#364, #366).
+                role = DOT_ROLE
+        roles[pid] = (role, parent, elapsed, command, executables.get(pid, ''))
+    return roles
+
+
+def queue_holder_detail(pids, read, *, message_id='MESSAGE_ID', include_command=False, roles=None):
+    if not pids:
+        return 'No process holds the queue store.'
+    if roles is None:
+        roles = holder_roles(pids, read)
+    details = []
+    for pid in pids:
+        role, parent, elapsed, command, executable = roles[pid]
         age = elapsed if re.fullmatch(r'(?:[0-9]{1,10}-)?(?:[0-9]{2}:)?[0-9]{2}:[0-9]{2}',
                                      elapsed) else 'unknown'
         process = f'pid {pid} ({role}, parent pid {parent}, elapsed {age}'
         if include_command and role == 'unverified':
-            process += f', command {holder_command(executables.get(pid, ""), command)}'
+            process += f', command {holder_command(executable, command)}'
         details.append(process + ')')
     detail = 'Queue holders: ' + ', '.join(details) + '.'
-    if cua and len(pids) > 1:
+    found = {roles[pid][0] for pid in pids}
+    if CUA_ROLE in found and len(pids) > 1:
         detail += (' The browser/CUA conflict is transient and clears when that tool’s server exits. '
                    f'Wait for it to exit, then retry a refused message with: bridge.py deliver {message_id}')
-    if dot and len(pids) > 1:
+    if DOT_ROLE in found and len(pids) > 1:
         detail += (' ChatGPT Dot keeps its own Codex app-server on the queue store while it runs. '
                    'Quit ChatGPT Dot to clear the conflict, then retry a refused message with: '
                    f'bridge.py deliver {message_id}')
     return detail
 
 
-def _queue_holder_pids(queue, read, recheck_read):
+def _queue_holder_pids(queue, read, recheck_read, settled=None):
     argv = ['/usr/sbin/lsof', '-t', '--', str(queue)]
     pids = set(read_owner_probe(read, 'lsof', argv).split())
     if recheck_read is None:
         return pids
     deadline = time.monotonic() + HOLDER_RECHECK_SECONDS
-    while len(pids) > 1 and all(re.fullmatch(r'[1-9][0-9]{0,9}', pid) for pid in pids):
+    while (len(pids) > 1 and all(re.fullmatch(r'[1-9][0-9]{0,9}', pid) for pid in pids)
+           and not (settled is not None and settled(pids))):
         remaining = deadline - time.monotonic()
         if remaining <= HOLDER_RECHECK_INTERVAL:
             break
@@ -251,12 +270,118 @@ def _queue_holder_pids(queue, read, recheck_read):
     return pids
 
 
-def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='MESSAGE_ID',
-                        recheck_read=None, include_command=False):
-    # Multiple owners could load the same persistent UUID. Refuse competing
-    # processes instead of allowing an enqueue to choose the runtime.
+# struct flock on Darwin: off_t l_start, off_t l_len, pid_t l_pid, short l_type, short l_whence.
+FLOCK_STRUCT = 'qqihh'
+LOCK_STATES = {fcntl.F_WRLCK: 'exclusive', fcntl.F_RDLCK: 'shared', fcntl.F_UNLCK: 'none'}
+
+
+def writer_lock_path(queue, thread):
+    if not isinstance(thread, str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', thread):
+        raise ValueError('invalid thread identity')
+    return Path(queue).parent / WRITER_LOCKS / f'{thread}.lock'
+
+
+def query_writer_lock(path):
+    """Return 'exclusive', 'shared', 'none' or 'missing' for a thread writer lock, read-only.
+
+    It opens the file read-only and asks F_GETLK, which reports a conflicting lock without taking
+    one. On Darwin it also reports flock locks, with l_pid -1. Nothing is written or locked.
+    """
     try:
-        pids = _queue_holder_pids(queue, read, recheck_read)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return 'missing'
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError('writer lock is not an owned regular file')
+        request = struct.pack(FLOCK_STRUCT, 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        *_, kind, _ = struct.unpack(FLOCK_STRUCT, fcntl.fcntl(fd, fcntl.F_GETLK, request))
+    finally:
+        os.close(fd)
+    if kind not in LOCK_STATES:
+        raise ValueError('unknown writer lock state')
+    return LOCK_STATES[kind]
+
+
+def _lock_holder_pids(read, path):
+    argv = ['/usr/sbin/lsof', '-t', '--', str(path)]
+    try:
+        output = read_owner_probe(read, 'writer lock lsof', argv)
+    except subprocess.CalledProcessError as error:
+        # lsof returns 1 with empty output when no process holds the file, and adds a status
+        # error on stderr when the file is missing (the thread is not loaded anywhere).
+        if error.returncode != 1 or error.stdout or (error.stderr and os.path.lexists(path)):
+            raise
+        output = ''
+    pids = set(output.split())
+    if any(not re.fullmatch(r'[1-9][0-9]{0,9}', pid) for pid in pids):
+        raise ValueError('unverified writer lock holder list')
+    return pids
+
+
+def thread_lock_refusal(queue, thread, owner_pid, read):
+    """None when only `owner_pid` holds the thread writer lock in exclusive mode, else a reason.
+
+    lsof names the processes that have the lock file open and F_GETLK gives the lock mode. A flock
+    lives on an open file, so when the only process with the file open is the owner, the owner holds it.
+    The holder list is read again after the mode to catch a change during the check.
+    """
+    path = writer_lock_path(queue, thread)
+    before = _lock_holder_pids(read, path)
+    state = query_writer_lock(path)
+    after = _lock_holder_pids(read, path)
+    if not before and not after and state in ('missing', 'none'):
+        return ('The Codex Desktop app-server has not loaded this thread: '
+                'no process holds its writer lock. Open the thread in Codex Desktop, or quit ChatGPT Dot.')
+    if before != {owner_pid} or after != {owner_pid}:
+        return 'This thread’s writer lock is not held by the Desktop app-server alone.'
+    if state != 'exclusive':
+        return 'This thread’s writer lock is not held exclusively by the Desktop app-server.'
+    return None
+
+
+def _desktop_dot_pair(pids, read, roles=None):
+    """The verified Desktop owner when the holders are exactly it and the exact ChatGPT Dot server."""
+    if len(pids) != 2:
+        return None, roles
+    if roles is None:
+        roles = holder_roles(sorted(pids, key=int), read)
+    dots = [pid for pid in pids if roles[pid][0] == DOT_ROLE]
+    if len(dots) != 1:
+        return None, roles
+    other, = pids - set(dots)
+    if roles[other][0] != 'Desktop app-server':
+        return None, roles
+    return desktop_process_owner(other, read), roles
+
+
+def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='MESSAGE_ID',
+                        recheck_read=None, include_command=False, thread=None):
+    """The verified Desktop queue owner as (pid, parent pid, parent executable), or None.
+
+    Multiple owners could load the same persistent UUID, so competing processes are refused
+    instead of letting an enqueue choose the runtime. With `thread`, the exact ChatGPT Dot
+    server may also hold the store when the Desktop owner alone holds that thread's writer
+    lock in exclusive mode: Codex loads a thread only under that lock, and only a loaded
+    thread starts or claims its queued rows (#366).
+    """
+    roles, pairs = {}, {}
+
+    def settled(pids):
+        # Classify each distinct holder set once; a stable Desktop + ChatGPT Dot pair needs no wait.
+        key = frozenset(pids)
+        if thread is None or len(key) != 2:
+            return False
+        if key not in pairs:
+            try:
+                pairs[key], roles[key] = _desktop_dot_pair(set(key), read)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+                pairs[key] = None
+        return pairs[key] is not None
+
+    try:
+        pids = _queue_holder_pids(queue, read, recheck_read, settled)
     except OwnerProbeTimeout as error:
         if not explain:
             raise
@@ -291,10 +416,31 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
         else:
             if owner is not None:
                 return owner
+    lock_detail = ''
+    if thread is not None and len(pids) == 2:
+        try:
+            key = frozenset(pids)
+            if key in pairs:
+                owner = pairs[key]
+            else:
+                owner, roles[key] = _desktop_dot_pair(pids, read)
+            if owner is not None:
+                reason = thread_lock_refusal(queue, thread, owner[0], read)
+                if reason is None:
+                    return owner
+                lock_detail = reason + ' '
+        except OwnerProbeTimeout as error:
+            if not explain:
+                raise
+            timeout_detail = f'{error}. '
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+            if not explain:
+                return None
+            lock_detail = 'This thread’s writer lock could not be verified. '
     if explain:
         detail = queue_holder_detail(sorted(pids, key=int), read, message_id=message_id,
-                                     include_command=include_command)
-        raise QueueOwnerUnavailable(timeout_detail + detail)
+                                     include_command=include_command, roles=roles.get(frozenset(pids)))
+        raise QueueOwnerUnavailable(timeout_detail + lock_detail + detail)
     return None
 
 
@@ -404,7 +550,8 @@ def check_route(route, *, message_id='MESSAGE_ID', deadline=None):
         raise ThreadArchived()
     with queue_check('Codex Desktop queue store is unavailable or is not owned and protected.'):
         codex_preview.require_owned_store(queue)
-    if desktop_queue_owner(queue, read, explain=True, message_id=message_id, recheck_read=read) is None:
+    if desktop_queue_owner(queue, read, explain=True, message_id=message_id, recheck_read=read,
+                           thread=route.get('session')) is None:
         raise QueueOwnerUnavailable('The queue holder could not be verified.')
     if remaining() == 0:
         raise QueueUnavailable('Codex Desktop queue checks exceeded their deadline.')
