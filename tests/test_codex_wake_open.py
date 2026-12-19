@@ -214,10 +214,11 @@ class DesktopWakeRolloutTests(unittest.TestCase):
         self.route = {'transport': 'codex', 'session': THREAD, 'cwd': str(self.cwd)}
         self.append(self.records(PROMPT)[:1])
         self.queued = []
+        self.owner_checks = []
         for target, name, value in (
                 (codex_wake_open.codex_preview, '_saved_thread_row',
                  lambda route, include_rollout=False, path=None: (str(self.cwd), 0, str(self.log))),
-                (codex_wake_open, '_owner', lambda queue, remaining: self.desktop.owner),
+                (codex_wake_open, '_owner', self.owner),
                 (codex_wake_open.codex_queue, 'enqueue', self.enqueue)):
             patcher = patch.object(target, name, value)
             patcher.start()
@@ -225,6 +226,10 @@ class DesktopWakeRolloutTests(unittest.TestCase):
         opener = patch.object(codex_wake_open.subprocess, 'run')
         self.opener = opener.start()
         self.addCleanup(opener.stop)
+
+    def owner(self, queue, remaining, *, thread=None, unloaded_ok=False):
+        self.owner_checks.append((thread, unloaded_ok))
+        return self.desktop.owner
 
     def records(self, prompt, **changes):
         text = json.dumps(startup_records(prompt=prompt, **changes)).replace(str(CWD), str(self.cwd))
@@ -276,6 +281,8 @@ class DesktopWakeRolloutTests(unittest.TestCase):
         self.assertEqual(self.opener.call_args.args[0],
                          ['/usr/bin/open', '-g', '-a', str(codex_wake_open.codex_queue.APP),
                           f'codex://threads/wake/{THREAD}'])
+        # Before the turn the new thread may be unloaded; after it the Desktop must hold its lock (#371).
+        self.assertEqual(self.owner_checks, [(THREAD, True), (THREAD, False)])
 
     def test_workspace_permissions_are_read_from_the_fresh_rollout(self):
         def workspace_turn(proof):
@@ -328,7 +335,7 @@ class LoadedMachineBudgetTests(unittest.TestCase):
         remaining = codex_wake_open.budget(30)
         seen = []
 
-        def owner(queue, read, *, explain, recheck_read, include_command):
+        def owner(queue, read, *, explain, recheck_read, include_command, thread, unloaded_ok):
             self.assertTrue(explain)
             self.assertTrue(include_command)
             read(['probe'])

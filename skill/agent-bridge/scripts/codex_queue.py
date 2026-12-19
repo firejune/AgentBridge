@@ -320,8 +320,11 @@ def _lock_holder_pids(read, path):
     return pids
 
 
-def thread_lock_refusal(queue, thread, owner_pid, read):
+def thread_lock_refusal(queue, thread, owner_pid, read, *, unloaded_ok=False):
     """None when only `owner_pid` holds the thread writer lock in exclusive mode, else a reason.
+
+    With `unloaded_ok`, a thread that no process has loaded is also accepted: a new thread
+    before its first Desktop turn has no writer lock yet (#371).
 
     lsof names the processes that have the lock file open and F_GETLK gives the lock mode. A flock
     lives on an open file, so when the only process with the file open is the owner, the owner holds it.
@@ -332,6 +335,8 @@ def thread_lock_refusal(queue, thread, owner_pid, read):
     state = query_writer_lock(path)
     after = _lock_holder_pids(read, path)
     if not before and not after and state in ('missing', 'none'):
+        if unloaded_ok:
+            return None
         return ('The Codex Desktop app-server has not loaded this thread: '
                 'no process holds its writer lock. Open the thread in Codex Desktop, or quit ChatGPT Dot.')
     if before != {owner_pid} or after != {owner_pid}:
@@ -357,7 +362,7 @@ def _desktop_dot_pair(pids, read, roles=None):
 
 
 def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='MESSAGE_ID',
-                        recheck_read=None, include_command=False, thread=None):
+                        recheck_read=None, include_command=False, thread=None, unloaded_ok=False):
     """The verified Desktop queue owner as (pid, parent pid, parent executable), or None.
 
     Multiple owners could load the same persistent UUID, so competing processes are refused
@@ -365,13 +370,18 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
     server may also hold the store when the Desktop owner alone holds that thread's writer
     lock in exclusive mode: Codex loads a thread only under that lock, and only a loaded
     thread starts or claims its queued rows (#366).
+
+    With `unloaded_ok`, the pair is also accepted while no process has loaded `thread`, or
+    without `thread` at all, for a new thread that does not exist yet. The caller must then
+    require the Desktop's writer lock with `thread` once the thread has run its first turn (#371).
     """
+    pair_ok = thread is not None or unloaded_ok
     roles, pairs = {}, {}
 
     def settled(pids):
         # Classify each distinct holder set once; a stable Desktop + ChatGPT Dot pair needs no wait.
         key = frozenset(pids)
-        if thread is None or len(key) != 2:
+        if not pair_ok or len(key) != 2:
             return False
         if key not in pairs:
             try:
@@ -417,7 +427,7 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
             if owner is not None:
                 return owner
     lock_detail = ''
-    if thread is not None and len(pids) == 2:
+    if pair_ok and len(pids) == 2:
         try:
             key = frozenset(pids)
             if key in pairs:
@@ -425,7 +435,8 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
             else:
                 owner, roles[key] = _desktop_dot_pair(pids, read)
             if owner is not None:
-                reason = thread_lock_refusal(queue, thread, owner[0], read)
+                reason = (None if thread is None else
+                          thread_lock_refusal(queue, thread, owner[0], read, unloaded_ok=unloaded_ok))
                 if reason is None:
                     return owner
                 lock_detail = reason + ' '

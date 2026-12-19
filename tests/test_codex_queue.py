@@ -295,16 +295,45 @@ class QueueOwnerTests(unittest.TestCase):
                                                         explain=True)
                 query.assert_not_called()
 
-    def test_new_thread_wake_preflight_still_refuses_chatgpt_dot(self):
-        # A new thread has no Desktop writer lock until the wake link loads it, after the enqueue.
-        base = self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT))
+    def wake_owner(self, base, **kwargs):
         with (patch.object(codex_preview, 'require_owned_store'),
               patch.object(codex_queue, 'HOLDER_RECHECK_SECONDS', 0),
-              patch.object(codex_queue, 'probe_output', lambda argv, timeout=None: base(argv)),
-              patch.object(codex_queue, 'query_writer_lock', return_value='exclusive') as query,
-              self.assertRaisesRegex(codex_wake_open.WakeError, 'ChatGPT Dot stdio app-server')):
-            codex_wake_open._owner('queue', lambda: 30)
+              patch.object(codex_queue, 'probe_output', lambda argv, timeout=None: base(argv))):
+            return codex_wake_open._owner('queue', lambda: 30, **kwargs)
+
+    def test_new_thread_wake_preflight_accepts_chatgpt_dot_before_the_thread_exists(self):
+        # A new thread has no writer lock until the wake link loads it, after the enqueue (#371).
+        base = self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT))
+        with patch.object(codex_queue, 'query_writer_lock') as query:
+            self.assertEqual(self.wake_owner(base, unloaded_ok=True), ('4242', '77', HELPER))
         query.assert_not_called()
+        with self.assertRaisesRegex(codex_wake_open.WakeError, 'ChatGPT Dot stdio app-server'):
+            self.wake_owner(base)
+
+    def test_unloaded_new_thread_is_accepted_but_one_another_server_loaded_is_not(self):
+        cases = {
+            'lock held by nobody': ('', 'missing', True),
+            'lock file left behind': ('', 'none', True),
+            'Desktop holds it': ('4242\n', 'exclusive', True),
+            'ChatGPT Dot holds it': ('4243\n', 'exclusive', False),
+            'shared with ChatGPT Dot': ('4242\n4243\n', 'exclusive', False),
+            'Desktop holds it shared': ('4242\n', 'shared', False),
+        }
+        for name, (holders, state, accepted) in cases.items():
+            with self.subTest(case=name):
+                read = self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT), holders)
+                owner, _ = self.owner_with_lock(read, state, unloaded_ok=True)
+                self.assertEqual(owner, ('4242', '77', HELPER) if accepted else None)
+
+    def test_after_the_wake_turn_only_the_desktop_writer_lock_proves_the_owner(self):
+        for holders, state in (('', 'missing'), ('4243\n', 'exclusive')):
+            with self.subTest(holders=holders), patch.object(codex_queue, 'query_writer_lock', return_value=state):
+                base = self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT), holders)
+                with self.assertRaisesRegex(codex_wake_open.WakeError, 'ChatGPT Dot stdio app-server'):
+                    self.wake_owner(base, thread=self.THREAD)
+        with patch.object(codex_queue, 'query_writer_lock', return_value='exclusive'):
+            base = self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT))
+            self.assertEqual(self.wake_owner(base, thread=self.THREAD), ('4242', '77', HELPER))
 
     @unittest.skipUnless(sys.platform == 'darwin', 'F_GETLK reports flock locks on Darwin')
     def test_writer_lock_query_reads_the_flock_mode_without_taking_a_lock(self):
