@@ -143,11 +143,13 @@ def configured_mcp_commands(config=None):
     return commands
 
 
-def desktop_helpers(rows):
+def desktop_helpers(rows, thread=None):
     """PIDs among lsof rows that are Desktop's per-thread helpers run by the queue owner.
 
     These are the bundled node_repl and the stdio MCP servers named in the Codex config.
     Anything unverified is not exempt: no single Desktop owner, another parent, another command line.
+    With `thread`, the owner is also found while ChatGPT Dot holds the queue, when the Desktop
+    alone holds that thread's writer lock (the delivery rule, #366); Dot's helpers stay unexempt.
     """
     try:
         mcp = configured_mcp_commands()
@@ -160,7 +162,7 @@ def desktop_helpers(rows):
         return set()
     read = codex_queue.probe_output
     try:
-        owner = codex_queue.desktop_queue_owner(codex_queue.default_stores()[1], read)
+        owner = codex_queue.desktop_queue_owner(codex_queue.default_stores()[1], read, thread=thread)
         if owner is None:
             return set()
         listing = read(['/bin/ps', '-ww', '-o', 'pid=,ppid=,uid=,command=', '-p', ','.join(map(str, candidates))])
@@ -175,10 +177,10 @@ def desktop_helpers(rows):
     return helpers
 
 
-def process_cwds(own=None, *, exempt_desktop=False):
+def process_cwds(own=None, *, exempt_desktop=False, thread=None):
     rows = wt.open_files(skip=(os.getpid(),), cwd_only=True)
     if own is None:
-        own = desktop_helpers(rows) if exempt_desktop else set()
+        own = desktop_helpers(rows, thread) if exempt_desktop else set()
     own = frozenset(own)
     return own, {absolute_path(cwd) for pid, _, cwd in rows if pid not in own}
 
@@ -210,7 +212,8 @@ class Protections:
         # thread's folder do not make it "in use" (issue #175). The sweep exempts nothing.
         # They are identified once, before the archive client starts: that client opens the
         # queue store too, and Desktop is then no longer its only owner. Later checks reuse the set.
-        self.own, self.holders = process_cwds(own, exempt_desktop=close_route is not None)
+        self.own, self.holders = process_cwds(own, exempt_desktop=close_route is not None,
+                                              thread=close_route['session'] if close_route else None)
         self.cutoff = None if close_route is not None else time.time() - MIN_AGE
         self.prefix = prefix
 
@@ -523,7 +526,7 @@ def native_handoff_scope(route):
 def check_native_operator_processes(route, expected_scope, *, cascade=None):
     """Recheck process CWDs in the claiming CLI, outside the broker's serialized mutations."""
     try:
-        _, holders = process_cwds(exempt_desktop=True)
+        _, holders = process_cwds(exempt_desktop=True, thread=route['session'])
     except NATIVE_ERRORS:
         raise ValueError('Codex native close could not verify process working directories. Closing route kept.') from None
     try:

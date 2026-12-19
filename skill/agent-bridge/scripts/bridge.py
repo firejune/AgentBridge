@@ -785,7 +785,7 @@ def close_registered_participant(args, address, route, *, self_archive_timeout):
             refusal['reason'] == 'running_process_cwd'
             for row in result.get('results', ()) for refusal in row.get('refusals', ())):
         if load_policy(directory).get(CODEX_SELF_ARCHIVE, True):
-            error = codex_queue.owner_refusal()
+            error = codex_queue.owner_refusal(route['session'])
             if error is not None:
                 return queue_archive_refusal(result, error)
     if result.get('status') == 'awaiting_native_archive':
@@ -796,7 +796,7 @@ def close_registered_participant(args, address, route, *, self_archive_timeout):
             try:
                 codex_archive.check_native_operator_processes(route, scope, cascade=cascade)
             except ValueError:
-                error = codex_queue.owner_refusal()
+                error = codex_queue.owner_refusal(route['session'])
                 if error is not None:
                     return queue_archive_refusal(result, error)
                 raise
