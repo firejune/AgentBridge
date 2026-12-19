@@ -220,6 +220,34 @@ class CodexArchiveTests(unittest.TestCase):
         self.assertEqual(self.calls, [('thread/archive', root)])
         self.assertEqual((result['closed'], result['count']), (True, 1))
 
+    def test_close_finds_the_desktop_helpers_by_the_thread_lock_while_dot_holds_the_queue(self):
+        # With ChatGPT Dot on the queue, only a thread-scoped owner check names the Desktop (#369).
+        self.cwd.mkdir(parents=True)
+        root = self.add(1)
+        route = self.route(root)
+        self.register(route)
+        helper, uid = str(archive.DESKTOP_HELPER), archive.os.getuid()
+        listing = f'  41 900 {uid} {helper}\n'
+        self.holders.return_value = [(41, 'node_repl', str(self.cwd))]
+        seen = []
+        def owner(queue, read, *, thread=None, **kwargs):
+            seen.append(thread)
+            return ('900', '899', 'Codex') if thread == root else None
+        with patch.object(archive.codex_queue, 'default_stores', return_value=(self.db, self.db)), \
+                patch.object(archive.codex_queue, 'checked_output', return_value=listing), \
+                patch.object(archive.codex_queue, 'desktop_queue_owner', side_effect=owner):
+            result = archive.close(route, self.routes, 1)
+        self.assertEqual(seen[0], root)
+        self.assertEqual(self.calls, [('thread/archive', root)])
+        self.assertEqual((result['closed'], result['count']), (True, 1))
+
+    def test_owner_refusal_explains_with_the_closing_thread(self):
+        with patch.object(archive.codex_queue, 'default_stores', return_value=(self.db, self.db)), \
+                patch.object(archive.codex_queue.codex_preview, 'require_owned_store'), \
+                patch.object(archive.codex_queue, 'desktop_queue_owner', return_value=('900', '899', 'Codex')) as owner:
+            self.assertIsNone(archive.codex_queue.owner_refusal('t-1'))
+        self.assertEqual(owner.call_args.kwargs['thread'], 't-1')
+
     def test_configured_stdio_mcp_servers_are_read_as_exact_command_lines(self):
         config = self.cwd.parent / 'config.toml'
         config.parent.mkdir(parents=True, exist_ok=True)

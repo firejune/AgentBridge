@@ -468,12 +468,12 @@ def default_stores():
     return home / codex_preview.STATE_FILE, home / 'queue_1.sqlite'
 
 
-def owner_refusal():
+def owner_refusal(thread=None):
     """Read-only diagnosis for a caller that already reached a blocked queue path."""
     try:
         _, queue = default_stores()
         codex_preview.require_owned_store(queue)
-        desktop_queue_owner(queue, explain=True)
+        desktop_queue_owner(queue, explain=True, thread=thread)
     except QueueOwnerUnavailable as error:
         return error
     except (OSError, subprocess.SubprocessError, ValueError):
