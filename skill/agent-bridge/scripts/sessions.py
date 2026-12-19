@@ -838,10 +838,45 @@ def archive_claude_desktop(host_session_id, cli_session_id=None, desktop_dir=Non
         sleep(poll)
 
 
+def archived_claude_desktop_close(sid, error, sessions_dir=None, desktop_dir=None):
+    """Close result for a Claude Desktop session the app archived and nothing runs, else None (#352).
+
+    Archiving a running Desktop session from outside is not durable: the app rewrites its copy, so
+    the user archives it in the app. After that the CLI is gone and resolve_claude_peer fails; this
+    lets close still drop the route. Proof: no live process claims the sessionId, and every Desktop
+    metadata copy for it reads isArchived=true."""
+    try:
+        sid = str(uuid.UUID(sid))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not str(error).startswith((f'No Claude session file has sessionId {sid}', f'Claude session {sid} is not alive')):
+        return None
+    try:
+        resolve_claude_peer(sid, sessions_dir)
+    except DiscoveryError:
+        pass
+    else:
+        return None  # It came back while we looked; let the caller's error stand.
+    desktop = find_claude_desktop_session(sid, desktop_dir)
+    if not desktop or not desktop.get('all_archived'):
+        return None
+    return {'closed': True, 'session': sid, 'host': 'claude-desktop', 'pid': None, 'resumable': True,
+            'method': 'archive', 'archived': True, 'status': 'already_archived',
+            'host_session_id': desktop['host_session_id'],
+            'note': 'Claude Desktop already archived this session and no CLI process runs it; '
+                    'nothing was terminated or written.'}
+
+
 def close_claude(sid, own_session=None, timeout=10, sessions_dir=None, killer=None, poll=0.2,
                  archive=False, desktop_dir=None, archive_settle=ARCHIVE_SETTLE_SECONDS,
                  clock=time.monotonic, sleep=time.sleep):
-    row = resolve_claude_peer(sid, sessions_dir)
+    try:
+        row = resolve_claude_peer(sid, sessions_dir)
+    except DiscoveryError as error:
+        archived = archived_claude_desktop_close(sid, error, sessions_dir, desktop_dir)
+        if archived is None:
+            raise
+        return archived
     if own_session and str(own_session) == row['id']:
         raise DiscoveryError('Refusing to close the calling session itself')
     try:
@@ -868,7 +903,7 @@ def close_claude(sid, own_session=None, timeout=10, sessions_dir=None, killer=No
                     'archive_incomplete': True,
                     'note': f'Terminated the CLI process and wrote isArchived=true, but {archived["read"]}: the '
                             'running Claude Desktop app rewrote its own copy. The session stays in the sidebar; '
-                            'archive it in the app.'}
+                            'archive it in the app, then repeat this close to remove the route.'}
         return {**result, 'method': 'archive', 'archived': True,
                 'note': f'Terminated the CLI process and marked isArchived=true in Claude Desktop session metadata; '
                         f'{archived["read"]}. The running app keeps its own copy and can still rewrite it on a '
@@ -943,6 +978,7 @@ def find_claude_desktop_session(sid, desktop_dir=None, *, require_unique_cwd=Fal
         cwd = None
     return {'host_session_id': hosts.pop(),
             'archived': any(row.get('isArchived') is True for row in rows),
+            'all_archived': all(row.get('isArchived') is True for row in rows),
             'scheduled_task': next((row['scheduledTaskId'] for row in rows if row.get('scheduledTaskId')), None),
             'cwd': cwd, 'title': next((row['title'] for row in rows if isinstance(row.get('title'), str)), None)}
 

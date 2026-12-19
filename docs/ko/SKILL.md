@@ -157,7 +157,7 @@ python3 "$bridge_cli" close NAME --project PROJECT --retro-file /absolute/retro.
 - Claude나 Antigravity가 세션이 아직 실행 중이라 종료를 거부하면 일반 `close`와 `close --archive`는 `error` 필드와 0이 아닌 종료 코드를 반환하고 라우트를 유지하므로, `close ... && <cleanup>`에서 정리 명령은 실행되지 않는다.
 - 러너의 워크트리 밖에서 `bridge.py close NAME --project PROJECT --archive --remove-worktree [--landed-in PR_OR_SHA] --retro-file FILE`을 실행한다. 보관과 라우트 제거를 확인한 뒤 정리할 수 있는 워크트리와 브랜치를 제거한다. 브랜치가 있는 워크트리가 자동 머지 판정만 통과하지 못하면 정확한 팁을 로컬 Git ref에 먼저 보존한다. `--landed-in`을 지정하면 해당 머지 PR의 증명이 필수다. 제거가 거부되면 `worktree.reason`과 종료 코드 1을 반환한다. Codex 보관이 대기 중이면 `--finish`에 `--remove-worktree`를 붙인다.
 - `--remove-worktree`를 지정했을 때 Antigravity 턴이 실행 중이면 `--timeout` 안에서 턴 종료를 기다린다. 시간이 지나도 실행 중이면 거부 사유를 출력하고 라우트와 워크트리를 유지한다.
-- Claude Desktop 세션의 `close --archive`는 세션 메타데이터에 `isArchived: true`를 쓰고 5초 동안 다시 읽는다. 실행 중인 앱이 자기 사본으로 그 파일을 다시 쓰기 때문이다. 플래그가 사라졌거나 읽을 수 없으면 결과는 `archived: false`와 `status: archive_unconfirmed`를 보고하고 0이 아닌 종료 코드로 라우트를 유지한다. 그 세션은 앱에서 보관한다.
+- Claude Desktop 세션의 `close --archive`는 세션 메타데이터에 `isArchived: true`를 쓰고 5초 동안 다시 읽는다. 실행 중인 앱이 자기 사본으로 그 파일을 다시 쓰기 때문이다. 플래그가 사라졌거나 읽을 수 없으면 결과는 `archived: false`와 `status: archive_unconfirmed`를 보고하고 0이 아닌 종료 코드로 라우트를 유지한다. 그 세션은 앱에서 보관한 뒤 같은 `close`를 다시 실행한다. 그 세션을 실행하는 CLI 프로세스가 없고 Desktop 메타데이터 사본이 모두 `isArchived: true`이면 close는 `status: already_archived`를 보고하고, 아무것도 종료하거나 쓰지 않은 채 라우트를 지운다.
 - 보관이 확인되면 브로커는 별칭을 포함해 정확한 세션의 정리 가능한 서신을 삭제하고, 영향을 받은 수신함 스냅샷을 만료시킨다. 공급자 대화 원문은 유지한다. 일반 종료는 서신을 유지한다. 직접 보관에 `--keep-route`를 사용해도 서신 정리는 수행한다.
 - Codex 자기 보관의 큐 경로에서는 브로커 예약, 큐 검사, 제출, 보관 확인에 기본 180초를 사용한다. `--finish`를 포함한 다른 종료 경로의 기본값은 10초다. `--timeout`을 지정하면 해당 값을 사용한다. 큐 제출 전에 기한이 만료됐다는 결과가 나오면, 제출된 큐 항목이 없으므로 `--timeout 180`으로 다시 실행할 수 있다.
 
