@@ -220,6 +220,34 @@ class CodexArchiveTests(unittest.TestCase):
         self.assertEqual(self.calls, [('thread/archive', root)])
         self.assertEqual((result['closed'], result['count']), (True, 1))
 
+    def test_close_ignores_the_computer_use_workers_of_a_desktop_node_repl(self):
+        # Computer use starts bundled node workers in the thread's folder under node_repl (#373).
+        self.cwd.mkdir(parents=True)
+        root = self.add(1)
+        route = self.route(root)
+        self.register(route)
+        repl, node, uid = archive.DESKTOP_REPLS[1], str(archive.DESKTOP_NODE), archive.os.getuid()
+        listing = (f'  40 900 {uid} {repl}\n  41 40 {uid} {node} --experimental-vm-modules /tmp/.t1/worker.js\n'
+                   f'  42 40 {uid} {node} /tmp/.t1/trusted-worker.js\n')
+        rows = [(40, 'node_repl', '/elsewhere'), (41, 'node', str(self.cwd)), (42, 'node', str(self.cwd))]
+        owner = patch.object(archive.codex_queue, 'desktop_queue_owner', return_value=('900', '899', 'Codex'))
+        stores = patch.object(archive.codex_queue, 'default_stores', return_value=(self.db, self.db))
+        cases = (('a node the Desktop owner started directly', listing.replace(' 40 ', ' 900 ', 2)),
+                 ('a node under a node_repl of another parent', listing.replace(' 900 ', ' 901 ', 1)),
+                 ('another node binary', listing.replace(node, '/usr/local/bin/node', 1)),
+                 ('another user', listing.replace(f' 40 {uid} ', f' 40 {uid + 1} ', 1)))
+        self.holders.return_value = rows
+        for label, table in cases:
+            with self.subTest(label), owner, stores, patch.object(archive.codex_queue, 'checked_output',
+                                                                   return_value=table):
+                result = archive.close(route, self.routes, 1)
+                self.assertEqual(result['results'][0]['refusals'][0]['reason'], 'running_process_cwd')
+                self.assertEqual(self.calls, [])
+        with owner, stores, patch.object(archive.codex_queue, 'checked_output', return_value=listing):
+            result = archive.close(route, self.routes, 1)
+        self.assertEqual(self.calls, [('thread/archive', root)])
+        self.assertEqual((result['closed'], result['count']), (True, 1))
+
     def test_close_finds_the_desktop_helpers_by_the_thread_lock_while_dot_holds_the_queue(self):
         # With ChatGPT Dot on the queue, only a thread-scoped owner check names the Desktop (#369).
         self.cwd.mkdir(parents=True)

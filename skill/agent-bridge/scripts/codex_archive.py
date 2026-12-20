@@ -119,6 +119,9 @@ def preview_snapshot(path, *, include_rollouts=False):
 
 
 DESKTOP_HELPER = codex_queue.APP / 'Contents/Resources/cua_node/bin/node_repl'
+# The browser-capable node_repl and the bundled node workers it starts for computer use (#373).
+DESKTOP_REPLS = (str(DESKTOP_HELPER), f'{DESKTOP_HELPER} --require-browser-access')
+DESKTOP_NODE = DESKTOP_HELPER.with_name('node')
 
 
 def configured_mcp_commands(config=None):
@@ -146,7 +149,8 @@ def configured_mcp_commands(config=None):
 def desktop_helpers(rows, thread=None):
     """PIDs among lsof rows that are Desktop's per-thread helpers run by the queue owner.
 
-    These are the bundled node_repl and the stdio MCP servers named in the Codex config.
+    These are the bundled node_repl and the stdio MCP servers named in the Codex config, plus
+    the bundled node workers such a node_repl starts for computer use (#373).
     Anything unverified is not exempt: no single Desktop owner, another parent, another command line.
     With `thread`, the owner is also found while ChatGPT Dot holds the queue, when the Desktop
     alone holds that thread's writer lock (the delivery rule, #366); Dot's helpers stay unexempt.
@@ -155,8 +159,8 @@ def desktop_helpers(rows, thread=None):
         mcp = configured_mcp_commands()
     except ValueError:
         mcp = set()
-    allowed = {str(DESKTOP_HELPER), *mcp}
-    names = {Path(command.split(' ', 1)[0]).name for command in allowed}
+    allowed = {*DESKTOP_REPLS, *mcp}
+    names = {Path(command.split(' ', 1)[0]).name for command in allowed} | {DESKTOP_NODE.name}
     candidates = sorted({pid for pid, command, _ in rows if command in names})
     if not candidates:
         return set()
@@ -168,13 +172,13 @@ def desktop_helpers(rows, thread=None):
         listing = read(['/bin/ps', '-ww', '-o', 'pid=,ppid=,uid=,command=', '-p', ','.join(map(str, candidates))])
     except (OSError, subprocess.SubprocessError, ValueError):
         return set()
-    helpers = set()
-    for line in listing.splitlines():
-        fields = line.split(None, 3)
-        if (len(fields) == 4 and fields[1] == owner[0] and fields[2] == str(os.getuid())
-                and fields[3] in allowed):
-            helpers.add(int(fields[0]))
-    return helpers
+    table = [fields for fields in (line.split(None, 3) for line in listing.splitlines())
+             if len(fields) == 4 and fields[2] == str(os.getuid())]
+    helpers = {int(pid) for pid, parent, _, command in table if parent == owner[0] and command in allowed}
+    repls = {pid for pid, parent, _, command in table if parent == owner[0] and command in DESKTOP_REPLS}
+    workers = {int(pid) for pid, parent, _, command in table
+               if parent in repls and command.split(' ', 1)[0] == str(DESKTOP_NODE)}
+    return helpers | workers
 
 
 def process_cwds(own=None, *, exempt_desktop=False, thread=None):
@@ -785,6 +789,8 @@ def close(route, directory, timeout, *, prefer_native=None):
             note = 'Codex archive not verified: the rollout is not under archived_sessions. Closing route kept.'
         else:
             note = 'Codex archive not verified: the archived rollout could not be proven. Closing route kept.'
+    elif any(refusal.get('reason') == 'running_process_cwd' for refusal in final.get('refusals', ())):
+        note = 'A running process uses this Codex thread’s folder, so it was not archived. Closing route kept.'
     elif final.get('reason') == 'desktop_holds_thread':
         note = 'Codex Desktop holds this thread; it was not archived and the route is kept.'
     elif final.get('status') == 'descendant_not_archived' and any(

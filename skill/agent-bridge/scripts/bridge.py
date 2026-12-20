@@ -787,7 +787,7 @@ def close_registered_participant(args, address, route, *, self_archive_timeout):
         if load_policy(directory).get(CODEX_SELF_ARCHIVE, True):
             error = codex_queue.owner_refusal(route['session'])
             if error is not None:
-                return queue_archive_refusal(result, error)
+                return queue_archive_refusal(result, busy_folder_refusal(error))
     if result.get('status') == 'awaiting_native_archive':
         scope = result.pop('native_scope')
         cascade = result.pop('cascade', None)
@@ -798,7 +798,7 @@ def close_registered_participant(args, address, route, *, self_archive_timeout):
             except ValueError:
                 error = codex_queue.owner_refusal(route['session'])
                 if error is not None:
-                    return queue_archive_refusal(result, error)
+                    return queue_archive_refusal(result, busy_folder_refusal(error))
                 raise
             path, row, target = retro
             request = {'op': 'close-self-archive', **address, 'expected_route': route,
@@ -898,6 +898,12 @@ def close_registered_participant(args, address, route, *, self_archive_timeout):
                                  if archive else 'The running broker predates route removal; restart it to pick up this version')
                                 if str(error) == 'Unknown operation' else str(error))
     return result
+
+
+def busy_folder_refusal(error):
+    """The running-process refusal first; the owner detail says why Desktop helpers were not exempt (#373)."""
+    return (f'A running process uses this Codex thread’s folder, so it was not archived. '
+            f'Desktop helpers there could not be exempted: {error}')
 
 
 def queue_archive_refusal(result, error):
