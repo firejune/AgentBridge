@@ -235,7 +235,7 @@ class CodexArchiveTests(unittest.TestCase):
         cases = (('a node the Desktop owner started directly', listing.replace(' 40 ', ' 900 ', 2)),
                  ('a node under a node_repl of another parent', listing.replace(' 900 ', ' 901 ', 1)),
                  ('another node binary', listing.replace(node, '/usr/local/bin/node', 1)),
-                 ('another user', listing.replace(f' 40 {uid} ', ' 40 0 ', 1)))
+                 ('another user', listing.replace(f' 40 {uid} ', f' 40 {uid + 1} ', 1)))
         self.holders.return_value = rows
         for label, table in cases:
             with self.subTest(label), owner, stores, patch.object(archive.codex_queue, 'checked_output',
