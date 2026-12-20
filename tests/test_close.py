@@ -923,6 +923,43 @@ class CloseCodexTests(unittest.TestCase):
         status = self.server.call('wait', id=mid, timeout=1)
         self.assertEqual((status['timed_out'], status['close_status']), (False, 'done'))
 
+    def test_operator_releases_a_claim_its_own_checks_refused_and_the_next_close_resends_it(self):
+        # A claim whose process check refused must not strand the handoff in_progress (#377).
+        self.enroll()
+        with mock.patch.object(codex_live, 'deliver', return_value={'delivery_mode': 'idle', 'turn_id': 'test'}) as deliver:
+            code, prepared = self.close('--archive', '--handoff')
+            mid = prepared['operator_message_id']
+            self.assertEqual((code, prepared['operator_delivery']), (0, 'submitted'))
+            claim = bridge.broker.request
+
+            def scoped(path, payload, **kwargs):
+                result = claim(path, payload, **kwargs)
+                return {**result, 'native_scope': 'scope'} if payload['op'] == 'close-operator' else result
+            refusal = ValueError('A running process uses the Codex native close workspace. Closing route kept.')
+            with mock.patch.object(bridge.broker, 'request', side_effect=scoped), \
+                    mock.patch.object(codex_archive, 'check_native_operator_processes', side_effect=refusal):
+                code, refused = self.operator(mid, self.operator_sid)
+            self.assertEqual(code, 1)
+            self.assertIn('The claim was released', refused['error'])
+            shown = self.server.call('show', id=mid)
+            self.assertEqual(shown['state'], 'pending')
+            self.assertIn('released the handoff without acting', shown['note'])
+            # Only the enrolled operator may release, and only its open claim.
+            with self.assertRaisesRegex(ValueError, 'not an open operator claim'):
+                self.server.call('close-operator-release', id=mid, operator_session=self.operator_sid,
+                                 reason='again')
+            with self.assertRaisesRegex(ValueError, 'not the enrolled close operator'):
+                self.server.call('close-operator-release', id=mid, operator_session=self.sid, reason='spoof')
+            sent = len(deliver.call_args_list)
+            code, repeated = self.close('--archive', '--handoff')
+            self.assertEqual((code, repeated['operator_message_id'], repeated['operator_delivery']),
+                             (0, mid, 'submitted'))
+            self.assertEqual(len(deliver.call_args_list), sent + 1)
+        claimed = self.server.call('close-operator', id=mid, operator_session=self.operator_sid)
+        self.assertEqual(claimed['close_id'], prepared['close_id'])
+        with self.assertRaisesRegex(ValueError, 'short printable reason'):
+            self.server.call('close-operator-release', id=mid, operator_session=self.operator_sid, reason='')
+
     def test_plain_archive_prefers_exact_native_operator_after_archiving_descendants(self):
         self.enroll(prefer_native=True)
         descendant = self.add_descendant()

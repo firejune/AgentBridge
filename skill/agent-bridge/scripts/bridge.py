@@ -1012,7 +1012,8 @@ def prepare_archive_handoff(args, address, route, *, expected_operator=None, nat
                 'session': result['session'], 'close_id': result['close_id'],
                 'operator': prepared['operator']})
             message = dispatch['message']
-            if dispatch['created']:
+            # A handoff the operator released without acting is pending again (#377).
+            if dispatch['created'] or message['state'] == 'pending':
                 message = push_codex(args.socket, message, args.timeout, close_dispatch=True,
                                      guarded_close='closing_native_scope' in target)
                 if 'delivery_path' in message:
@@ -1574,16 +1575,27 @@ def close_operator_command(args):
                               'cascade_guard_version':broker.CLOSE_OPERATOR_CASCADE_GUARD_VERSION})
     target = request['target']
     cascade = request.get('cascade')
-    if 'native_scope' in request:
-        codex_archive.check_native_operator_processes(target, request['native_scope'], cascade=cascade)
-    if cascade is not None:
-        scoped_target = {**target, 'closing_native_scope': request['native_scope'],
-                         'closing_reviewed_descendants': cascade['reviewed'],
-                         'closing_cascade_deferred': cascade['deferred']}
+    try:
+        if 'native_scope' in request:
+            codex_archive.check_native_operator_processes(target, request['native_scope'], cascade=cascade)
+        if cascade is not None:
+            scoped_target = {**target, 'closing_native_scope': request['native_scope'],
+                             'closing_reviewed_descendants': cascade['reviewed'],
+                             'closing_cascade_deferred': cascade['deferred']}
+            try:
+                codex_archive.check_cascade_quiescence(scoped_target, time.monotonic() + broker.SELF_ARCHIVE_TIMEOUT)
+            except codex_archive.DescendantRefusal as error:
+                raise ValueError(f"{error.fields['reason']}. Closing route kept.") from None
+    except ValueError as error:
+        # Nothing was archived: give the claim back so a later handoff can be claimed (#377).
         try:
-            codex_archive.check_cascade_quiescence(scoped_target, time.monotonic() + broker.SELF_ARCHIVE_TIMEOUT)
-        except codex_archive.DescendantRefusal as error:
-            raise ValueError(f"{error.fields['reason']}. Closing route kept.") from None
+            broker.request(args.socket, {'op': 'close-operator-release', 'id': str(uuid.UUID(args.id)),
+                                         'operator_session': str(uuid.UUID(caller)),
+                                         'reason': str(error)[:300]})
+        except (ValueError, OSError) as release_error:
+            raise ValueError(f'{error} The claim could not be released: {release_error}') from None
+        raise ValueError(f'{error} The claim was released; the next close --archive for this route '
+                         'sends the handoff again.') from None
     output({key: target[key] for key in ('project', 'name', 'session', 'cwd')}
            | {'close_id': request['close_id']})
     return 0

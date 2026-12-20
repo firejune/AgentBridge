@@ -1235,7 +1235,7 @@ class State:
         mutations = ('send', 'send-with-retention', 'reply', 'ack', 'progress', 'resolve', 'claim', 'finish',
                      'claim-guarded', 'release-claim', 'note-pending',
                      'inbox_ack', 'inbox_reply', 'provider-failure', 'provider-retry', 'retention-sweep',
-                     'archive-correspondence', 'close-dispatch', 'close-operator', 'close-retro-notify',
+                     'archive-correspondence', 'close-dispatch', 'close-operator', 'close-operator-release', 'close-retro-notify',
                      'dispatch-expire', 'codex-queue-arm', 'codex-queue-read', codex_hook_mail.OFFER_OP,
                      codex_turn_errors.EVENT)
         if args['op'] == 'codex-queue-read' and codex_hook_mail.exact_uuid(args.get('id')):
@@ -1456,6 +1456,8 @@ class State:
             return self.dispatch_close(args)
         if op == 'close-operator':
             return self.claim_close(args)
+        if op == 'close-operator-release':
+            return self.release_close(args)
         if op == 'retention-plan':
             return dict(self.retention_plan()['counts'], dry_run=True, live_waiters_visible=True,
                         active_waits=sum(self.waiters.values()), retention_ttl_enabled=self.retention_ttl,
@@ -2041,7 +2043,13 @@ class State:
             if args.get('check_only') is True or (native_scope is not None
                                                  and current.get('closing_native_scope') != native_scope):
                 raise ValueError('Codex route is closing; inspect the existing archive handoff')
-            return {'route': current, 'message': self.close_message(current['closing'])}
+            message = self.close_message(current['closing'])
+            prepared = {'route': current, 'message': message}
+            if message is not None and message['state'] == 'pending':
+                # A released or undelivered handoff is delivered again to the same operator (#377).
+                prepared['operator'] = self.close_operator(
+                    prefer_native_for_direct='closing_native_scope' in current)
+            return prepared
         native_root_only = native_scope is not None
         if 'cascade' in args and not native_root_only:
             raise ValueError('A Codex archive cascade requires a reviewed subtree')
@@ -2202,8 +2210,24 @@ class State:
             raise ValueError('Codex operator cascade requires an updated close-operator CLI. Closing route kept.')
         if message['state'] not in ('dispatching', 'submitted', 'uncertain'):
             raise ValueError('Codex close request cannot be claimed again')
-        self.status(message, 'in_progress', 'Enrolled Codex operator accepted the native archive handoff')
+        self.status(message, 'in_progress', CLOSE_CLAIM_NOTE)
         return request
+
+    def release_close(self, args):
+        """Return a claim to `pending` when the claiming CLI refused before acting (#377).
+
+        The next `close --archive` for the route then delivers the same handoff again.
+        """
+        message = self.get(args['id'])
+        if 'close_request' not in message or message['route']['session'] != args['operator_session']:
+            raise ValueError('This Codex chat is not the enrolled close operator for the request')
+        reason = args.get('reason')
+        if not isinstance(reason, str) or not reason.isprintable() or not 0 < len(reason) <= 300:
+            raise ValueError('A close-operator release needs a short printable reason')
+        if message['state'] != 'in_progress' or message.get('note') != CLOSE_CLAIM_NOTE:
+            raise ValueError('Codex close request is not an open operator claim')
+        self.status(message, 'pending', f'Close operator released the handoff without acting: {reason}')
+        return {'released': True, 'id': message['id']}
 
     def closing_route(self, args):
         key = (identifier(args['project']), identifier(args['name']))
@@ -2231,6 +2255,7 @@ class NativeCloseSubtreeProtected(ValueError):
     pass
 
 
+CLOSE_CLAIM_NOTE = 'Enrolled Codex operator accepted the native archive handoff'
 HANDOFF_ARCHIVE_STEP = 'Archive the thread in Codex Desktop or have an enrolled operator claim the handoff'
 
 
