@@ -801,6 +801,9 @@ class CloseCodexTests(unittest.TestCase):
                     self.assertEqual((code, result.get('closed'), result.get('route_removed')),
                                      (1, False, False), result)
                     self.assertEqual(result['results'][0]['refusals'][0]['reason'], 'running_process_cwd')
+                    if not archived:
+                        self.assertEqual(result['note'], 'A running process uses this Codex thread’s folder, '
+                                         'so it was not archived. Closing route kept.')
                     route, = self.server.call('routes', project='p')
                     self.assertEqual(route['session'], self.sid)
                     self.assertNotIn('closing', route)

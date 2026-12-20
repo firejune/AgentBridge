@@ -1528,7 +1528,10 @@ class SelfArchiveSelectionTests(unittest.TestCase):
                 code, result = run(['--socket', server.path, 'close', 'target', '--project', 'p',
                                     '--state-dir', server.state_dir, '--archive', '--no-retro', 'fixture'])
             self.assertEqual((code, result['status'], result['route_removed']), (1, 'not_archived', False))
-            self.assertEqual(result['reason'], f'{conflict} No Desktop queue entry was submitted.')
+            # The busy folder is the reason; the owner detail says why its helpers were not exempt (#373).
+            self.assertEqual(result['reason'], 'A running process uses this Codex thread’s folder, so it was '
+                             f'not archived. Desktop helpers there could not be exempted: {conflict} '
+                             'No Desktop queue entry was submitted.')
             self.assertEqual(result['results'], refused['results'])
             self.assertEqual(len(server.call('routes', project='p')), 1)
 
