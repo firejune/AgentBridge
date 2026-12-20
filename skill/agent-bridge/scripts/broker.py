@@ -2226,6 +2226,8 @@ class State:
             raise ValueError('A close-operator release needs a short printable reason')
         if message['state'] != 'in_progress' or message.get('note') != CLOSE_CLAIM_NOTE:
             raise ValueError('Codex close request is not an open operator claim')
+        # The queue acceptance belongs to the delivery being released; the resend records its own.
+        message.pop('codex_queue_accepted', None)
         self.status(message, 'pending', f'Close operator released the handoff without acting: {reason}')
         return {'released': True, 'id': message['id']}
 

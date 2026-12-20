@@ -574,11 +574,23 @@ class CloseHandoffQueueTests(unittest.TestCase):
         with patch.dict(os.environ, {'CODEX_THREAD_ID': self.operator}), \
                 patch.object(codex_archive.wt, 'open_files', return_value=[holder]) as scan:
             self.assertEqual(self.cli('close-operator', mid), (1, {
-                'error': 'A running process uses the Codex native close workspace. Closing route kept.'}))
+                'error': 'A running process uses the Codex native close workspace. Closing route kept.'
+                         ' The claim was released; the next close --archive for this route sends the handoff again.'}))
         scan.assert_called_once()
         route, = self.server.call('routes', project='work')
         self.assertEqual(route['closing'], receipt['close_id'])
-        self.assertEqual(self.server.call('show', id=mid)['state'], 'in_progress')
+        # Nothing was archived, so the claim is released instead of stranded in_progress (#377).
+        shown = self.server.call('show', id=mid)
+        self.assertEqual(shown['state'], 'pending')
+        self.assertNotIn('codex_queue_accepted', shown)
+        with patch.object(codex_queue, 'enqueue', return_value=str(uuid.uuid4())) as enqueue:
+            _, again = self.handoff()
+        self.assertEqual((again['operator_message_id'], again['operator_delivery']), (mid, 'submitted'))
+        enqueue.assert_called_once()
+        with patch.dict(os.environ, {'CODEX_THREAD_ID': self.operator}), \
+                patch.object(codex_archive.wt, 'open_files', return_value=[]):
+            code, target = self.cli('close-operator', mid)
+        self.assertEqual((code, target['close_id']), (0, receipt['close_id']))
 
     def test_guarded_claim_requires_updated_operator_cli(self):
         with patch.object(codex_queue, 'enqueue', return_value=str(uuid.uuid4())):
@@ -600,7 +612,8 @@ class CloseHandoffQueueTests(unittest.TestCase):
         with patch.dict(os.environ, {'CODEX_THREAD_ID': self.operator}), \
                 patch.object(codex_archive.wt, 'open_files', side_effect=OSError('private diagnostics')):
             self.assertEqual(self.cli('close-operator', receipt['operator_message_id']), (1, {
-                'error': 'Codex native close could not verify process working directories. Closing route kept.'}))
+                'error': 'Codex native close could not verify process working directories. Closing route kept.'
+                         ' The claim was released; the next close --archive for this route sends the handoff again.'}))
 
 
 class DefaultDesktopFixture(unittest.TestCase):
