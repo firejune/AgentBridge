@@ -46,8 +46,8 @@ class HookMailTests(unittest.TestCase):
             self.call('finish', id=mid, state='submitted', codex_queue_accepted=True)
         return mid
 
-    def hook(self, session=THREAD, *, output=None):
-        source = io.BytesIO(json.dumps({'hook_event_name': 'PreToolUse', 'session_id': session}).encode())
+    def hook(self, session=THREAD, *, output=None, **fields):
+        source = io.BytesIO(json.dumps({'hook_event_name': 'PreToolUse', 'session_id': session, **fields}).encode())
         if output is None:
             output = io.StringIO()
         codex_stop_hook.run(self.server.path, source, output)
@@ -68,6 +68,25 @@ class HookMailTests(unittest.TestCase):
 
     def duplicate(self, mid):
         return 0, {'id': mid, 'already_retrieved': True, 'marked_received': False}
+
+    def test_subagent_sharing_session_leaves_offer_for_parent(self):
+        mid = self.message('Mail for the parent thread')
+        with patch.object(broker, 'request', wraps=broker.request) as calls:
+            self.assertIsNone(self.hook(agent_id=OTHER, agent_type='default'))
+            self.assertEqual([call.args[1]['op'] for call in calls.call_args_list], ['codex-stop-claim'])
+        shown = self.call('show', id=mid)
+        self.assertNotIn('codex_hook_offer_recorded', shown)
+        self.assertEqual(shown['codex_queue_read'], 'ready')
+        self.assertIn(mid, self.hook())
+        self.assertIs(self.call('show', id=mid)['codex_hook_offer_recorded'], True)
+
+    def test_subagent_sharing_session_still_honors_cooperative_stop(self):
+        mid = self.message('Mail queued during a cooperative stop')
+        self.call('codex-stop', project='demo', name='target', reason='Take a break')
+        reason = self.hook(agent_id=OTHER, agent_type='default')
+        self.assertIn('Take a break', reason)
+        self.assertNotIn(mid, reason)
+        self.assertIn(mid, self.hook())
 
     def test_ordered_messages_share_one_denial_and_each_remains_readable_from_the_queue(self):
         first = self.message('Peer correction one')

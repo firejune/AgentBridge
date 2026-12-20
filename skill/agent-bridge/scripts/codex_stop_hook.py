@@ -21,8 +21,13 @@ def claim(socket, session, deadline):
         if str(error) != 'Unknown operation':
             raise
         # An older broker still serves stop. Its old mail operations can consume the queue read.
-        result = broker.request(socket, {**request, 'op': 'codex-stop-claim'}, deadline=deadline)
-        return {**result, 'kind': 'stop'} if isinstance(result, dict) else None
+        return claim_stop(socket, session, deadline)
+
+
+def claim_stop(socket, session, deadline):
+    result = broker.request(socket, {'op': 'codex-stop-claim', 'session': session, 'deadline': deadline},
+                            deadline=deadline)
+    return {**result, 'kind': 'stop'} if isinstance(result, dict) else None
 
 
 def denial(reason):
@@ -60,7 +65,12 @@ def run(socket, source, output):
         session = event.get('session_id')
         if not codex_hook_mail.exact_uuid(session):
             return
-        result = claim(socket, session, deadline)
+        # Spawned Codex agents can inherit the route's session_id. Preserve
+        # cooperative stop at that boundary without claiming the route's mail.
+        if 'agent_id' in event or 'agent_type' in event:
+            result = claim_stop(socket, session, deadline)
+        else:
+            result = claim(socket, session, deadline)
         if not isinstance(result, dict) or not codex_hook_mail.exact_uuid(result.get('id')):
             return
         if result.get('kind') == 'stop':

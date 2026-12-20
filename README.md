@@ -351,7 +351,8 @@ Bare `bridge.py stop` still shuts down the broker.
 
 The same `PreToolUse` hook can offer new Desktop-queue correspondence to a
 running Codex thread by denying a covered tool call with a bounded peer envelope
-and body in the reason. The broker records the offer once. A pending cooperative
+and body in the reason. The hook leaves mail queued on calls marked as subagent
+calls by Codex. The broker records the offer once. A pending cooperative
 stop takes priority. End the turn if the hook asks you to stop. In Code Mode,
 a nested tool denial can be hidden from the model. If the whole denial was
 hidden or lost, use the ordinary Desktop queue read, `receive-codex MESSAGE_ID`.
