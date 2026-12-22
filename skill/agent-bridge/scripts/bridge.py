@@ -10,6 +10,7 @@ from pathlib import Path
 import shlex
 import signal
 import subprocess
+import threading
 import time
 import sys
 import os
@@ -1736,6 +1737,8 @@ def show_command(args):
 
 
 CODEX_HEALTH_SECONDS = 2
+# The operator dry run makes the full read-only queue checks, which have no limit of their own (#380).
+CLOSE_OPERATOR_HEALTH_SECONDS = 10
 
 
 def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
@@ -1743,9 +1746,11 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
 
     Read-only: connects to the legacy IPC socket and closes it without sending, then checks the
     Desktop queue store and its single owner. No codesign. The reason is a fixed string; paths,
-    pids and ids never appear. Never raises.
+    pids and ids never appear. Never raises. An owner check that has not finished within `budget`
+    reports path `checking`: a slow read is no refusal, and deliveries make their own checks (#380).
     """
-    deadline = time.monotonic() + budget
+    started = time.monotonic()
+    deadline = started + budget
     try:
         client = codex_live.Client(timeout=budget / 4)
         try:
@@ -1771,13 +1776,15 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
         def read(argv):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise codex_queue.OwnerProbeTimeout('budget exhausted before start', 0, 0)
+                raise subprocess.TimeoutExpired(argv, 0)
             return codex_queue.checked_output(argv, timeout=remaining)
 
         try:
             owner = codex_queue.desktop_queue_owner(queue, read)
-        except codex_queue.OwnerProbeTimeout as error:
-            return {'path': 'unavailable', 'reason': str(error)}
+        except codex_queue.OwnerProbeStillRunning as error:
+            elapsed = time.monotonic() - started
+            return {'path': 'checking',
+                    'reason': f'queue owner check still running ({error.stage}, {elapsed:.1f} s)'}
         except (OSError, subprocess.SubprocessError, ValueError):
             owner = None
         if owner is None:  # Also a second app-server (another tool's `codex app-server`) holding the store.
@@ -1787,11 +1794,12 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
         return {'path': 'unavailable', 'reason': 'health check failed'}
 
 
-def close_operator_health(args, budget=CODEX_HEALTH_SECONDS):
+def close_operator_health(args, budget=CODEX_HEALTH_SECONDS, wait=CLOSE_OPERATOR_HEALTH_SECONDS):
     """Whether an enrolled Codex close operator could take a handoff now (#196). Never raises.
 
     `none` when nobody is enrolled. A dry-run delivery checks the operator chat exists, is not
-    archived and has a delivery path; the reason is a fixed string, never an id or path.
+    archived and has a delivery path; the reason is a fixed string, never an id or path. A dry run
+    still running after `wait` seconds reports state `checking` and is left to finish (#380).
     """
     try:
         status = broker.request(args.socket, {'op': 'close-operator-status', 'explicit': True})
@@ -1803,16 +1811,30 @@ def close_operator_health(args, budget=CODEX_HEALTH_SECONDS):
     operator = status.get('operator') if isinstance(status, dict) else None
     if operator is None:
         return {'state': 'none', 'reason': None}
-    try:
-        codex_live.deliver(operator['route'], str(uuid.uuid4()), '', budget, dry_run=True,
-                           allow_queue=Path(args.socket).expanduser() == broker.DEFAULT_SOCKET, close_handoff=True)
-    except codex_live.ThreadArchived:
-        return {'state': 'unavailable', 'reason': 'operator chat is archived'}
-    except codex_live.EndpointUnavailable:
-        return {'state': 'unavailable', 'reason': 'no Codex delivery path'}
-    except Exception:
-        return {'state': 'unavailable', 'reason': 'operator chat cannot be reached'}
-    return {'state': 'ok', 'reason': None}
+    outcome = {}
+
+    def dry_run():
+        try:
+            codex_live.deliver(operator['route'], str(uuid.uuid4()), '', budget, dry_run=True,
+                               allow_queue=Path(args.socket).expanduser() == broker.DEFAULT_SOCKET,
+                               close_handoff=True)
+        except codex_live.ThreadArchived:
+            outcome['result'] = {'state': 'unavailable', 'reason': 'operator chat is archived'}
+        except codex_live.EndpointUnavailable:
+            outcome['result'] = {'state': 'unavailable', 'reason': 'no Codex delivery path'}
+        except Exception:
+            outcome['result'] = {'state': 'unavailable', 'reason': 'operator chat cannot be reached'}
+        else:
+            outcome['result'] = {'state': 'ok', 'reason': None}
+
+    started = time.monotonic()
+    worker = threading.Thread(target=dry_run, daemon=True, name='close-operator-health')
+    worker.start()
+    worker.join(wait)
+    if worker.is_alive():
+        return {'state': 'checking',
+                'reason': f'operator check still running ({time.monotonic() - started:.1f} s)'}
+    return outcome.get('result', {'state': 'unavailable', 'reason': 'health check failed'})
 
 
 def ping_command(args):

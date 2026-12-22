@@ -70,19 +70,17 @@ class QueueSignatureUnavailable(QueueUnavailable):
 
     def __init__(self, cause, context=None):
         self.explanation = f'{cause} ({context}).' if context else f'{cause}.'
-        if cause == 'timeout':
-            self.explanation += ' Safe to retry because no queue entry was submitted.'
         super().__init__(self.SUMMARY, detail=f'{self.SUMMARY} {self.explanation}')
 
 
-class OwnerProbeTimeout(subprocess.SubprocessError):
-    def __init__(self, stage, budget, elapsed, detail=None):
+class OwnerProbeStillRunning(subprocess.SubprocessError):
+    """A caller-bounded owner probe (only `ping`) had not finished; this is no refusal (#380)."""
+
+    def __init__(self, stage):
         if stage == 'lsof':
             stage += ' (whole-host scan: lsof -t -- FILE)'
-        super().__init__(
-            f'queue owner check timed out: {stage} (budget {budget:.2f} s, elapsed {elapsed:.2f} s)'
-            + (f' ({detail})' if detail else '')
-        )
+        self.stage = stage
+        super().__init__(f'queue owner check still running: {stage}')
 
 
 class QueueWorkspaceMismatch(QueueUnavailable):
@@ -90,56 +88,55 @@ class QueueWorkspaceMismatch(QueueUnavailable):
         super().__init__('Codex Desktop queue saved workspace differs from the route cwd.')
 
 
-# Read-only probes (ps, lsof, codesign). Two seconds was not enough on a loaded machine (#239).
-PROBE_TIMEOUT = 10
-MAX_PROBE_TIMEOUT = 30
+# Read-only probes (ps, lsof, codesign, `codex queue --help`) run to completion. Their results
+# decide; their duration never refuses (#380). A probe still running reports progress instead.
 HOLDER_RECHECK_SECONDS = 10
 HOLDER_RECHECK_INTERVAL = 0.2
-# Signature, lsof, two owner ps reads and up to two diagnostic ps reads. With ChatGPT Dot also
-# holding the store: two role ps reads, two owner ps reads and two writer lock lsof reads (#366).
-QUEUE_CHECK_TIMEOUT = 8 * MAX_PROBE_TIMEOUT + HOLDER_RECHECK_SECONDS + codex_preview.CONFIG_TIMEOUT + 5
 
 
-def checked_output(args, timeout=PROBE_TIMEOUT):
-    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout).stdout
+def probe_stage(args):
+    """A path-free name for a probe command, for progress lines."""
+    name = os.path.basename(str(args[0])) if args else 'probe'
+    if name == 'codex':
+        name = ' '.join(['codex', *(str(arg) for arg in args[1:3])])
+    return name
 
 
-def probe_budget():
-    """Return the per-probe limit and the one-minute load sampled for it."""
-    try:
-        load = os.getloadavg()[0]
-    except (AttributeError, OSError):
-        return PROBE_TIMEOUT, None
-    ratio = load / (os.cpu_count() or 1)
-    return min(MAX_PROBE_TIMEOUT, PROBE_TIMEOUT * max(1, ratio)), load
+def checked_output(args, timeout=None):
+    """Run one read-only probe and return its stdout.
 
-
-class ProbeTimeout(subprocess.TimeoutExpired):
-    def __init__(self, args, timeout, load):
-        super().__init__(args, timeout)
-        load_text = 'unavailable' if load is None else f'{load:.2f}'
-        self.detail = f'limit {timeout:.2f} s, load {load_text}'
-
-
-def probe_output(args, timeout=None):
-    limit, load = probe_budget()
+    With no `timeout`, the probe runs to completion and a progress line goes to stderr every
+    `codex_preview.PROGRESS_SECONDS` while it is still running. Only `ping` passes a `timeout`.
+    """
     if timeout is not None:
-        limit = min(limit, timeout)
-    if limit > 0:
-        try:
-            return checked_output(args, timeout=limit)
-        except subprocess.TimeoutExpired:
-            pass
-    raise ProbeTimeout(args, limit, load) from None
+        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout).stdout
+    started = time.monotonic()
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=codex_preview.PROGRESS_SECONDS)
+                break
+            except subprocess.TimeoutExpired:
+                codex_preview.progress(probe_stage(args), time.monotonic() - started)
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, args, stdout, stderr)
+    return stdout
+
+
+def probe_output(args):
+    return checked_output(args, timeout=None)
 
 
 def read_owner_probe(read, stage, argv):
-    started = time.monotonic()
     try:
         return read(argv)
-    except subprocess.TimeoutExpired as error:
-        raise OwnerProbeTimeout(stage, error.timeout, time.monotonic() - started,
-                                getattr(error, 'detail', None)) from None
+    except subprocess.TimeoutExpired:
+        raise OwnerProbeStillRunning(stage) from None
 
 
 def desktop_helper(path):
@@ -259,14 +256,9 @@ def _queue_holder_pids(queue, read, recheck_read, settled=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        try:
-            observed = recheck_read(argv, timeout=remaining)
-        except subprocess.TimeoutExpired:
-            # Use the last observed conflict for the refusal diagnostics.
-            break
-        if time.monotonic() >= deadline:
-            break
-        pids = set(observed.split())
+        # The window waits for another holder to exit. Each read in it runs to completion and its
+        # result is used even when it returns after the window (#380).
+        pids = set(recheck_read(argv).split())
     return pids
 
 
@@ -392,10 +384,8 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
 
     try:
         pids = _queue_holder_pids(queue, read, recheck_read, settled)
-    except OwnerProbeTimeout as error:
-        if not explain:
-            raise
-        raise QueueOwnerUnavailable(f'The queue holder list could not be read. {error}') from None
+    except OwnerProbeStillRunning:
+        raise
     except subprocess.CalledProcessError as error:
         # lsof returns 1 with empty output when no process holds an existing file.
         if not explain:
@@ -411,15 +401,12 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
         if explain:
             raise QueueOwnerUnavailable('The queue holder list could not be verified.')
         return None
-    timeout_detail = ''
     if len(pids) == 1:
         pid = next(iter(pids))
         try:
             owner = desktop_process_owner(pid, read)
-        except OwnerProbeTimeout as error:
-            if not explain:
-                raise
-            timeout_detail = f'{error}. '
+        except OwnerProbeStillRunning:
+            raise
         except (OSError, subprocess.SubprocessError, ValueError):
             if not explain:
                 raise
@@ -440,10 +427,8 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
                 if reason is None:
                     return owner
                 lock_detail = reason + ' '
-        except OwnerProbeTimeout as error:
-            if not explain:
-                raise
-            timeout_detail = f'{error}. '
+        except OwnerProbeStillRunning:
+            raise
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):
             if not explain:
                 return None
@@ -451,7 +436,7 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
     if explain:
         detail = queue_holder_detail(sorted(pids, key=int), read, message_id=message_id,
                                      include_command=include_command, roles=roles.get(frozenset(pids)))
-        raise QueueOwnerUnavailable(timeout_detail + lock_detail + detail)
+        raise QueueOwnerUnavailable(lock_detail + detail)
     return None
 
 
@@ -492,8 +477,8 @@ def owner_refusal(thread=None):
     return None
 
 
-def verify_signature(bundle=CLI_BUNDLE, requirement=SIGNATURE, timeout=None):
-    probe_output(['/usr/bin/codesign', '--verify', '--strict', '-R=' + requirement, str(bundle)], timeout=timeout)
+def verify_signature(bundle=CLI_BUNDLE, requirement=SIGNATURE):
+    probe_output(['/usr/bin/codesign', '--verify', '--strict', '-R=' + requirement, str(bundle)])
 
 
 PROBE_ERRORS = (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError, TypeError)
@@ -510,14 +495,9 @@ def queue_check(summary):
         raise QueueUnavailable(summary) from None
 
 
-def check_cli_signature(timeout=None):
+def check_cli_signature():
     try:
-        if timeout is None:
-            verify_signature()
-        else:
-            verify_signature(timeout=timeout)
-    except subprocess.TimeoutExpired as error:
-        raise QueueSignatureUnavailable('timeout', getattr(error, 'detail', f'limit {error.timeout:g} s')) from None
+        verify_signature()
     except subprocess.CalledProcessError as error:
         raise QueueSignatureUnavailable('requirement_not_met', f'exit code {error.returncode:d}') from None
     except OSError:
@@ -528,32 +508,17 @@ def check_cli_signature(timeout=None):
         raise QueueSignatureUnavailable('probe_error') from None
 
 
-def check_route(route, *, message_id='MESSAGE_ID', deadline=None):
-    def remaining(limit=None):
-        if deadline is None:
-            return limit
-        left = max(0, deadline - time.monotonic())
-        return left if limit is None else min(left, limit)
-
-    def read(argv, timeout=None):
-        return probe_output(argv, timeout=remaining(timeout))
-
+def check_route(route, *, message_id='MESSAGE_ID'):
+    """Refuse on what the read-only checks find, never on how long they take (#380)."""
     if route.get('executable') not in (None, 'codex', str(CLI)):
         raise QueueUnavailable('Codex Desktop queue requires the default route executable.')
     with queue_check('Codex Desktop queue requires the default Desktop configuration.'):
         state, queue = default_stores()
-    check_cli_signature(remaining())
+    check_cli_signature()
     # Cross-check where the signed CLI itself would locate the store, including
     # configuration and requirements. Verify the saved target in that same store.
-    config_failure = 'Codex Desktop queue could not verify the native state store configuration.'
-    with queue_check(config_failure):
-        try:
-            config_timeout = remaining(codex_preview.CONFIG_TIMEOUT)
-            if config_timeout <= 0:
-                raise codex_preview.SavedConfigTimeout(0, config_timeout)
-            configured_state = codex_preview.state_path(str(CLI), config_timeout)
-        except codex_preview.SavedConfigTimeout as error:
-            raise QueueUnavailable(config_failure, detail=f'{config_failure} {error}') from None
+    with queue_check('Codex Desktop queue could not verify the native state store configuration.'):
+        configured_state = codex_preview.state_path(str(CLI))
     if configured_state != state:
         raise QueueUnavailable('Codex Desktop queue requires the default native state store.')
     _, archived = check_saved_route(route, state)
@@ -561,11 +526,9 @@ def check_route(route, *, message_id='MESSAGE_ID', deadline=None):
         raise ThreadArchived()
     with queue_check('Codex Desktop queue store is unavailable or is not owned and protected.'):
         codex_preview.require_owned_store(queue)
-    if desktop_queue_owner(queue, read, explain=True, message_id=message_id, recheck_read=read,
+    if desktop_queue_owner(queue, probe_output, explain=True, message_id=message_id, recheck_read=probe_output,
                            thread=route.get('session')) is None:
         raise QueueOwnerUnavailable('The queue holder could not be verified.')
-    if remaining() == 0:
-        raise QueueUnavailable('Codex Desktop queue checks exceeded their deadline.')
 
 
 def check_saved_route(route, state):
@@ -582,11 +545,9 @@ def check_saved_route(route, state):
     return saved, archived
 
 
-def check_available(route, *, message_id='MESSAGE_ID', deadline=None):
-    if deadline is None:
-        deadline = time.monotonic() + QUEUE_CHECK_TIMEOUT
+def check_available(route, *, message_id='MESSAGE_ID'):
     with queue_check(UNAVAILABLE):
-        check_route(route, message_id=message_id, deadline=deadline)
+        check_route(route, message_id=message_id)
 
 
 def enqueue_self_archive(route, timeout):

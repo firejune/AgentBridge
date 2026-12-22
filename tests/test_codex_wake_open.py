@@ -227,7 +227,7 @@ class DesktopWakeRolloutTests(unittest.TestCase):
         self.opener = opener.start()
         self.addCleanup(opener.stop)
 
-    def owner(self, queue, remaining, *, thread=None, unloaded_ok=False):
+    def owner(self, queue, *, thread=None, unloaded_ok=False):
         self.owner_checks.append((thread, unloaded_ok))
         return self.desktop.owner
 
@@ -328,17 +328,17 @@ class DesktopWakeRolloutTests(unittest.TestCase):
         self.opener.assert_not_called()
 
 
-class LoadedMachineBudgetTests(unittest.TestCase):
-    """Probes spend the remaining wake budget, not a fixed cap a loaded machine overruns."""
+class LoadedMachineTests(unittest.TestCase):
+    """Read-only owner probes run to completion on a loaded machine; their result decides (#380)."""
 
-    def test_owner_probe_after_creation_gets_the_remaining_budget(self):
-        remaining = codex_wake_open.budget(30)
+    def test_owner_probe_has_no_limit(self):
         seen = []
 
         def owner(queue, read, *, explain, recheck_read, include_command, thread, unloaded_ok):
             self.assertTrue(explain)
             self.assertTrue(include_command)
             read(['probe'])
+            recheck_read(['probe'])
             return ('pid', 'user', 'path')
 
         def checked(argv, timeout):
@@ -348,20 +348,17 @@ class LoadedMachineBudgetTests(unittest.TestCase):
         with patch.object(codex_wake_open.codex_preview, 'require_owned_store'), \
                 patch.object(codex_wake_open.codex_queue, 'desktop_queue_owner', side_effect=owner), \
                 patch.object(codex_wake_open.codex_queue, 'checked_output', side_effect=checked):
-            codex_wake_open._owner(Path('/queue'), remaining)
-        self.assertGreater(seen[0], 5)
+            self.assertEqual(codex_wake_open._owner(Path('/queue')), ('pid', 'user', 'path'))
+        self.assertEqual(seen, [None, None])
 
-    def test_owner_probe_timeout_names_its_check(self):
+    def test_owner_probe_result_still_refuses(self):
         import subprocess
 
         with patch.object(codex_wake_open.codex_preview, 'require_owned_store'), \
                 patch.object(codex_wake_open.codex_queue, 'checked_output',
-                             side_effect=subprocess.TimeoutExpired('probe', 1)):
-            with self.assertRaisesRegex(codex_wake_open.WakeError, 'queue owner check timed out: lsof'):
-                codex_wake_open._owner(Path('/queue'), codex_wake_open.budget(30))
-
-    def test_post_creation_wake_budget_covers_two_loaded_codesigns(self):
-        self.assertGreaterEqual(codex_wake_open.QUEUED_WAKE_TIMEOUT, 30)
+                             side_effect=subprocess.CalledProcessError(2, 'probe')):
+            with self.assertRaisesRegex(codex_wake_open.WakeError, 'queue holder list could not be read'):
+                codex_wake_open._owner(Path('/queue'))
 
 
 if __name__ == '__main__':

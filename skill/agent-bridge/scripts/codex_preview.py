@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import stat
+import sys
 from subprocess import TimeoutExpired
 import tempfile
 import time
@@ -17,35 +18,55 @@ import uuid
 import codex_rollout
 import sessions
 
-# The saved-config read starts a CLI app-server. Two seconds was not enough on a loaded
-# machine (#255); this matches the read-only probe budget from #239.
-CONFIG_TIMEOUT = 10
+# Read-only probes run to completion (#380). While one is still running, a progress line goes to
+# stderr every PROGRESS_SECONDS; its duration never refuses.
+PROGRESS_SECONDS = 15
 LOCK_TIMEOUT = .1
 STATE_FILE = 'state_5.sqlite'
 
 
+def progress(stage, elapsed):
+    """Report a read-only probe that is still running. Never raises."""
+    try:
+        print(f'agent-bridge: {stage} still running ({elapsed:.0f} s); waiting for its result',
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 class SavedConfigTimeout(ValueError):
-    def __init__(self, elapsed, budget=CONFIG_TIMEOUT):
+    def __init__(self, elapsed, budget):
         super().__init__(f'saved-config app-server read timed out (budget {budget:.2f} s, elapsed {elapsed:.2f} s)')
 
 
-def state_path(executable=None, timeout=CONFIG_TIMEOUT):
-    """Use the same installed CLI/config/environment as saved session discovery."""
+def state_path(executable=None, timeout=None):
+    """Use the same installed CLI/config/environment as saved session discovery.
+
+    With no `timeout` (the default), the read runs to completion and reports progress (#380).
+    A caller with its own whole-command budget may still pass one.
+    """
     started = time.monotonic()
-    deadline = started + timeout
-    try:
-        with sessions.CodexClient(executable=executable or 'codex', mode='saved',
-                                  timeout=timeout, experimental=True) as client:
-            def read(method, params):
-                client.timeout = max(.001, deadline - time.monotonic())
-                now = time.monotonic()
-                if now >= deadline:
-                    raise SavedConfigTimeout(now - started, timeout)
-                return client.call(method, params)
-            config = read('config/read', {'includeLayers': False}).get('config')
-            requirements = read('configRequirements/read', {}).get('requirements')
-    except (sessions.CodexRpcTimeout, TimeoutExpired):
-        raise SavedConfigTimeout(time.monotonic() - started, timeout) from None
+    if timeout is None:
+        with sessions.CodexClient(executable=executable or 'codex', mode='saved', timeout=None,
+                                  experimental=True, wait_interval=PROGRESS_SECONDS,
+                                  on_wait=lambda: progress('saved-config read', time.monotonic() - started)) as client:
+            config = client.call('config/read', {'includeLayers': False}).get('config')
+            requirements = client.call('configRequirements/read', {}).get('requirements')
+    else:
+        deadline = started + timeout
+        try:
+            with sessions.CodexClient(executable=executable or 'codex', mode='saved',
+                                      timeout=timeout, experimental=True) as client:
+                def read(method, params):
+                    client.timeout = max(.001, deadline - time.monotonic())
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise SavedConfigTimeout(now - started, timeout)
+                    return client.call(method, params)
+                config = read('config/read', {'includeLayers': False}).get('config')
+                requirements = read('configRequirements/read', {}).get('requirements')
+        except (sessions.CodexRpcTimeout, TimeoutExpired):
+            raise SavedConfigTimeout(time.monotonic() - started, timeout) from None
     if not isinstance(config, dict) or (requirements is not None and not isinstance(requirements, dict)):
         raise ValueError('unsupported configuration response')
     required = (requirements or {}).get('sqliteHome')

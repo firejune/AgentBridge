@@ -299,7 +299,7 @@ class QueueOwnerTests(unittest.TestCase):
         with (patch.object(codex_preview, 'require_owned_store'),
               patch.object(codex_queue, 'HOLDER_RECHECK_SECONDS', 0),
               patch.object(codex_queue, 'probe_output', lambda argv, timeout=None: base(argv))):
-            return codex_wake_open._owner('queue', lambda: 30, **kwargs)
+            return codex_wake_open._owner('queue', **kwargs)
 
     def test_new_thread_wake_preflight_accepts_chatgpt_dot_before_the_thread_exists(self):
         # A new thread has no writer lock until the wake link loads it, after the enqueue (#371).
@@ -376,17 +376,27 @@ class QueueOwnerTests(unittest.TestCase):
         with self.assertRaisesRegex(codex_queue.QueueOwnerUnavailable, 'No process holds the queue store'):
             codex_queue.desktop_queue_owner('queue', processes(''), explain=True)
 
-    def test_rescan_times_out_with_the_last_observed_conflict(self):
-        def time_out(argv, timeout):
-            self.assertEqual(argv, ['/usr/sbin/lsof', '-t', '--', 'queue'])
-            self.assertGreater(timeout, 0)
-            self.assertLessEqual(timeout, codex_queue.HOLDER_RECHECK_SECONDS)
-            raise subprocess.TimeoutExpired(argv, timeout)
+    def test_a_rescan_slower_than_the_window_is_not_cut_off_and_its_result_decides(self):
+        # #380: the recheck window waits for a holder to exit; one slow read in it is no refusal.
+        now = 0
+
+        def slow(holders):
+            def read(argv):
+                nonlocal now
+                self.assertEqual(argv, ['/usr/sbin/lsof', '-t', '--', 'queue'])
+                now += 3 * codex_queue.HOLDER_RECHECK_SECONDS
+                return holders
+            return read
 
         with (patch.object(codex_queue.time, 'sleep'),
-              self.assertRaisesRegex(codex_queue.QueueOwnerUnavailable, r'Queue holders: pid 4242 .*pid 4243 ')):
-            codex_queue.desktop_queue_owner('queue', processes('4242\n4243\n'), explain=True,
-                                           recheck_read=time_out)
+              patch.object(codex_queue.time, 'monotonic', lambda: now)):
+            self.assertEqual(codex_queue.desktop_queue_owner('queue', processes('4242\n4243\n'), explain=True,
+                                                            recheck_read=slow('4242\n')),
+                             ('4242', '77', HELPER))
+            # A conflict the slow read still observes refuses on that result.
+            with self.assertRaisesRegex(codex_queue.QueueOwnerUnavailable, r'Queue holders: pid 4242 .*pid 4243 '):
+                codex_queue.desktop_queue_owner('queue', processes('4242\n4243\n'), explain=True,
+                                               recheck_read=slow('4242\n4243\n'))
 
 
 class QueueNoticeTests(unittest.TestCase):
@@ -632,9 +642,6 @@ class DefaultDesktopFixture(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in OVERRIDES:
             os.environ.pop(name, None)
-        load = patch.object(codex_queue.os, 'getloadavg', return_value=(0, 0, 0))
-        load.start()
-        self.addCleanup(load.stop)
 
         def checked(argv, timeout=2):
             self.assertEqual(argv[:3], ['/usr/bin/codesign', '--verify', '--strict'])
@@ -653,48 +660,47 @@ class DefaultDesktopFixture(unittest.TestCase):
 
 
 class QueueRouteTests(DefaultDesktopFixture):
-    def test_read_only_probe_budget_at_low_high_and_extreme_load(self):
-        for load, expected in ((4, 10), (8, 10), (16, 20), (24, 30), (96, 30)):
-            with (self.subTest(load=load),
-                  patch.object(codex_queue.os, 'getloadavg', return_value=(load, 0, 0)),
-                  patch.object(codex_queue.os, 'cpu_count', return_value=8)):
-                self.assertEqual(codex_queue.probe_budget(), (expected, load))
+    def test_a_slow_probe_runs_to_completion_and_reports_progress(self):
+        # #380: no per-probe limit. A probe still running prints one stage line per interval.
+        stderr = io.StringIO()
+        script = 'import time; time.sleep(0.35); print("done")'
+        with (patch.object(codex_queue, 'checked_output', self.real_checked_output),
+              patch.object(codex_preview, 'PROGRESS_SECONDS', 0.1),
+              patch.object(codex_preview.sys, 'stderr', stderr)):
+            self.assertEqual(codex_queue.checked_output([sys.executable, '-c', script]), 'done\n')
+            with self.assertRaises(subprocess.CalledProcessError) as failed:
+                codex_queue.probe_output([sys.executable, '-c', 'import sys; sys.exit(3)'])
+        self.assertEqual(failed.exception.returncode, 3)
+        lines = stderr.getvalue().splitlines()
+        self.assertGreaterEqual(len(lines), 2)
+        name = Path(sys.executable).name
+        for line in lines:
+            self.assertRegex(line, rf'^agent-bridge: {name} still running \(\d+ s\); waiting for its result$')
+        self.assertEqual(codex_queue.probe_stage([str(codex_queue.CLI), 'queue', '--help', 'x']),
+                         'codex queue --help')
 
-    def test_signature_timeout_reports_the_applied_limit_and_load(self):
-        with (patch.object(codex_queue.os, 'getloadavg', return_value=(16, 0, 0)),
-              patch.object(codex_queue.os, 'cpu_count', return_value=8),
-              patch.object(codex_queue, 'checked_output',
-                           side_effect=subprocess.TimeoutExpired(['private details'], 17)) as read,
-              self.assertRaisesRegex(codex_queue.QueueSignatureUnavailable, r'limit 17.00 s, load 16.00')):
-            codex_queue.check_cli_signature(timeout=17)
-        self.assertEqual(read.call_args.kwargs['timeout'], 17)
-        read.assert_called_once()
-
-    def test_shared_queue_deadline_caps_the_owner_probe_after_signature_check(self):
+    def test_slow_read_only_checks_still_accept_a_verified_owner(self):
+        # Every probe takes longer than any former limit; none is given a limit, and the result decides.
         now = 100
         timeouts = []
 
-        def slow_read(argv, timeout):
+        def slow_read(argv, timeout=None):
             nonlocal now
             timeouts.append(timeout)
+            now += 300
             if argv[0] == '/usr/bin/codesign':
-                now += 25
                 return ''
-            self.assertEqual(argv[0], '/usr/sbin/lsof')
-            raise subprocess.TimeoutExpired(argv, timeout)
+            return processes()(argv)
 
         with (patch.object(codex_queue.time, 'monotonic', lambda: now),
-              patch.object(codex_queue, 'probe_budget', return_value=(30, 96)),
               patch.object(codex_queue, 'checked_output', slow_read),
-              patch.object(codex_queue, 'desktop_queue_owner', self.real_owner),
-              self.assertRaisesRegex(codex_queue.QueueOwnerUnavailable, 'limit 5.00 s, load 96.00')):
-            codex_queue.check_available(self.route, deadline=130)
-        self.assertEqual(timeouts, [30, 5])
+              patch.object(codex_queue, 'desktop_queue_owner', self.real_owner)):
+            codex_queue.check_available(self.route)
+        self.assertEqual(timeouts, [None] * 4)
 
     def test_signature_refusal_detail_includes_cause_data_without_raw_probe_output(self):
         private = 'private diagnostic'
         cases = (
-            (subprocess.TimeoutExpired([private], 10, stderr=private), 'timeout (limit 10 s)'),
             (subprocess.CalledProcessError(23, [private], stderr=private), 'requirement_not_met (exit code 23)'),
             (OSError(private), 'probe_error (could not start codesign)'),
         )
@@ -768,7 +774,7 @@ class QueueRouteTests(DefaultDesktopFixture):
         armed = Mock()
         signature_check = codex_queue.checked_output
 
-        def read(argv, timeout=codex_queue.PROBE_TIMEOUT):
+        def read(argv, timeout=None):
             if argv[0] == '/usr/bin/codesign':
                 return signature_check(argv, timeout)
             enqueue.assert_not_called()
@@ -802,8 +808,6 @@ class QueueRouteTests(DefaultDesktopFixture):
         endpoint = codex_live.EndpointUnavailable
         private = 'private diagnostic'
         cases = (
-            (subprocess.TimeoutExpired([private], 10, stderr=private),
-             'timeout (limit 10.00 s, load 0.00). Safe to retry because no queue entry was submitted.'),
             (subprocess.CalledProcessError(1, [private], stderr=private), 'requirement_not_met (exit code 1).'),
             (OSError(private), 'probe_error (could not start codesign).'),
         )
@@ -816,8 +820,7 @@ class QueueRouteTests(DefaultDesktopFixture):
             server.call('register', project='p', name='desktop', **self.route)
             for key, (failure, suffix) in enumerate(cases):
                 with (self.subTest(cause=suffix),
-                      patch.object(codex_queue.subprocess, 'run', side_effect=failure) as probe,
-                      patch.object(codex_queue, 'checked_output', self.real_checked_output)):
+                      patch.object(codex_queue, 'checked_output', side_effect=failure) as probe):
                     code, result = self.cli(server, 'send', '--project', 'p', '--from', 'sender',
                                             '--to', 'desktop', '--key', str(key), '--file', '-')
                     mid = result['message']['id']
@@ -880,63 +883,33 @@ class QueueRouteTests(DefaultDesktopFixture):
                     code, result = self.cli(server, 'deliver', mid)
                     self.assertEqual((code, result['error']), (1, failure['error']))
 
-    def test_queue_timeouts_reach_send_error_and_stored_note(self):
+    def test_slow_queue_probes_still_deliver(self):
+        # #380: a slow lsof or ps no longer refuses a send.
         endpoint = codex_live.EndpointUnavailable
-        primary = {
-            str(self.queue): 'lsof (whole-host scan: lsof -t -- FILE)',
-            'uid=,ppid=,command=': 'holder ps',
-            'uid=,comm=': 'parent ps',
-        }
-        saved_config = 'saved-config app-server read'
-        config_timeouts = (
-            subprocess.TimeoutExpired(['private diagnostic'], codex_preview.CONFIG_TIMEOUT),
-            codex_preview.sessions.CodexRpcTimeout('private diagnostic'),
-        )
-        cases = [(stage, None) for stage in primary.values()]
-        cases.extend((saved_config, timeout) for timeout in config_timeouts)
+        now = 0
+
+        def checked(argv, timeout=None):
+            nonlocal now
+            self.assertIsNone(timeout)
+            now += 120
+            return processes()(argv)
+
         with (RunningBroker() as server,
               patch.object(bridge.broker, 'DEFAULT_SOCKET', Path(server.path)),
               patch.object(codex_live, 'exact_saved_workspace', return_value=(None, None)),
               patch.object(codex_live.Client, 'connect', side_effect=endpoint(endpoint.DEFAULT, endpoint.REFUSED)),
               patch.object(codex_queue, 'desktop_queue_owner', self.real_owner),
               patch.object(codex_queue, 'verify_signature'),
-              patch.object(codex_queue, 'enqueue') as enqueue):
+              patch.object(codex_queue, 'checked_output', side_effect=checked),
+              patch.object(codex_queue.time, 'monotonic', lambda: now),
+              patch.object(codex_wake_open, 'request_queued_wake'),
+              patch.object(codex_queue, 'enqueue', return_value=str(uuid.uuid4())) as enqueue):
             server.call('register', project='p', name='sender', transport='realtime', cwd=str(self.cwd))
             server.call('register', project='p', name='desktop', **self.route)
-            for key, (stage, config_timeout) in enumerate(cases):
-                with self.subTest(stage=stage):
-                    calls = []
-
-                    def checked(argv, timeout=codex_queue.PROBE_TIMEOUT):
-                        calls.append(argv[-1])
-                        if primary.get(argv[-1]) == stage:
-                            raise subprocess.TimeoutExpired(argv, timeout)
-                        if argv[-1] not in primary:
-                            return ''
-                        return processes()(argv)
-
-                    with (patch.object(codex_queue, 'checked_output', side_effect=checked),
-                          patch.object(codex_preview, 'state_path',
-                                       self.real_state_path if stage == saved_config else codex_preview.state_path),
-                          patch.object(codex_preview.sessions, 'CodexClient') as client):
-                        client.return_value.__enter__.return_value.call.side_effect = config_timeout
-                        code, failure = self.cli(server, 'send', '--project', 'p', '--from', 'sender',
-                                                 '--to', 'desktop', '--key', f'timeout-{key}', '--file', '-')
-                    self.assertEqual(code, 1)
-                    error = failure['error']
-                    if stage == saved_config:
-                        self.assertIn(f'{saved_config} timed out (budget {codex_preview.CONFIG_TIMEOUT:.2f} s, elapsed ', error)
-                        self.assertNotIn('queue owner check timed out', error)
-                        self.assertEqual(calls, [])
-                    else:
-                        self.assertIn(f'queue owner check timed out: {stage} (budget 10.00 s, elapsed ', error)
-                        if stage != primary[str(self.queue)]:
-                            self.assertEqual(calls[-1], 'pid=,uid=,ppid=,etime=,command=')
-                    self.assertRegex(error, r'elapsed \d+\.\d{2} s\)')
-                    self.assertNotIn('private diagnostic', error)
-                    stored = server.call('show', id=failure['message']['id'])
-                    self.assertEqual((stored['state'], stored['note']), ('pending', error))
-            enqueue.assert_not_called()
+            code, result = self.cli(server, 'send', '--project', 'p', '--from', 'sender',
+                                    '--to', 'desktop', '--key', 'slow', '--file', '-')
+        self.assertEqual((code, result['state']), (0, 'submitted'), result)
+        enqueue.assert_called_once()
 
     def test_existing_workspace_submits_the_same_notice_bytes(self):
         endpoint = codex_live.EndpointUnavailable
@@ -996,7 +969,7 @@ class WakePreflightTests(DefaultDesktopFixture):
         self.plist.write_bytes(plistlib.dumps(metadata))
 
     def test_signed_capable_app_returns_owner_with_informational_version_and_build(self):
-        self.assertEqual(codex_wake_open.prepare(30),
+        self.assertEqual(codex_wake_open.prepare(),
                          codex_wake_open.Desktop(self.state, self.queue, ('4242', '77', HELPER), '99.0.1', '1'))
         self.assertEqual(len(self.help_calls), 1)
         self.assertEqual(self.owned, [self.state, self.queue])
@@ -1035,7 +1008,7 @@ class WakePreflightTests(DefaultDesktopFixture):
     def test_unusable_bundle_fields_cannot_disclose_paths(self):
         self.write_plist(dict(self.metadata, CFBundleShortVersionString=str(self.app),
                               CFBundleVersion={'value': str(self.cwd)}))
-        desktop = codex_wake_open.prepare(30)
+        desktop = codex_wake_open.prepare()
         self.assertEqual((desktop.app_version, desktop.app_build), ('unknown', 'unknown'))
 
     def test_plist_must_declare_the_exact_scheme_in_a_url_type(self):
@@ -1092,58 +1065,30 @@ class WakePreflightTests(DefaultDesktopFixture):
             self.assertEqual(self.refusal(), codex_wake_open.CONTEXT_ERROR)
         self.assertEqual(self.owned, [])
 
-    def test_queued_wake_uses_the_same_capability_gate_and_remaining_budget(self):
+    def test_queued_wake_uses_the_same_capability_gate_and_bounds_only_the_open_request(self):
         thread = str(uuid.uuid4())
         now = 0
         checked = codex_queue.checked_output
 
         def read(argv, timeout):
             nonlocal now
-            now += 1
+            now += 100
             return checked(argv, timeout)
 
         with (patch.object(codex_wake_open.time, 'monotonic', lambda: now),
               patch.object(codex_queue, 'checked_output', read),
               patch.object(codex_wake_open, '_open_wake_url') as opener):
-            codex_wake_open.request_queued_wake(thread, timeout=10)
-            opener.assert_called_once_with(thread, 7)
+            codex_wake_open.request_queued_wake(thread)
+            opener.assert_called_once_with(thread, codex_wake_open.OPEN_WAKE_TIMEOUT)
             self.help_output = self.HELP.replace('--disable', '--disable-extra')
             with self.assertRaisesRegex(codex_wake_open.WakeError, r'queue help does not advertise --disable$'):
-                codex_wake_open.request_queued_wake(thread, timeout=10)
-            self.help_output = self.HELP
-            with self.assertRaisesRegex(codex_wake_open.WakeError, 'queue help check timed out'):
-                codex_wake_open.request_queued_wake(thread, timeout=3)
+                codex_wake_open.request_queued_wake(thread)
             opener.assert_called_once()
-        self.assertEqual(self.help_calls, [8, 8, 1])
+        self.assertEqual(self.help_calls, [None, None])
         self.assertEqual(self.owned, [])
 
-    def test_slow_signatures_and_owner_probe_share_the_preflight_deadline(self):
-        now = 0
-        timeouts = []
-        checked = codex_queue.checked_output
-        helper = str(self.app) + HELPER[HELPER.index('/Contents/Frameworks/'):]
-        read_processes = processes(parent=f'  {UID} {helper}\n')
-
-        def read(argv, timeout):
-            nonlocal now
-            timeouts.append(timeout)
-            if argv[0] == '/usr/bin/codesign':
-                now += 5.5 if argv[-1] == str(self.app) else 0.5
-                return checked(argv, timeout)
-            if argv[-1] == '--help':
-                now += 0.25
-                return checked(argv, timeout)
-            if argv[0] == '/usr/sbin/lsof':
-                now += 2.5
-            return read_processes(argv)
-
-        with (patch.object(codex_wake_open.time, 'monotonic', lambda: now),
-              patch.object(codex_queue, 'checked_output', read),
-              patch.object(codex_queue, 'desktop_queue_owner', side_effect=self.real_owner)):
-            self.assertEqual(codex_wake_open.prepare(10).owner, ('4242', '77', helper))
-        self.assertEqual(timeouts, [10, 4.5, 4, 3.75, 1.25, 1.25])
-
-    def test_loaded_default_preflight_and_queued_wake_fit_their_deadlines(self):
+    def test_slow_preflight_probes_run_to_completion_and_return_the_owner(self):
+        # #380: the signatures, queue help, config read and owner reads have no limit.
         now = 0
         timeouts = []
         checked = codex_queue.checked_output
@@ -1153,51 +1098,17 @@ class WakePreflightTests(DefaultDesktopFixture):
         def slow_read(argv, timeout):
             nonlocal now
             timeouts.append(timeout)
-            duration = 9 if argv[-1] == '--help' else 29
-            if timeout <= duration:
-                raise subprocess.TimeoutExpired(argv, timeout)
-            now += duration
+            now += 300
             if argv[0] == '/usr/bin/codesign' or argv[-1] == '--help':
                 return checked(argv, timeout)
             return read_processes(argv)
 
         with (patch.object(codex_wake_open.time, 'monotonic', lambda: now),
+              patch.object(codex_queue.time, 'monotonic', lambda: now),
               patch.object(codex_queue, 'checked_output', slow_read),
-              patch.object(codex_queue, 'probe_budget', return_value=(30, 96)),
-              patch.object(codex_queue, 'desktop_queue_owner', side_effect=self.real_owner),
-              patch.object(codex_wake_open, '_open_wake_url') as opener):
+              patch.object(codex_queue, 'desktop_queue_owner', side_effect=self.real_owner)):
             self.assertEqual(codex_wake_open.prepare().owner, ('4242', '77', helper))
-            self.assertEqual(timeouts, [30, 30, 10, 30, 30, 30])
-            timeouts.clear()
-            thread = str(uuid.uuid4())
-            codex_wake_open.request_queued_wake(thread)
-            self.assertEqual(timeouts, [30, 30, 10])
-            opener.assert_called_once_with(thread, 13)
-
-    def test_probe_timeouts_name_the_failing_stage_without_paths(self):
-        checked = codex_queue.checked_output
-        for trigger, label in ((str(self.app), 'app signature check'),
-                               (str(codex_queue.CLI_BUNDLE), 'CLI signature check'),
-                               ('--help', 'queue help check'),
-                               (str(self.queue), 'queue owner check')):
-            with self.subTest(label=label):
-                def expire(argv, timeout):
-                    if argv[-1] == trigger:
-                        raise subprocess.TimeoutExpired(argv, timeout)
-                    return checked(argv, timeout)
-
-                with (patch.object(codex_wake_open.time, 'monotonic', return_value=0),
-                      patch.object(codex_queue, 'checked_output', expire),
-                      patch.object(codex_queue, 'desktop_queue_owner', side_effect=self.real_owner)):
-                    error = self.refusal(timeout=10)
-                    if label == 'queue owner check':
-                        self.assertIn('queue owner check timed out: lsof (whole-host scan: lsof -t -- FILE) '
-                                      '(budget 10.00 s, elapsed ', error)
-                        self.assertNotIn(str(self.queue), error)
-                    elif label == 'queue help check':
-                        self.assertEqual(error, f'Codex Desktop {label} timed out after 10.00 s')
-                    else:
-                        self.assertEqual(error, f'Codex Desktop {label} timed out (limit 10.00 s, load 0.00)')
+        self.assertEqual(timeouts, [None] * 6)
 
     def test_overrides_bad_signatures_other_stores_and_missing_owners_share_the_context_refusal(self):
         refusals = []
@@ -1243,7 +1154,7 @@ class WakePreflightTests(DefaultDesktopFixture):
         self.assertLessEqual(now, codex_queue.HOLDER_RECHECK_SECONDS)
         enqueue.assert_not_called()
 
-    def test_config_read_budget_is_bounded_by_the_preflight_deadline(self):
+    def test_config_read_has_no_limit_of_its_own(self):
         budgets = []
 
         def state_path(executable, timeout=None):
@@ -1251,15 +1162,12 @@ class WakePreflightTests(DefaultDesktopFixture):
             return self.state
 
         with patch.object(codex_preview, 'state_path', state_path):
-            codex_wake_open.prepare(30)
-            codex_wake_open.prepare(codex_preview.CONFIG_TIMEOUT / 2)
-        self.assertEqual(budgets[0], codex_preview.CONFIG_TIMEOUT)
-        self.assertLess(budgets[1], codex_preview.CONFIG_TIMEOUT / 2 + 1e-9)
-        self.assertGreater(budgets[1], 0)
+            codex_wake_open.prepare()
+        self.assertEqual(budgets, [None])
 
-    def refusal(self, timeout=30):
+    def refusal(self):
         with self.assertRaises(codex_wake_open.WakeError) as raised:
-            codex_wake_open.prepare(timeout)
+            codex_wake_open.prepare()
         return str(raised.exception)
 
 

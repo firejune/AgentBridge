@@ -21,7 +21,7 @@ class DiscoveryTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def fake_codex(self, fail_proxy=False, hang=False, repeat_cursor=False):
+    def fake_codex(self, fail_proxy=False, hang=False, repeat_cursor=False, delay=0):
         exe = self.root / 'codex'
         rows = [{'id':sid,'sessionId':str(uuid.uuid4()),'name':name,'cwd':str(self.root),
                  'status':{'type':'active'},'source':'cli','updatedAt':1}
@@ -38,6 +38,7 @@ for line in sys.stdin:
   log.write(json.dumps(request)+'\\n')
  if 'id' not in request:continue
  if {hang!r}:time.sleep(10)
+ if {delay!r}:time.sleep({delay!r})
  method=request['method'];params=request['params']
  if method=='initialize':result={{'userAgent':'fake'}}
  elif method=='thread/list':
@@ -97,6 +98,15 @@ for line in sys.stdin:
     def test_timeout_is_bounded(self):
         with self.assertRaisesRegex(sessions.DiscoveryError,'timed out'):
             sessions.CodexClient(self.fake_codex(hang=True),mode='shared',timeout=0.05)
+
+    def test_no_timeout_waits_for_a_slow_reply_and_reports_each_interval(self):
+        # #380: read-only probes pass timeout=None and get a progress callback instead of a refusal.
+        waits = []
+        with sessions.CodexClient(self.fake_codex(delay=0.3), mode='shared', timeout=None,
+                                  on_wait=lambda: waits.append(1), wait_interval=0.05) as client:
+            thread = client.call('thread/read', {'threadId': self.sid, 'includeTurns': False})['thread']
+        self.assertEqual(thread['id'], self.sid)
+        self.assertGreaterEqual(len(waits), 4)
 
     def test_claude_filters_interactive_cwd_and_name(self):
         result=sessions.list_claude(self.fake_claude(),cwd=str(self.root),search='VIEW')

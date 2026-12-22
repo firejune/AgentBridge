@@ -152,10 +152,11 @@ class RealMcpDeliveryTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out.getvalue())['error'], str(refusal))
 
-    def test_queue_saved_config_timeout_reaches_mcp_preflight_and_delivery(self):
+    def test_queue_saved_config_failure_reaches_mcp_preflight_and_delivery(self):
+        # The saved-config read has no limit (#380); a failed read still refuses on its result.
         summary = 'Codex Desktop queue could not verify the native state store configuration.'
-        timeout = codex_queue.codex_preview.SavedConfigTimeout(2)
-        detail = f'{summary} {timeout}'
+        timeout = ValueError('private diagnostic')
+        detail = summary
         args = dict(agent_session_id=self.codex_pin['id'], message='fixture')
         live = {'id': self.codex_sid, 'cwd': self.root, 'status': 'idle'}
         with (self.offline_codex() as (enqueue, wake),
@@ -176,10 +177,11 @@ class RealMcpDeliveryTests(unittest.TestCase):
         stored = self.engine.operation(operation_id, 'test-owner')
         self.assertEqual(stored['failure']['message'], summary)
 
-    def test_queue_signature_timeout_reaches_mcp_preflight_and_delivery(self):
+    def test_queue_signature_failure_reaches_mcp_preflight_and_delivery(self):
+        # codesign has no limit (#380); a failed requirement still refuses on its result.
         summary = 'Codex Desktop queue CLI signature check failed.'
-        detail = f'{summary} timeout (limit 10 s). Safe to retry because no queue entry was submitted.'
-        timeout = subprocess.TimeoutExpired(['private diagnostic'], 10)
+        detail = f'{summary} requirement_not_met (exit code 1).'
+        timeout = subprocess.CalledProcessError(1, ['private diagnostic'])
         live = {'id': self.codex_sid, 'cwd': self.root, 'status': 'idle'}
         with (self.offline_codex() as (enqueue, wake),
               patch.object(phase.codex_live, 'exact_saved_workspace', return_value=(None, None)),

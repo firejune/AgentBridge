@@ -296,7 +296,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             db.execute('DELETE FROM queued_items WHERE thread_id=?', (child[0],))
         self.wake_archiving(child)
         reads = []
-        self.available.side_effect = lambda route, *, deadline: reads.append('availability')
+        self.available.side_effect = lambda route: reads.append('availability')
         self.sleep.side_effect = lambda _: reads.append('settle')
         with mock.patch.object(codex_archive, 'check_descendant_queue',
                                wraps=codex_archive.check_descendant_queue) as queue_check:
@@ -316,8 +316,8 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
             clock.monotonic.return_value = 100
 
-            def slow_queue_check(_route, *, deadline):
-                self.assertEqual(deadline, 280)
+            def slow_queue_check(_route):
+                # The read-only checks get no deadline (#380); the close --timeout still bounds submission.
                 clock.monotonic.return_value = 230
 
             self.available.side_effect = slow_queue_check
@@ -892,7 +892,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         parent, _ = self.add_cascade_child(archived=True)
         child, _ = self.add_cascade_child()
 
-        def reparent(_, *, deadline):
+        def reparent(_):
             with closing(sqlite3.connect(self.db)) as db, db:
                 db.execute('UPDATE thread_spawn_edges SET parent_thread_id=? WHERE child_thread_id=?', (parent, child))
 
@@ -918,7 +918,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cascade_queue_requires_exact_membership_even_if_late_child_is_archived(self):
         self.configure_cascade()
-        self.available.side_effect = lambda _, *, deadline: self.add_cascade_child(archived=True)
+        self.available.side_effect = lambda _: self.add_cascade_child(archived=True)
 
         code, result = await self.cascade_close()
 
@@ -990,8 +990,8 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
     def read_bundled_queue_help(self, argv, timeout):
         self.assertEqual(argv, [str(codex_queue.CLI), 'queue', '--help'])
         self.assertEqual(self.signatures.call_args_list[-2:], [
-            mock.call(self.app, codex_wake_open.APP_SIGNATURE, timeout=mock.ANY),
-            mock.call(codex_queue.CLI_BUNDLE, codex_queue.SIGNATURE, timeout=mock.ANY),
+            mock.call(self.app, codex_wake_open.APP_SIGNATURE),
+            mock.call(codex_queue.CLI_BUNDLE, codex_queue.SIGNATURE),
         ])
         return self.queue_help
 
@@ -1112,17 +1112,17 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.enqueue.assert_not_called()
         self.opener.assert_not_called()
 
-    async def test_cli_close_signature_timeout_keeps_reason_and_explains_retry_in_note(self):
+    async def test_cli_close_signature_failure_keeps_reason_and_cause_in_note(self):
+        # Codesign has no limit (#380); a failed requirement still refuses on its result.
         self.configure_cascade()
         self.available.side_effect = self.real_check_available
-        self.signatures.side_effect = codex_queue.subprocess.TimeoutExpired(['private diagnostic'], 10)
+        self.signatures.side_effect = codex_queue.subprocess.CalledProcessError(1, ['private diagnostic'])
 
         code, result = await self.cascade_close()
 
         reason = 'Codex Desktop queue CLI signature check failed. No self-archive entry was submitted.'
         self.assertEqual((code, result['archive_path'], result['reason']), (1, 'not_archived', reason))
-        self.assertEqual(result['note'],
-                         f'{reason} timeout (limit 10 s). Safe to retry because no queue entry was submitted.')
+        self.assertEqual(result['note'], f'{reason} requirement_not_met (exit code 1).')
         self.assertEqual(self.state.route('p', 'target'), self.route)
         self.enqueue.assert_not_called()
         self.opener.assert_not_called()
@@ -1142,7 +1142,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
             clock.monotonic.return_value = 10
 
-            def expire_after_preflight(route, *, deadline):
+            def expire_after_preflight(route):
                 self.assertTrue(route['closing_self_archive'])
                 clock.monotonic.return_value = 12
 
@@ -1160,8 +1160,8 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
             clock.monotonic.return_value = 100
 
-            def slow_queue_check(_route, *, deadline):
-                self.assertEqual(deadline, 280)
+            def slow_queue_check(_route):
+                # The read-only checks get no deadline (#380); the close --timeout still bounds submission.
                 clock.monotonic.return_value = 230
 
             self.available.side_effect = slow_queue_check
@@ -1185,8 +1185,9 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result['wake_requested'], True)
         self.opener.assert_called_once()
         self.assertEqual(self.opener.call_args.args[0], self.sid)
-        # The wake's own budget, not a fixed 5 s cap, bounds codesign on a loaded machine.
-        self.assertGreater(codex_queue.verify_signature.call_args.kwargs['timeout'], 5)
+        # Codesign has no limit on a loaded machine (#380); only the open request is bounded.
+        self.assertNotIn('timeout', codex_queue.verify_signature.call_args.kwargs)
+        self.assertEqual(self.opener.call_args.args[1], codex_wake_open.OPEN_WAKE_TIMEOUT)
 
     async def test_existing_archive_bit_without_native_rollout_is_refused(self):
         self.record_archive_bit(self.rollout)

@@ -817,8 +817,8 @@ class NewCodexTests(unittest.TestCase):
         def create(**kwargs):
             return real_open(**kwargs, opener=self.urls.append)
 
-        def prepare_context(timeout):
-            self.assertGreater(timeout, 0)
+        def prepare_context():
+            # The read-only wake preflight takes no deadline (#380).
             self.assertTrue(all(client.closed for client in self.instances))
             return prepared
 

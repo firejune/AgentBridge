@@ -1,4 +1,5 @@
 from contextlib import closing
+import io
 import json
 import os
 from pathlib import Path
@@ -68,6 +69,22 @@ class StatePathTests(unittest.TestCase):
         self.assertEqual(self.resolve(environ={'CODEX_HOME':str(self.root)}),self.root/'state_5.sqlite')
         self.assertEqual(self.factory.call_args.kwargs['executable'],'custom-codex')
         self.assertEqual([x.args[0] for x in self.client.call.call_args_list[-2:]], ['config/read','configRequirements/read'])
+
+    def test_the_default_read_has_no_limit_and_reports_progress(self):
+        # #380: the saved-config read runs to completion; a still-running read prints progress.
+        self.assertEqual(self.resolve(config=str(self.root)), self.root/'state_5.sqlite')
+        kwargs = self.factory.call_args.kwargs
+        self.assertIsNone(kwargs['timeout'])
+        self.assertEqual(kwargs['wait_interval'], codex_preview.PROGRESS_SECONDS)
+        with patch.object(codex_preview.sys, 'stderr', new_callable=io.StringIO) as stderr:
+            kwargs['on_wait']()
+        self.assertRegex(stderr.getvalue(),
+                         r'^agent-bridge: saved-config read still running \(\d+ s\); waiting for its result\n$')
+
+    def test_an_explicit_whole_command_budget_still_bounds_the_read(self):
+        self.client.call.side_effect = codex_preview.sessions.CodexRpcTimeout('private')
+        with self.assertRaisesRegex(codex_preview.SavedConfigTimeout, r'budget 3\.00 s'):
+            codex_preview.state_path('custom-codex', timeout=3)
 
     def test_unknown_state_version_and_relative_paths_refused(self):
         (self.root/'state_6.sqlite').touch()
