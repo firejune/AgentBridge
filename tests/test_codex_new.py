@@ -953,6 +953,29 @@ class NewCodexTests(unittest.TestCase):
             ipc.assert_called_once()
             wake.assert_not_called()
 
+    def test_queue_probe_failure_keeps_its_cause(self):
+        endpoint = codex_live.EndpointUnavailable
+        timeout = codex_wake_open.codex_queue.OwnerProbeTimeout('lsof', 10, 10.4)
+        cases = [(timeout, str(timeout)),
+                 (codex_wake_open.codex_queue.QueueOwnerUnavailable('two holders'), 'two holders'),
+                 (RuntimeError('private detail'), None)]
+        for raised, cause in cases:
+            with self.subTest(raised=type(raised).__name__), \
+                    patch.object(codex_live, 'Client', side_effect=endpoint(endpoint.DEFAULT, endpoint.MISSING)), \
+                    patch.object(codex_wake_open, 'prepare', side_effect=raised), \
+                    self.assertRaises(codex_new.CreationError) as rejected:
+                codex_new.open_codex(self.root, client_factory=self.factory, opener=self.urls.append,
+                                     allow_queue_wake=True)
+            error = rejected.exception
+            self.assertEqual(error.stage, 'preflight')
+            self.assertFalse(error.created or error.uncertain or error.adopted)
+            self.assertIn('do not create another thread automatically', str(error))
+            self.assertEqual(error.result['error'], str(error))
+            if cause is None:
+                self.assertNotIn('private detail', str(error))
+            else:
+                self.assertIn(cause, str(error))
+
     def test_queue_wake_without_exact_model_and_permissions_keeps_uuid_unregistered(self):
         real_open = codex_new.open_codex
         permissions = {'activePermissionProfile': {'id': ':read-only'},
