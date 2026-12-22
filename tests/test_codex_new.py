@@ -107,6 +107,8 @@ class NewCodexTests(unittest.TestCase):
         self.thread = {'id':self.sid,'provider':'codex','cwd':self.root,'ephemeral':False,
                        'source':'vscode','status':{'type':'idle'},'name':None,'model':'requested-model'}
         self.fail_method = None
+        self.fail_error = None
+        self.on_call = None
         self.materialized = True
         self.materialize_on_creator_read = True
         self.creator_read_error = None
@@ -136,8 +138,10 @@ class NewCodexTests(unittest.TestCase):
             def __exit__(self,*_):self.closed = True
             def call(self, method, params):
                 test.calls.append((method,params,self))
+                if test.on_call is not None:
+                    test.on_call(method, self)
                 if test.fail_method == method:
-                    raise sessions.DiscoveryError('ambiguous disconnect')
+                    raise test.fail_error or sessions.DiscoveryError('ambiguous disconnect')
                 if method == 'permissionProfile/list':
                     return {'data':test.profiles,'nextCursor':None}
                 if method == 'model/list':
@@ -764,6 +768,44 @@ class NewCodexTests(unittest.TestCase):
         self.assertFalse(caught.exception.adopted)
         self.assertEqual(caught.exception.stage,'title')
         self.assertEqual(self.urls,[])
+
+    def test_slow_title_rpc_uses_the_whole_deadline(self):
+        # Under load thread/name/set took longer than the old 10 s per-step cut (#383).
+        clock = SimpleNamespace(offset=0)
+        real = codex_new.time
+        fake = SimpleNamespace(monotonic=lambda: real.monotonic() + clock.offset, sleep=real.sleep)
+        seen = {}
+
+        def slow(method, client):
+            if method == 'thread/name/set':
+                seen['timeout'] = client.timeout
+                clock.offset += 11
+        self.on_call = slow
+        with ModelDesktop() as desktop, patch.object(codex_new, 'time', fake):
+            result = self.open(desktop, title='Title', model='requested-model', timeout=60)
+        self.assertGreater(seen['timeout'], 11)
+        self.assertEqual(result['stage'], 'complete')
+        self.assertEqual(result['session']['name'], 'Title')
+
+    def test_title_rpc_failure_keeps_its_cause(self):
+        cases = [(sessions.CodexRpcTimeout('Codex thread/name/set timed out'), 'Codex thread/name/set timed out'),
+                 (sessions.CodexRpcError('thread/name/set', {'code': -32000, 'message': 'busy'}),
+                  "Codex thread/name/set: {'code': -32000, 'message': 'busy'}"),
+                 (sessions.DiscoveryError('Codex app-server exited: PRIVATE STDERR'), 'Codex app-server exited')]
+        for raised, cause in cases:
+            with self.subTest(raised=type(raised).__name__):
+                self.calls.clear()
+                self.fail_method, self.fail_error = 'thread/name/set', raised
+                with ModelDesktop() as desktop, self.assertRaises(codex_new.CreationError) as caught:
+                    self.open(desktop, title='Title')
+                error = caught.exception
+                self.assertEqual(error.stage, 'title')
+                self.assertTrue(error.created)
+                self.assertEqual(error.session, self.sid)
+                self.assertIn('do not create another thread automatically', str(error))
+                self.assertIn(f'({cause})', str(error))
+                self.assertNotIn('PRIVATE', str(error))
+                self.assertEqual(sum(method == 'thread/name/set' for method, _, _ in self.calls), 1)
 
     def test_persistence_cwd_mismatch_stops_before_adoption(self):
         self.reader_wrong_cwd=True

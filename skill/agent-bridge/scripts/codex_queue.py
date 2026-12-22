@@ -550,17 +550,17 @@ def check_available(route, *, message_id='MESSAGE_ID'):
         check_route(route, message_id=message_id)
 
 
-def enqueue_self_archive(route, timeout):
+def enqueue_self_archive(route):
     thread = route['session']
     if str(uuid.UUID(thread)) != thread:
         raise ValueError('invalid exact identity')
     prompt = ('Archive this Codex Desktop thread now. Call the Codex app set_thread_archived tool '
               f'with threadId "{thread}", hostId "local", source "codex", and archived true. '
               'Take no other action.')
-    return enqueue(thread, prompt, timeout)
+    return enqueue(thread, prompt)
 
 
-def deliver(route, thread, message_id, timeout, dry_run, *, close_handoff=False, before_queue=None):
+def deliver(route, thread, message_id, dry_run, *, close_handoff=False, before_queue=None):
     try:
         mid = str(uuid.UUID(message_id))
         if mid != message_id or str(uuid.UUID(route['session'])) != thread:
@@ -576,11 +576,16 @@ def deliver(route, thread, message_id, timeout, dry_run, *, close_handoff=False,
         before_queue()
     notification = (close_notice(mid, 'python3 ~/.agents/skills/agent-bridge/scripts/bridge.py close-operator ' + mid)
                     if close_handoff else notice(mid))
-    return dict(queued_id=enqueue(thread, notification, timeout), **receipt)
+    return dict(queued_id=enqueue(thread, notification), **receipt)
 
 
-def enqueue(thread, message, timeout):
-    """Submit one official queue entry and verify its exact local receipt."""
+def enqueue(thread, message):
+    """Submit one official queue entry and verify its exact local receipt.
+
+    The CLI is our own local process and runs to completion: killing it on time is what would make
+    acceptance unknown (#383). A progress line goes to stderr every `codex_preview.PROGRESS_SECONDS`
+    while it is still running. Its exit code and stdout decide.
+    """
     args = [str(CLI), 'queue', '--disable', 'daemon_auto_start', '--thread', thread,
             '--message', message]
     try:
@@ -588,9 +593,15 @@ def enqueue(thread, message, timeout):
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     except OSError:
         raise QueueUnavailable('Codex Desktop queue CLI could not be started.') from None
+    started = time.monotonic()
     try:
-        stdout, _ = process.communicate(timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired, UnicodeError, ValueError):
+        while True:
+            try:
+                stdout, _ = process.communicate(timeout=codex_preview.PROGRESS_SECONDS)
+                break
+            except subprocess.TimeoutExpired:
+                codex_preview.progress('codex queue submit', time.monotonic() - started)
+    except (OSError, UnicodeError, ValueError):
         raise DeliveryError(UNKNOWN, uncertain=True) from None
     finally:
         # Even cancellation may occur after a successful write. Reap only our

@@ -239,7 +239,7 @@ class DesktopWakeRolloutTests(unittest.TestCase):
         with self.log.open('a') as output:
             output.write(''.join(json.dumps(record) + '\n' for record in records))
 
-    def enqueue(self, thread, proof, timeout):
+    def enqueue(self, thread, proof):
         self.queued.append((thread, proof))
         self.desktop_turn(proof)
 

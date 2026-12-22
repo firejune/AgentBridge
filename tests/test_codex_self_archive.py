@@ -282,7 +282,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
     def assert_only_root_entry(self):
         self.enqueue.assert_called_once()
         self.opener.assert_called_once()
-        self.assertEqual(self.enqueue.call_args.args[:2],
+        self.assertEqual(self.enqueue.call_args.args,
                          (self.sid, 'Archive this Codex Desktop thread now. Call the Codex app '
                           f'set_thread_archived tool with threadId "{self.sid}", hostId "local", '
                           'source "codex", and archived true. Take no other action.'))
@@ -326,7 +326,8 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['archive_path'], 'self_archive')
         self.assertTrue(result['route_removed'])
         self.assert_only_root_entry()
-        self.assertEqual(self.enqueue.call_args.args[2], 50)
+        # The submit runs to completion; the deadline only refused before it (#383).
+        self.assertEqual(len(self.enqueue.call_args.args), 2)
 
     async def test_cascade_mixed_saved_previous_and_multiple_nested_workers(self):
         self.configure_cascade()
@@ -1042,7 +1043,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
     async def test_exact_entry_archives_and_releases_only_after_readback(self):
         calls = []
 
-        def submit(thread, prompt, timeout):
+        def submit(thread, prompt):
             self.assertEqual(thread, self.sid)
             self.assertEqual(prompt, 'Archive this Codex Desktop thread now. Call the Codex app '
                              f'set_thread_archived tool with threadId "{self.sid}", hostId "local", '
@@ -1168,7 +1169,8 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             result = await broker.start_self_archive(self.state, args)
         self.assert_closed(result, 'self_archive', 'Queued self-archive verified')
         self.assert_only_root_entry()
-        self.assertEqual(self.enqueue.call_args.args[2], 50)
+        # The submit runs to completion; the deadline only refused before it (#383).
+        self.assertEqual(len(self.enqueue.call_args.args), 2)
 
     async def test_confirmed_enqueue_that_consumes_close_deadline_still_wakes(self):
         with mock.patch.object(broker, 'time', wraps=broker.time) as clock:
@@ -1504,7 +1506,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.archive_events(), [])
             self.record_native_archive()
 
-        def submit(thread, prompt, timeout):
+        def submit(thread, prompt):
             self.assertFalse(turn_finished.is_set())
             loop.call_soon_threadsafe(turn_finished.set)
 

@@ -2528,7 +2528,8 @@ def submit_self_archive_queue(route, deadline):
     if remaining <= 0:
         raise ValueError('Codex self-archive deadline expired before queue submission; '
                          f'retry with --timeout {SELF_ARCHIVE_TIMEOUT}')
-    codex_queue.enqueue_self_archive(route, remaining)
+    # The submit itself runs to completion (#383); the deadline only refuses before it starts.
+    codex_queue.enqueue_self_archive(route)
 
 
 async def refuse_self_archive(state, args, route, reason, fields=None):

@@ -490,9 +490,8 @@ class CloseHandoffQueueTests(unittest.TestCase):
         return self.cli('--socket', self.server.path, 'close', 'worker', '--project', 'work',
                         '--archive', '--state-dir', self.server.state_dir, '--no-retro', 'fake queue fixture', *flags)
 
-    def claim_during_enqueue(self, thread, notification, timeout):
+    def claim_during_enqueue(self, thread, notification):
         self.assertEqual(thread, self.operator)
-        self.assertGreater(timeout, 0)
         command = shlex.split(notification.splitlines()[1])
         self.assertEqual(command[:-1],
                          ['python3', '~/.agents/skills/agent-bridge/scripts/bridge.py', 'close-operator'])
@@ -518,8 +517,8 @@ class CloseHandoffQueueTests(unittest.TestCase):
             self.assertEqual(self.cli(*command[2:])[0], 1)
 
     def test_queue_receipt_preserves_an_early_close_operator_claim(self):
-        def enqueue(thread, notification, timeout):
-            self.claim_during_enqueue(thread, notification, timeout)
+        def enqueue(thread, notification):
+            self.claim_during_enqueue(thread, notification)
             return str(uuid.uuid4())
 
         with patch.object(codex_queue, 'enqueue', side_effect=enqueue) as submit:
@@ -533,8 +532,8 @@ class CloseHandoffQueueTests(unittest.TestCase):
         self.assertEqual(self.server.call('show', id=receipt['operator_message_id'])['state'], 'in_progress')
 
     def test_early_claim_confirms_handoff_when_queue_receipt_is_lost(self):
-        def enqueue(thread, notification, timeout):
-            self.claim_during_enqueue(thread, notification, timeout)
+        def enqueue(thread, notification):
+            self.claim_during_enqueue(thread, notification)
             raise codex_live.DeliveryError(codex_queue.UNKNOWN, uncertain=True)
 
         with patch.object(codex_queue, 'enqueue', side_effect=enqueue) as submit:
@@ -753,7 +752,7 @@ class QueueRouteTests(DefaultDesktopFixture):
 
         with patch.object(codex_queue, 'enqueue') as enqueue:
             with self.assertRaises(codex_queue.QueueWorkspaceMismatch):
-                codex_queue.deliver(self.route, thread, str(uuid.uuid4()), 10, False)
+                codex_queue.deliver(self.route, thread, str(uuid.uuid4()), False)
         enqueue.assert_not_called()
 
     def test_any_store_override_is_refused_before_a_process_runs(self):
@@ -790,13 +789,13 @@ class QueueRouteTests(DefaultDesktopFixture):
               patch.object(codex_queue, 'checked_output', read),
               patch.object(codex_queue.time, 'sleep') as pause,
               patch.object(codex_queue, 'enqueue', return_value='receipt') as enqueue):
-            receipt = codex_queue.deliver(self.route, thread, message, 10, False, before_queue=armed)
+            receipt = codex_queue.deliver(self.route, thread, message, False, before_queue=armed)
         self.assertEqual(receipt['queued_id'], 'receipt')
         # One role read for the two-holder set (not a Desktop + ChatGPT Dot pair), then the owner.
         self.assertEqual(verified, ['4242,4243', '4242', '77'])
         self.assertEqual(pause.call_count, 2)
         armed.assert_called_once_with()
-        enqueue.assert_called_once_with(thread, codex_queue.notice(message), 10)
+        enqueue.assert_called_once_with(thread, codex_queue.notice(message))
 
     def cli(self, server, *args):
         with redirect_stdout(io.StringIO()) as stdout, patch('sys.stdin', io.StringIO('private body')):
@@ -926,7 +925,7 @@ class QueueRouteTests(DefaultDesktopFixture):
             self.assertEqual((code, result['state'], result['delivery_path']), (0, 'submitted', codex_queue.DELIVERY_PATH))
             self.assertEqual(server.call('show', id=result['id'])['body'].encode(), b'private body')
             enqueue.assert_called_once()
-            thread, notice, _ = enqueue.call_args.args
+            thread, notice = enqueue.call_args.args
             self.assertEqual(thread, self.route['session'])
             self.assertEqual(notice.encode(), codex_queue.notice(result['id']).encode())
             wake.assert_called_once()
