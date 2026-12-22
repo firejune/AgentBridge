@@ -464,11 +464,12 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
 
         wake = None
 
-        def remaining(limit=10):
+        def remaining():
+            # Each step uses what is left of the whole --timeout; no step has its own cut (#383).
             left = deadline - time.monotonic()
             if left <= 0:
                 raise CreationError('Codex session creation/adoption timed out; use the returned UUID to recover')
-            return min(left, limit)
+            return left
 
         def validate_creator(creator):
             if title is not None and not force_new:
@@ -517,7 +518,7 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
             result['session'] = sessions.codex_row(stored, 'saved')
         attempt.stage = 'adoption'
         if wake is not None:
-            adopt_by_wake(attempt, result, wake, sid, folder, model, remaining(timeout),
+            adopt_by_wake(attempt, result, wake, sid, folder, model, remaining(),
                           queue_wake_workspace_write=queue_wake_workspace_write)
         elif opener is None:
             open_link(result['url'], remaining(), foreground=foreground)
@@ -554,9 +555,24 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
             if isinstance(error, (codex_queue.QueueUnavailable, subprocess.SubprocessError)):
                 # Keep the probe's stage and budget so a timeout under load reads as one (#379).
                 message += f' ({error})'
+            elif isinstance(error, sessions.DiscoveryError):
+                # Keep the app-server cause (an RPC timeout or protocol error) as well (#383).
+                message += f' ({discovery_cause(error)})'
         failure = CreationError(message, attempt.attempted, attempt.sid, attempt.adopted, attempt.stage, result=result)
         failure.cancelled = isinstance(error, KeyboardInterrupt)
         raise failure from None
+
+
+APP_SERVER_EXITED = 'Codex app-server exited:'
+MAX_CAUSE = 500
+
+
+def discovery_cause(error):
+    """A creator failure's cause without the app-server's own stderr, which is not a protocol error."""
+    text = str(error)
+    if text.startswith(APP_SERVER_EXITED):
+        return APP_SERVER_EXITED[:-1]
+    return text[:MAX_CAUSE] + ('...' if len(text) > MAX_CAUSE else '')
 
 
 class ModelSwitchError(ValueError):

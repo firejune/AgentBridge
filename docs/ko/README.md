@@ -65,6 +65,8 @@ Desktop 큐 CLI 서명 검사가 거부되면 기존 요약을 유지하고 원�
 
 읽기 전용 큐 검사(codesign, lsof, ps, 저장 설정 읽기, `codex queue --help`)는 자체 시간 한도 없이 끝날 때까지 실행된다. 거부는 검사 결과로만 하고, 걸린 시간으로는 하지 않는다. 검사가 아직 실행 중이면 15초마다 단계와 경과 초를 담은 진행 줄 하나를 stderr에 출력한다. CLI의 Codex open과 register --new는 명령 전체에 기본 300초를 사용하고, 큐를 통한 자체 보관은 close의 `--timeout`을 유지한다. 아주 느린 검사도 이 시간에는 포함된다. 큐가 항목을 수락한 뒤에는 Desktop 깨우기 `open` 요청만 10초로 제한한다. `ping`은 소유자 확인에 2초 한도를 유지하고, 끝나지 않았으면 `codex_delivery.path`를 `checking`으로, 사유를 `queue owner check still running (단계, 초 s)`로 보고한다. close 운영자 예행 검사는 10초가 지나면 `checking`을 보고한다. `checking`인 ping은 전달을 막지 않는다. 전달은 자체 검사를 한다.
 
+큐 제출 자체(`codex queue --thread ... --message ...`)도 끝날 때까지 실행된다. 브리지는 시간을 이유로 이 프로세스를 끊지 않고, 실행 중에는 같은 진행 줄을 출력하며, 수락 여부는 종료 코드와 접수 출력으로 판정한다. 제출을 중단하면 전달은 `uncertain`으로 남는다. Codex open과 register --new는 app-server 단계(`thread/start`, `thread/name/set`, `thread/read`, `thread/settings/update`)마다 따로 한도를 두지 않고 명령 전체 `--timeout`의 남은 시간을 쓴다. 단계가 실패하면 `Codex thread/name/set timed out` 같은 원인을 오류에 남긴다.
+
 전달, 큐를 통한 보관, open은 최대 10초 동안 큐 보유 프로세스를 다시 확인한다. 이때는 보유 프로세스 목록만 읽고, 이 시간이 지난 뒤 끝난 재확인 결과도 판정에 쓴다. 최신 확인에서 Desktop이 유일한 보유자로 검증되면 큐 작업을 진행한다. 충돌이 지속되면 관찰한 보유 프로세스 목록과 함께 작업을 거부한다.
 
 브로커는 큐 알림을 제출하기 전에 전달을 맡긴 `dispatching` 메시지를 정확한 수신 Codex 스레드에서 읽을 수 있게 한다. `receive-codex`는 `submitted`를 기다리거나, 지연을 넣거나, 재시도하지 않고 즉시 읽는다. 이 명령은 소켓 접근 거부, 그 밖의 연결 실패, 사용할 수 없는 브로커 응답, 잘못된 입력, 수신 서신을 읽을 수 없는 이유(아직 전달 전, 이미 완료, 보관됨, 본문 만료, 종료 인계)를 구분한다. 알 수 없는 메시지 ID와 다른 스레드로 보낸 메시지는 같은 불일치 오류를 반환한다. 권한이 제한된 Desktop 자동 턴은 알림을 받았어도 로컬 Unix 소켓에 연결하지 못할 수 있다.

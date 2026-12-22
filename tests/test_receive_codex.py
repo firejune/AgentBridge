@@ -245,10 +245,9 @@ class ReceiveCodexTests(unittest.TestCase):
             mid = posted['id']
             checkpoint = Path(server.state_dir) / 'correspondence.json'
 
-            def enqueue(thread, notification, timeout):
+            def enqueue(thread, notification):
                 self.assertEqual(thread, self.thread)
                 self.assertEqual(notification, codex_queue.notice(mid))
-                self.assertGreater(timeout, 0)
                 before = checkpoint.read_bytes()
                 durable, = (item for item in json.loads(before)['messages'] if item['id'] == mid)
                 self.assertEqual(durable['state'], 'dispatching')

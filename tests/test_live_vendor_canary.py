@@ -85,7 +85,7 @@ class CodexDesktopCanary(unittest.TestCase):
                                       'poll.return_value': 0})
         with patch.object(codex_queue.subprocess, 'Popen', return_value=process):
             try:
-                result = codex_queue.enqueue(thread, 'canary fixture', 1)
+                result = codex_queue.enqueue(thread, 'canary fixture')
             except codex_live.DeliveryError:
                 self.fail(f'{pin}: parser rejected the receipt rendered from the bundled CLI')
         self.assertEqual(result, queued, f'{pin}: parsed the wrong queued ID')

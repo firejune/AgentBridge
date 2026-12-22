@@ -380,7 +380,8 @@ def adopt(preflight, route, expected_model, timeout):
             if _owner(preflight.queue, thread=thread, unloaded_ok=True) != preflight.owner:
                 raise WakeError(CONTEXT_ERROR)
             proof = PROMPT + str(uuid.uuid4())
-            codex_queue.enqueue(thread, proof, remaining())
+            remaining()  # Refuse before submitting when the budget is already spent.
+            codex_queue.enqueue(thread, proof)
             _open_wake_url(thread, remaining())
             result = _tail(source, path, initial, _Attestation(thread, cwd, expected_model, proof), remaining)
             # The Desktop that ran the proven turn now holds the thread's writer lock alone.

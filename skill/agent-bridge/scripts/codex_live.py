@@ -395,7 +395,7 @@ def deliver(route, message_id, text, timeout=10, dry_run=False, path=None, *, al
             import codex_queue
 
             preparation = {} if before_queue is None else {'before_queue': before_queue}
-            return codex_queue.deliver(route, thread, message_id, timeout, dry_run, close_handoff=close_handoff,
+            return codex_queue.deliver(route, thread, message_id, dry_run, close_handoff=close_handoff,
                                        **preparation)
         raise
     except DeliveryError as error:

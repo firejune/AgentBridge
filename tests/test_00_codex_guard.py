@@ -49,7 +49,7 @@ thread = sys.argv[2]
 if sys.argv[3] == 'wake opener':
     codex_wake_open._open_wake_url(thread, 1)
 else:
-    codex_queue.enqueue(thread, 'test fixture', 1)
+    codex_queue.enqueue(thread, 'test fixture')
 """
         scripts = Path(__file__).resolve().parents[1] / 'skill/agent-bridge/scripts'
         for boundary in ('wake opener', 'queue runner'):

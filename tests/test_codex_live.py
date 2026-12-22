@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -197,7 +199,7 @@ class CodexLiveTests(unittest.TestCase):
                 if expected:
                     result = codex_live.deliver(self.route, self.message_id, 'PEER_BODY')
                     self.assertEqual(result['delivery_mode'], 'queue')
-                    queue.assert_called_once_with(self.route, self.route['session'], self.message_id, 10, False,
+                    queue.assert_called_once_with(self.route, self.route['session'], self.message_id, False,
                                                   close_handoff=False)
                 else:
                     with self.assertRaises(codex_live.EndpointUnavailable):
@@ -222,7 +224,7 @@ class CodexLiveTests(unittest.TestCase):
         process.communicate.return_value = (f'Queued message {item} for thread {thread}.\n', None)
         with patch.object(codex_queue, 'check_route'), patch.object(
                 codex_queue.subprocess, 'Popen', return_value=process) as launch:
-            receipt = codex_queue.deliver(self.route, thread, self.message_id, 1, False)
+            receipt = codex_queue.deliver(self.route, thread, self.message_id, False)
             self.assertEqual(receipt['queued_id'], item)
             self.assertEqual(receipt['delivery_path'], 'codex-desktop-queue')
             self.assertEqual(launch.call_args.args[0], [
@@ -230,20 +232,53 @@ class CodexLiveTests(unittest.TestCase):
                 '--message', codex_queue.notice(self.message_id)])
             process.communicate.return_value = ('PROVIDER PRIVATE ERROR', None)
             with self.assertRaises(codex_live.DeliveryError) as raised:
-                codex_queue.deliver(self.route, thread, self.message_id, 1, False)
+                codex_queue.deliver(self.route, thread, self.message_id, False)
             self.assertTrue(raised.exception.uncertain)
             self.assertEqual(str(raised.exception), codex_queue.UNKNOWN)
 
-    def test_launched_queue_timeout_is_uncertain_and_reaps_cli(self):
-        process = Mock()
-        process.poll.return_value = None
-        process.communicate.side_effect = subprocess.TimeoutExpired('PRIVATE', 1)
+    def test_slow_queue_cli_runs_to_completion_and_reports_progress(self):
+        # The CLI is our own process: waiting for it, not killing it on time, decides acceptance (#383).
+        thread, item = self.route['session'], str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as temp:
+            cli = Path(temp) / 'fake-queue'
+            cli.write_text('#!/bin/sh\nsleep 0.4\n'
+                           f'printf "Queued message {item} for thread %s.\\n" "$5"\n')
+            cli.chmod(0o700)
+            stderr = io.StringIO()
+            with patch.object(codex_queue, 'check_route'), patch.object(codex_queue, 'CLI', cli), \
+                    patch.object(codex_preview, 'PROGRESS_SECONDS', .05), \
+                    contextlib.redirect_stderr(stderr):
+                receipt = codex_queue.deliver(self.route, thread, self.message_id, False)
+        self.assertEqual(receipt['queued_id'], item)
+        lines = stderr.getvalue().splitlines()
+        self.assertGreaterEqual(len(lines), 2)
+        self.assertTrue(all(line.startswith('agent-bridge: codex queue submit still running (') for line in lines))
+        self.assertNotIn(thread, stderr.getvalue())
+
+    def test_queue_cli_never_cut_on_time_and_checks_receipt_after_exit(self):
+        process = Mock(returncode=0)
+        process.poll.return_value = 0
+        thread = self.route['session']
+        process.communicate.side_effect = [subprocess.TimeoutExpired('PRIVATE', 1)] * 3 + [('PRIVATE OUTPUT', None)]
         with patch.object(codex_queue, 'check_route'), patch.object(
-                codex_queue.subprocess, 'Popen', return_value=process):
+                codex_queue.subprocess, 'Popen', return_value=process), \
+                patch.object(codex_preview, 'progress') as progress:
             with self.assertRaises(codex_live.DeliveryError) as raised:
-                codex_queue.deliver(self.route, self.route['session'], self.message_id, 1, False)
+                codex_queue.deliver(self.route, thread, self.message_id, False)
         self.assertTrue(raised.exception.uncertain)
         self.assertEqual(str(raised.exception), codex_queue.UNKNOWN)
+        self.assertEqual(progress.call_count, 3)
+        self.assertEqual(process.communicate.call_count, 4)
+        process.kill.assert_not_called()
+
+    def test_cancelled_queue_cli_is_reaped_and_left_uncertain(self):
+        process = Mock()
+        process.poll.return_value = None
+        process.communicate.side_effect = KeyboardInterrupt
+        with patch.object(codex_queue, 'check_route'), patch.object(
+                codex_queue.subprocess, 'Popen', return_value=process):
+            with self.assertRaises(KeyboardInterrupt):
+                codex_queue.deliver(self.route, self.route['session'], self.message_id, False)
         process.kill.assert_called_once_with()
         process.wait.assert_called_once_with(timeout=1)
 
@@ -251,7 +286,7 @@ class CodexLiveTests(unittest.TestCase):
         with patch.object(codex_queue, 'check_route', side_effect=ValueError('PRIVATE PATH')), patch.object(
                 codex_queue.subprocess, 'Popen') as launch:
             with self.assertRaises(codex_live.DeliveryError) as raised:
-                codex_queue.deliver(self.route, self.route['session'], self.message_id, 1, False)
+                codex_queue.deliver(self.route, self.route['session'], self.message_id, False)
             self.assertFalse(raised.exception.uncertain)
             self.assertEqual(str(raised.exception), codex_queue.UNAVAILABLE)
             launch.assert_not_called()
