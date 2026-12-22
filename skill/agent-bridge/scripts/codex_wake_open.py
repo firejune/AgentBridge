@@ -17,11 +17,12 @@ import codex_preview
 import codex_queue
 
 APP_SIGNATURE = codex_queue.SIGNATURE.replace('identifier "codex"', 'identifier "com.openai.codex"')
-QUEUE_HELP_TIMEOUT = 10
-WAKE_CAPABILITY_TIMEOUT = 2 * codex_queue.MAX_PROBE_TIMEOUT + QUEUE_HELP_TIMEOUT
-QUEUED_WAKE_TIMEOUT = WAKE_CAPABILITY_TIMEOUT + 10  # leave time for the opener
-PREFLIGHT_TIMEOUT = (WAKE_CAPABILITY_TIMEOUT + codex_preview.CONFIG_TIMEOUT
-                     + 3 * codex_queue.MAX_PROBE_TIMEOUT + codex_queue.HOLDER_RECHECK_SECONDS + 5)
+# The read-only capability and owner checks run to completion (#380). Only the `open` request
+# that asks Desktop to wake a thread keeps a bound.
+OPEN_WAKE_TIMEOUT = 10
+# Socket allowance callers add for a queued wake after acceptance. It does not bound the
+# read-only checks above; a check slower than this can outlast a waiting client's socket.
+QUEUED_WAKE_TIMEOUT = 80
 MARKER = 'AB_WAKE_TEST_OK'
 PROMPT = (
     'Human-authorized Agent Bridge Desktop wake validation. '
@@ -68,33 +69,9 @@ def budget(timeout):
     return remaining
 
 
-def _preflight_probe(label, call, remaining, *args, limit=None):
-    timeout = remaining()
-    if limit is not None:
-        timeout = min(timeout, limit)
-    try:
-        result = call(*args, timeout=timeout)
-    except codex_queue.ProbeTimeout as error:
-        raise WakeError(f'Codex Desktop {label} timed out ({error.detail})') from None
-    except subprocess.TimeoutExpired:
-        raise WakeError(f'Codex Desktop {label} timed out after {timeout:.2f} s') from None
-    try:
-        remaining()
-    except WakeError:
-        raise WakeError(f'Codex Desktop {label} timed out after {timeout:.2f} s') from None
-    return result
-
-
-def _owner(queue, remaining, *, thread=None, unloaded_ok=False):
+def _owner(queue, *, thread=None, unloaded_ok=False):
     codex_preview.require_owned_store(queue)
-
-    def read(argv, timeout=None):
-        try:
-            left = remaining()
-        except WakeError:
-            left = 0
-        return codex_queue.probe_output(argv, timeout=left if timeout is None else min(timeout, left))
-
+    read = codex_queue.probe_output
     try:
         owner = codex_queue.desktop_queue_owner(queue, read, explain=True, recheck_read=read,
                                                 include_command=True, thread=thread, unloaded_ok=unloaded_ok)
@@ -105,10 +82,10 @@ def _owner(queue, remaining, *, thread=None, unloaded_ok=False):
     return owner
 
 
-def _verify_wake_capabilities(remaining):
+def _verify_wake_capabilities():
     """Authenticate the app and its CLI, then read their queue wake declarations."""
     app = codex_queue.APP
-    _preflight_probe('app signature check', codex_queue.verify_signature, remaining, app, APP_SIGNATURE)
+    codex_queue.verify_signature(app, APP_SIGNATURE)
     try:
         with (app / 'Contents/Info.plist').open('rb') as source:
             metadata = plistlib.load(source)
@@ -120,10 +97,8 @@ def _verify_wake_capabilities(remaining):
             and 'codex' in entry['CFBundleURLSchemes'] for entry in url_types):
         raise WakeError('The signed Codex Desktop app does not declare the codex URL scheme')
 
-    _preflight_probe('CLI signature check', codex_queue.verify_signature, remaining,
-                     codex_queue.CLI_BUNDLE, codex_queue.SIGNATURE)
-    queue_help = _preflight_probe('queue help check', codex_queue.checked_output, remaining,
-                                  [str(codex_queue.CLI), 'queue', '--help'], limit=QUEUE_HELP_TIMEOUT)
+    codex_queue.verify_signature(codex_queue.CLI_BUNDLE, codex_queue.SIGNATURE)
+    queue_help = codex_queue.checked_output([str(codex_queue.CLI), 'queue', '--help'], timeout=None)
     # Clap renders option declarations in the Options section, at columns 2 and 6.
     options = re.search(r'^Options:[ \t]*\n(.*?)(?=^\S|\Z)', queue_help, re.MULTILINE | re.DOTALL)
     declarations = re.findall(r'^  (?:    |-[A-Za-z0-9], )?(--[a-z0-9-]+)(?=[ \t]|$)',
@@ -144,20 +119,19 @@ def _open_wake_url(thread, timeout):
                    timeout=timeout, check=True)
 
 
-def prepare(timeout=PREFLIGHT_TIMEOUT):
-    """Validate the sole supported local app and default owner/store before creation."""
-    remaining = budget(timeout)
+def prepare():
+    """Validate the sole supported local app and default owner/store before creation.
+
+    Every check here is read-only and runs to completion; only its result refuses (#380).
+    """
     try:
         state, queue = codex_queue.default_stores()
-        version, build = _verify_wake_capabilities(remaining)
-        # The existing public config reader has a bounded independent budget.
-        # The config read gets its own budget, bounded by what is left of the preflight deadline.
-        if codex_preview.state_path(str(codex_queue.CLI), min(remaining(), codex_preview.CONFIG_TIMEOUT)) != state:
+        version, build = _verify_wake_capabilities()
+        if codex_preview.state_path(str(codex_queue.CLI)) != state:
             raise WakeError(CONTEXT_ERROR)
         codex_preview.require_owned_store(state)
         # ChatGPT Dot may share the queue; the new thread's writer lock is checked after its turn (#371).
-        owner = _owner(queue, remaining, unloaded_ok=True)
-        remaining()
+        owner = _owner(queue, unloaded_ok=True)
         return Desktop(state, queue, owner, version, build)
     except WakeError:
         raise
@@ -174,22 +148,23 @@ def _uuid(value):
         return False
 
 
-def request_queued_wake(thread, timeout=QUEUED_WAKE_TIMEOUT):
-    """Request one Desktop wake for an exact thread after queue acceptance."""
+def request_queued_wake(thread, timeout=OPEN_WAKE_TIMEOUT):
+    """Request one Desktop wake for an exact thread after queue acceptance.
+
+    The capability checks run to completion (#380); `timeout` bounds only the `open` request.
+    """
     if not _uuid(thread):
         raise WakeError('Invalid Codex Desktop wake thread identity')
-    remaining = budget(timeout)
     try:
-        _verify_wake_capabilities(remaining)
+        _verify_wake_capabilities()
     except WakeError:
         raise
     except (OSError, ValueError, subprocess.SubprocessError):
         raise WakeError('The signed Codex Desktop capabilities could not be verified for queue wake') from None
     try:
-        _open_wake_url(thread, remaining())
+        _open_wake_url(thread, timeout)
     except (OSError, subprocess.SubprocessError):
         raise WakeError('The Codex Desktop wake request could not be confirmed') from None
-    remaining()
 
 
 def _saved_rollout(state, route):
@@ -402,14 +377,14 @@ def adopt(preflight, route, expected_model, timeout):
             source.seek(initial.st_size - 1)
             if source.read(1) != b'\n' or os.fstat(source.fileno()).st_size != initial.st_size:
                 raise WakeError(TARGET_ERROR)
-            if _owner(preflight.queue, remaining, thread=thread, unloaded_ok=True) != preflight.owner:
+            if _owner(preflight.queue, thread=thread, unloaded_ok=True) != preflight.owner:
                 raise WakeError(CONTEXT_ERROR)
             proof = PROMPT + str(uuid.uuid4())
             codex_queue.enqueue(thread, proof, remaining())
             _open_wake_url(thread, remaining())
             result = _tail(source, path, initial, _Attestation(thread, cwd, expected_model, proof), remaining)
             # The Desktop that ran the proven turn now holds the thread's writer lock alone.
-            if (_owner(preflight.queue, remaining, thread=thread) != preflight.owner
+            if (_owner(preflight.queue, thread=thread) != preflight.owner
                     or _saved_rollout(preflight.state, route) != (cwd, path)):
                 raise WakeError(CONTEXT_ERROR)
             remaining()

@@ -2513,7 +2513,8 @@ def queue_self_archive(route, deadline):
 
 
 def check_self_archive_queue(route, deadline):
-    codex_queue.check_available(route, deadline=deadline)
+    # The read-only queue checks run to completion; `deadline` bounds the waiting steps (#380).
+    codex_queue.check_available(route)
     if 'closing_reviewed_descendants' in route:
         codex_archive.check_cascade_quiescence(route, deadline, clock=time.monotonic)
     else:

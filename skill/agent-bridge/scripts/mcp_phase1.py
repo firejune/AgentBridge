@@ -25,7 +25,6 @@ import uuid
 import broker
 import codex_live
 import codex_queue
-from codex_wake_open import QUEUED_WAKE_TIMEOUT
 import delivery
 import models
 import reopen
@@ -47,8 +46,9 @@ TRANSPORT_AGENTS = {'claude-peer': 'claude', 'agy': 'agy', 'codex': 'codex'}
 ACTIVE = ('accepted', 'running', 'unknown')
 MAX_ADOPTED_PROJECTS = 8   # inbox_route_prefixes keys (issue #186).
 POST_TIMEOUT = 15  # Give broker send time to complete under host scheduling delays.
-# Let an admitted queue delivery finish its checks, wake, and broker I/O at shutdown.
-WORKER_SHUTDOWN_TIMEOUT = codex_queue.QUEUE_CHECK_TIMEOUT + QUEUED_WAKE_TIMEOUT + 80
+# Let an admitted queue delivery finish its checks, wake, and broker I/O at shutdown. The read-only
+# queue checks have no limit (#380); a worker still in one after this keeps the ledger locked.
+WORKER_SHUTDOWN_TIMEOUT = 425
 MAX_ADOPTED_PREFIXES = 8   # Prefixes per inbox_route_prefixes project.
 # Exact broker wire refusals only. The production E31 embedded broker predates
 # TTL mode, so the facade must not depend on newer broker module constants.

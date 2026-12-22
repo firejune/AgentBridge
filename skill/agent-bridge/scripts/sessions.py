@@ -88,8 +88,12 @@ def stop_process(process):
 
 
 class CodexClient:
-    def __init__(self, executable='codex', mode='auto', timeout=10, experimental=False):
+    def __init__(self, executable='codex', mode='auto', timeout=10, experimental=False, *,
+                 on_wait=None, wait_interval=15):
+        # timeout=None waits for each reply without a limit and calls on_wait() every
+        # wait_interval seconds while it waits (read-only probes, #380).
         self.executable, self.timeout = resolve_codex_executable(executable), timeout
+        self.on_wait, self.wait_interval = on_wait, wait_interval
         self.warning = None
         self.experimental = experimental
         try:
@@ -130,7 +134,7 @@ class CodexClient:
         self.sequence += 1
         request_id = self.sequence
         self.write({'id':request_id,'method':method,'params':params})
-        deadline = time.monotonic() + self.timeout
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
         while True:
             while b'\n' in self.buffer:
                 line, self.buffer = self.buffer.split(b'\n',1)
@@ -147,9 +151,15 @@ class CodexClient:
                 if not isinstance(obj.get('result'),dict):
                     raise DiscoveryError(f'Codex {method}: missing result')
                 return obj['result']
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not self.selector.select(remaining):
-                raise CodexRpcTimeout(f'Codex {method} timed out')
+            if deadline is None:
+                if not self.selector.select(self.wait_interval):
+                    if self.on_wait is not None:
+                        self.on_wait()
+                    continue
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not self.selector.select(remaining):
+                    raise CodexRpcTimeout(f'Codex {method} timed out')
             chunk = os.read(self.process.stdout.fileno(),65536)
             if not chunk:
                 self.errors.seek(0)

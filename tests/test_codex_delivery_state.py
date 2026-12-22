@@ -3,9 +3,12 @@ from contextlib import redirect_stdout
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from unittest.mock import patch
 import uuid
@@ -127,18 +130,20 @@ class CodexDeliveryHealthTests(unittest.TestCase):
         self.assertEqual(checked.call_count, 2)
         self.assertTrue(all(0 < value <= bridge.CODEX_HEALTH_SECONDS for value in timeouts), timeouts)
         self.client.assert_called_once_with(timeout=bridge.CODEX_HEALTH_SECONDS / 4)
+        self.owner.side_effect = self.real_owner
         with patch.object(bridge.time, 'monotonic', side_effect=[0, 99, 99, 99]), \
                 patch.object(codex_queue, 'checked_output') as checked:
             self.assertEqual(bridge.codex_delivery_health(),
-                             {'path': 'unavailable',
-                              'reason': 'queue owner check timed out: budget exhausted before start '
-                                        '(budget 0.00 s, elapsed 0.00 s)'})
+                             {'path': 'checking',
+                              'reason': 'queue owner check still running '
+                                        '(lsof (whole-host scan: lsof -t -- FILE), 99.0 s)'})
         checked.assert_not_called()
 
-    def test_owner_timeout_reports_the_stage_without_process_details(self):
+    def test_a_slow_owner_check_reports_checking_with_its_stage_without_process_details(self):
+        # #380: ping keeps its short bound, and a check past it is still running, not unavailable.
         self.absent()
         self.owner.side_effect = self.real_owner
-        prefix = 'queue owner check timed out'
+        prefix = 'queue owner check still running'
         for index, stage in enumerate(('lsof (whole-host scan: lsof -t -- FILE)', 'holder ps', 'parent ps')):
             with self.subTest(stage=stage):
                 replies = iter(('4242\n', f'{os.getuid()} 1777 {codex_queue.CLI} app-server\n'))
@@ -162,9 +167,9 @@ class CodexDeliveryHealthTests(unittest.TestCase):
                       patch.object(codex_queue, 'checked_output', side_effect=checked)):
                     health = bridge.codex_delivery_health()
                 reason = health['reason']
-                self.assertEqual(health['path'], 'unavailable')
+                self.assertEqual(health['path'], 'checking')
                 self.assertTrue(reason.startswith(prefix))
-                self.assertEqual(reason, f'{prefix}: {stage} (budget {budgets[-1]:.2f} s, elapsed 0.70 s)')
+                self.assertRegex(reason, rf'^{prefix} \({re.escape(stage)}, \d+\.\d s\)$')
                 for private in ('/private/queue', '/bin/ps', '4242', '1777', str(codex_queue.CLI)):
                     self.assertNotIn(private, reason)
 
@@ -187,6 +192,28 @@ class PingCodexDeliveryTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertNotIn('codex_delivery', result)
         check.assert_called_once_with()
+
+    def test_a_slow_close_operator_dry_run_reports_checking_without_blocking_ping(self):
+        # #380: the dry run makes the unbounded queue checks; ping reports it still running.
+        release = threading.Event()
+        self.addCleanup(release.set)
+        operator = {'operator': {'route': {'transport': 'codex', 'session': str(uuid.uuid4())}}}
+
+        def slow_dry_run(*_, **kwargs):
+            self.assertTrue(kwargs['dry_run'])
+            release.wait(30)
+            return {'sent': False}
+
+        args = bridge.argparse.Namespace(socket='test.sock')
+        with patch.object(bridge.broker, 'request', return_value=operator), \
+                patch.object(codex_live, 'deliver', side_effect=slow_dry_run):
+            started = time.monotonic()
+            health = bridge.close_operator_health(args, wait=0.1)
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertEqual(health['state'], 'checking')
+            self.assertRegex(health['reason'], r'^operator check still running \(\d+\.\d s\)$')
+            release.set()
+            self.assertEqual(bridge.close_operator_health(args, wait=5), {'state': 'ok', 'reason': None})
 
 
 if __name__ == '__main__':
