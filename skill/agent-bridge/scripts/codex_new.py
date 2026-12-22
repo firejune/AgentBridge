@@ -550,6 +550,9 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
             message = str(error)
         else:
             message = 'Codex creation/adoption failed; do not create another thread automatically'
+            if isinstance(error, (codex_queue.QueueUnavailable, subprocess.SubprocessError)):
+                # Keep the probe's stage and budget so a timeout under load reads as one (#379).
+                message += f' ({error})'
         failure = CreationError(message, attempt.attempted, attempt.sid, attempt.adopted, attempt.stage, result=result)
         failure.cancelled = isinstance(error, KeyboardInterrupt)
         raise failure from None
