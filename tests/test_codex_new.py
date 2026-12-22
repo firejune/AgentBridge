@@ -955,7 +955,7 @@ class NewCodexTests(unittest.TestCase):
 
     def test_queue_probe_failure_keeps_its_cause(self):
         endpoint = codex_live.EndpointUnavailable
-        timeout = codex_wake_open.codex_queue.OwnerProbeTimeout('lsof', 10, 10.4)
+        timeout = codex_wake_open.codex_queue.OwnerProbeStillRunning('lsof')
         cases = [(timeout, str(timeout)),
                  (codex_wake_open.codex_queue.QueueOwnerUnavailable('two holders'), 'two holders'),
                  (RuntimeError('private detail'), None)]
