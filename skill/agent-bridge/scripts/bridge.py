@@ -1544,7 +1544,7 @@ def usage_command(args):
             print(usage.format_events(summary, summary['announcements']), flush=True)
     elif args.json:
         cutoff = moment-usage.parse_since(args.since)
-        payload = {k: v for k, v in summary.items() if k != 'summaries'}
+        payload = {k: v for k, v in summary.items() if k not in ('summaries', 'claude_ide')}
         if recommendation is not None:
             payload['recommend'] = recommendation
         hidden = {('claude', h['limit_id'], h['slot']) for h in (summary.get('claude_report') or {}).get('hidden', [])}

@@ -1712,6 +1712,68 @@ class RecommendationTests(unittest.TestCase):
         row = next(r for r in result['ranking'] if r['pool'] == 'codex')
         self.assertEqual((row['state'], row['reason']), ('unknown', 'weekly reading failed'))
 
+    def claude_ide(self, account='test-ide-account', short=10, weekly=22, now=T0):
+        store = usage.UsageStore(self.state / 'usage', provider='claude')
+        windows = dict(five_hour=(short, timedelta(hours=4)), seven_day=(weekly, timedelta(hours=10)))
+        reading = dict(observed=usage.utc(now), source=usage.CLAUDE_SOURCES['ide'], account=usage.account_key(account),
+                       utilization={key: dict(utilization=used, resets_at=usage.utc(T0 + reset))
+                                    for key, (used, reset) in windows.items() if used is not None})
+        usage.sample(store, lambda: dict(desktop=dict(error='desktop history not found'), ide=reading),
+                     lambda: now, normalizer=usage.normalize_claude)
+
+    def ranked(self, now=T0):
+        result = json.loads(self.cli('--json', now=now))
+        self.assertNotIn('claude_ide', result)
+        return result['recommend']['pool'], {row['pool']: row for row in result['recommend']['ranking']}
+
+    def test_the_ide_login_is_ranked_beside_another_session_login(self):
+        self.codex()
+        self.claude()
+        self.claude_ide()
+        pool, rows = self.ranked()
+        self.assertEqual(pool, 'claude-ide')
+        self.assertEqual(rows['claude-ide'], dict(
+            pool='claude-ide', state='eligible', reason=None, score=90 - 4 / 5 * 100, short=90 - 4 / 5 * 100,
+            weekly=78 - 10 / 168 * 100, remaining_percent=78, resets_at=usage.utc(T0 + timedelta(hours=10))))
+        self.assertAlmostEqual(rows['claude']['remaining_percent'], 35)
+        text = self.cli()
+        self.assertTrue(text.startswith('recommend: claude-ide (claude-ide +10.0 [7d +72.0, 5h +10.0]'), text)
+        self.assertNotIn('claude/ide', text)  # Ranked, but another login's table rows stay hidden.
+        self.assertNotIn('claude_ide', json.loads(self.cli('--json', '--provider', 'claude')))
+
+    def test_one_login_on_both_surfaces_is_ranked_once(self):
+        self.claude()
+        self.claude_ide(account=REPORT_ACCOUNT)
+        _, rows = self.ranked()
+        self.assertEqual(rows['claude']['state'], 'eligible')
+        self.assertNotIn('claude-ide', rows)
+
+    def test_the_ide_login_is_ranked_without_a_fresh_session_report(self):
+        self.claude_ide()
+        pool, rows = self.ranked()
+        self.assertEqual((pool, rows['claude']['state']), ('claude-ide', 'unknown'))
+        self.claude(now=T0 - timedelta(hours=2))
+        pool, rows = self.ranked()
+        self.assertEqual((pool, rows['claude']['reason']), ('claude-ide', 'no session report within 1h'))
+
+    def test_the_ide_windows_of_two_logins_are_never_scored_together(self):
+        self.claude_ide(account='test-old-login')
+        self.claude_ide(weekly=None, now=T0 + timedelta(minutes=1))
+        pool, rows = self.ranked(T0 + timedelta(minutes=1))
+        self.assertIsNone(pool)
+        self.assertEqual((rows['claude-ide']['state'], rows['claude-ide']['reason']), ('unknown', 'weekly reading missing'))
+
+    def test_the_ide_login_follows_the_same_exclusions(self):
+        self.claude()
+        self.claude_ide(short=91)
+        self.assertEqual(self.ranked()[1]['claude-ide']['state'], 'excluded')
+        self.claude_ide(weekly=100, now=T0 + timedelta(minutes=1))
+        self.assertEqual(self.ranked(T0 + timedelta(minutes=1))[1]['claude-ide']['reason'], 'weekly quota exhausted')
+        store = usage.UsageStore(self.state / 'usage', provider='claude')
+        usage.sample(store, lambda: None, lambda: T0 + timedelta(minutes=2), normalizer=usage.normalize_claude)
+        row = self.ranked(T0 + timedelta(minutes=3))[1]['claude-ide']
+        self.assertEqual((row['state'], row['reason']), ('unknown', 'weekly reading failed'))
+
     def test_claude_does_not_rank_weekly_from_previous_login(self):
         self.claude(weekly=1)
         new_login = dict(self.env, CLAUDE_CODE_ACCOUNT_UUID='test-other-account')

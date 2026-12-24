@@ -425,7 +425,19 @@ def claude_current(summary, records, now):
     account are dropped and counted, so a figure of another login never reads as ours.
     A report past CLAUDE_REPORT_FRESH_SECONDS no longer says which login is current:
     nothing is hidden or marked then, or an old report would hide live figures (#386).
+    `claude_ide` keeps the Claude Code login's rows for recommend(), hidden or not (#391):
+    only the account its latest read saw, so two logins' windows never make one score.
     """
+    latest, ide_account = {}, None
+    for item in records:  # Store order is read order, as in current_account().
+        if item['status'] != 'failed':
+            latest[item['limit_id'], item['slot']] = item.get('account')
+            if item['limit_id'] == 'ide':
+                ide_account = item.get('account')
+    ide = {row['slot']: row for row in summary['buckets']
+           if row['limit_id'] == 'ide' and latest.get(('ide', row['slot'])) == ide_account}
+    if ide:
+        summary['claude_ide'] = ide
     reports = [r for r in records if r.get('source') == CLAUDE_REPORT_SOURCE and r['status'] != 'failed']
     if not reports:
         return summary
@@ -435,16 +447,14 @@ def claude_current(summary, records, now):
                                     fresh=age <= CLAUDE_REPORT_FRESH_SECONDS, hidden=[])
     if not summary['claude_report']['fresh']:
         return summary
-    latest = {}
-    for item in records:  # Store order is read order, as in current_account().
-        if item['status'] != 'failed':
-            latest[item['limit_id'], item['slot']] = item.get('account')
     shown, hidden = [], summary['claude_report']['hidden']
     for row in summary['buckets']:
         if latest.get((row['limit_id'], row['slot'])) == newest['account']:
             shown.append(dict(row, current=True))
         else:
             hidden.append(dict(limit_id=row['limit_id'], slot=row['slot']))
+    if ide and ide_account == newest['account']:
+        del summary['claude_ide']  # One login has one limit: the session report already ranks it.
     shown.sort(key=lambda row: row['limit_id'] != CLAUDE_REPORT_ID)  # Stable: the report's rows first.
     summary['buckets'] = shown
     return summary
@@ -1114,7 +1124,11 @@ def assess_recommendation(pool, weekly, short, now):
 
 
 def recommend(summary, now):
-    """Rank provider pools using only the already filtered subscription summary."""
+    """Rank provider pools using only the already filtered subscription summary.
+
+    `claude` is the login of the newest session report. `claude-ide` is the Claude Code
+    login (IDE extension and CLI), listed only when it has readings and is not that login (#391).
+    """
     rows = {(r['provider'], r['limit_id'], r['slot']): r for r in summary['buckets']
             if r['provider'] != 'claude' or r.get('current')}
     codex_weekly = next((r for r in rows.values() if r['provider'] == 'codex'
@@ -1128,6 +1142,9 @@ def recommend(summary, now):
                for pool, weekly, short_key in pools]
     if (summary.get('claude_report') or {}).get('fresh') is False:
         ranking[0]['reason'] = 'no session report within 1h'  # No row is current, so its weekly reading is missing.
+    ide = summary.get('claude_ide')
+    if ide:
+        ranking.append(assess_recommendation('claude-ide', ide.get('secondary'), ide.get('primary'), now))
     ranking.sort(key=lambda row: (row['score'] is None, -(row['score'] or 0), row['pool']))
     return dict(pool=ranking[0]['pool'] if ranking[0]['state'] == 'eligible' else None, ranking=ranking)
 
@@ -1421,7 +1438,7 @@ def query(state_dir, since='6h', provider='codex', now=None):
             announcements=[a for item in summaries for a in item['announcements']],
             summaries=summaries,
         )
-        combined.update({'claude_report': item['claude_report'] for item in summaries if 'claude_report' in item})
+        combined.update({key: item[key] for item in summaries for key in ('claude_report', 'claude_ide') if key in item})
         return all_records, combined, now
     if provider not in PROVIDERS:
         raise ValueError(f'Collected providers are {", ".join(PROVIDERS)}')
