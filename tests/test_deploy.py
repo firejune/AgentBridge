@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import deploy
@@ -240,11 +241,11 @@ class DryRunAndRefusalTests(DeployFixture):
 
 
 class RealRunTests(DeployFixture):
-    def deploy_with_broker_drop(self, *, before_start=(), after_start=()):
+    def deploy_with_broker_drop(self, *, before_start=(), after_start=(), session='fixture-session'):
         routes = self.layout.state / 'routes.json'
         saved = {'version': 1, 'channels': [], 'endpoints': [
             {'project': 'demo', 'name': 'desktop', 'transport': 'claude-peer',
-             'session': 'fixture-session', 'cwd': str(self.layout.state)}]}
+             'session': session, 'cwd': str(self.layout.state)}]}
         routes.write_text(json.dumps(saved))
         log = self.layout.state / 'service.stderr.log'
         launchctl = self.system.launchctl
@@ -296,6 +297,52 @@ class RealRunTests(DeployFixture):
                 self.assertFalse(result['routes_preserved'])
                 self.assertEqual(result.get('routes_dropped_expected', []), [])
                 self.assertEqual(result['error'], 'routes changed')
+
+    def deploy_dropping_claude(self, copies, *, logged=True, live=False):
+        """Deploy while the broker drops a claude-peer route; `copies` are Desktop metadata files, None = no folder."""
+        old = '11111111-1111-4111-8111-111111111111'
+        reason = deploy.UNSAVED_DESKTOP_REASON
+        drop = dict(routing_drop='endpoint', index=0, project='demo', name='desktop', reason=reason)
+        with tempfile.TemporaryDirectory() as folder:
+            desktop, config = Path(folder) / 'desktop', Path(folder) / 'config'
+            (config / 'sessions').mkdir(parents=True)
+            if live:
+                (config / 'sessions' / f'{os.getpid()}.json').write_text(json.dumps({'sessionId': old}))
+            for index, text in enumerate(copies or ()):
+                (desktop / str(index)).mkdir(parents=True)
+                (desktop / str(index) / 'local_aa.json').write_text(text if isinstance(text, str) else json.dumps(text))
+            if copies == ():
+                desktop.mkdir()
+            with mock.patch.dict(os.environ, CLAUDE_DESKTOP_SESSIONS_DIR=str(desktop), CLAUDE_CONFIG_DIR=str(config)):
+                return self.deploy_with_broker_drop(after_start=(drop,) if logged else (), session=old)
+
+    def test_broker_restart_can_drop_a_claude_session_proven_ended(self):
+        old, new = '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'
+        cleared = {'sessionId': 'local_aa', 'cliSessionId': new, 'priorCliSessionIds': [old]}
+        other = {'sessionId': 'local_aa', 'cliSessionId': new}
+        for copies, reason in (([cleared, cleared], 'Claude Desktop replaced this session (/clear)'),
+                               ([other], deploy.UNSAVED_DESKTOP_REASON)):
+            with self.subTest(reason=reason):
+                self.setUp()
+                code, result = self.deploy_dropping_claude(copies)
+                self.assertEqual(code, 0, self.lines)
+                self.assertTrue(result['routes_preserved'])
+                self.assertEqual(result['routes_dropped_expected'], [dict(project='demo', name='desktop', reason=reason)])
+
+    def test_broker_restart_rejects_a_claude_drop_without_proof(self):
+        old, new = '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'
+        cleared = {'sessionId': 'local_aa', 'cliSessionId': new, 'priorCliSessionIds': [old]}
+        other = {'sessionId': 'local_aa', 'cliSessionId': new}
+        for name, copies, options in (
+                ('missing folder', None, {}), ('empty folder', (), {}), ('unreadable file', [other, '{'], {}),
+                ('still current', [{'sessionId': 'local_aa', 'cliSessionId': old}], {}),
+                ('mentioned elsewhere', [{**other, 'renamedField': old}], {}),
+                ('copies disagree', [cleared, other], {}),
+                ('live process', [other], dict(live=True)), ('not logged', [cleared], dict(logged=False))):
+            with self.subTest(name):
+                self.setUp()
+                code, result = self.deploy_dropping_claude(copies, **options)
+                self.assertEqual((code, result['error']), (1, 'routes changed'), self.lines)
 
     def test_full_deploy_moves_everything_in_the_recorded_order_and_writes_a_receipt(self):
         self.assertEqual(self.run_deploy(), 0, self.lines)
