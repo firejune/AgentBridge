@@ -124,6 +124,10 @@ status 1 and prints the rollback command.
   It also counts missing-workspace drops in `routes_dropped_workspace_missing`.
   An archived Claude Desktop endpoint is an expected drop when the broker's startup
   log (`bridge.state/service.stderr.log`) records the archive for that exact endpoint.
+  When the log says the Claude session is not live and has no saved Desktop session, the
+  deploy checks Desktop's metadata itself. The drop is expected only when Desktop replaced
+  the session after `/clear`, or when no process runs it and no metadata file mentions it.
+  A missing, empty or partly unreadable metadata folder fails verification.
   An unexplained endpoint drop fails verification.
   A previously registered Codex route can survive a missing workspace when Codex metadata
   confirms the exact session UUID and canonical workspace path. Missing, incomplete, or

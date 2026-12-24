@@ -973,6 +973,27 @@ def claude_desktop_successor(sid, sessions_dir=None, desktop_dir=None):
     return {'session': successor, 'host_session_id': host}
 
 
+def claude_session_unsaved(sid, sessions_dir=None, desktop_dir=None):
+    """True when nothing runs `sid` and no Desktop metadata file mentions it, after reading them all (#389).
+
+    A folder that is missing, empty or not fully readable proves nothing about the session."""
+    sid = str(uuid.UUID(sid))
+    if not claude_process_gone(sid, sessions_dir):
+        return False
+    root = Path(desktop_dir) if desktop_dir else claude_desktop_sessions_dir()
+    read = 0
+    try:
+        for path in desktop_metadata_paths(root):
+            raw = path.read_bytes()
+            json.loads(raw)
+            if sid.encode() in raw:
+                return False
+            read += 1
+    except (OSError, ValueError):
+        return False
+    return read > 0
+
+
 def cleared_claude_desktop_close(sid, error, archive=False, sessions_dir=None, desktop_dir=None):
     """Close result for a session Desktop replaced after /clear; raises `error` with the missing proof."""
     try:
