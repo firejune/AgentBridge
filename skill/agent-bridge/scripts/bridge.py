@@ -362,6 +362,52 @@ def registration(args):
     return observation
 
 
+def register_route(args):
+    """Register, or move a claude-peer route whose session Claude Desktop replaced after /clear (#385)."""
+    try:
+        return broker.request(args.socket, request_fields(args))
+    except ValueError as error:
+        if args.transport != 'claude-peer' or str(error) != broker.REGISTER_CONFLICT_ERROR:
+            raise
+    session = str(uuid.UUID(args.session))
+    current = registered_route(args)
+    if (current['transport'] != 'claude-peer'
+            or Path(current['cwd']) != Path(args.cwd).expanduser().resolve()
+            or args.executable is not None and args.executable != current['executable']):
+        reason = 'It is registered with another transport, workspace or executable'
+    else:
+        try:
+            successor = sessions.claude_desktop_successor(current['session'])['session']
+        except sessions.DiscoveryError as error:
+            reason = f'It is bound to Claude session {current["session"]}, not proven replaced by /clear: {error}'
+        else:
+            if successor == session:
+                return move_to_successor(args, current, session)
+            reason = f'Claude Desktop replaced its session {current["session"]} with {successor}, not {session}'
+    raise ValueError(f'{broker.REGISTER_CONFLICT_ERROR}. {reason}. To release the name, run close {args.name} '
+                     f'--project {args.project}; that also ends its session if it is '
+                     'still running. If the session is paused, archive it in Claude Desktop first')
+
+
+def move_to_successor(args, current, session):
+    try:
+        return broker.request(args.socket, {'op': 'register-successor', 'project': args.project, 'name': args.name,
+                                            'session': session, 'expected_route': current})
+    except ValueError as error:
+        if str(error) != 'Unknown operation':
+            raise
+        raise ValueError(f'{broker.REGISTER_CONFLICT_ERROR}. The running broker cannot move a cleared Claude '
+                         'route; upgrade it and register again') from None
+
+
+def require_no_owned_channel(args):
+    """Refuse before the retro is written; the broker checks again when it removes the route."""
+    owned = sorted(item['name'] for item in broker.request(args.socket, {'op': 'channels', 'project': args.project})
+                   if item['active'] and item['owner'] == args.name)
+    if owned:
+        raise ValueError(f'{args.name!r} owns active channel(s) {", ".join(owned)}; close or hand them off first')
+
+
 def broker_state_dir(args):
     return Path(getattr(args, 'state_dir', None) or Path(args.socket).expanduser().absolute().with_suffix('.state'))
 
@@ -700,6 +746,10 @@ def find_self_archive_reservation(args, expected):
 
 
 def close_worktree(args, result, route):
+    if args.remove_worktree and result.get('status') == 'superseded':
+        result['worktree'] = {'path': route['cwd'], 'branch': None, 'removed': False,
+                              'reason': f'session {result["successor_session"]} continues this conversation here'}
+        return result
     if (args.remove_worktree and result.get('closed') is True and result.get('route_removed') is True
             and (not (args.archive or args.finish) or result.get('archived') is True)
             and not close_incomplete(result)):
@@ -861,6 +911,9 @@ def close_registered_participant(args, address, route, *, self_archive_timeout):
         if retro is not None:
             result['retro_recorded'] = False
         return result
+    superseded = result.get('status') == 'superseded'
+    if superseded and not args.keep_route:
+        require_no_owned_channel(args)
     # Before the route is removed: a stop/repeat retro is sent from the runner's route.
     record_closing_retro(args, retro, result)
     if archive:
@@ -884,13 +937,13 @@ def close_registered_participant(args, address, route, *, self_archive_timeout):
         request = {'op': 'unregister', **address}
         if archive:
             request.update(op='unregister-archived', expected_route=route, archived=True)
-        elif route['transport'] == 'codex' or args.remove_worktree:
+        elif route['transport'] == 'codex' or args.remove_worktree or superseded:
             request.update(op='unregister-if-current', expected_route=route)
         broker.request(args.socket, request)
         result['route_removed'] = True
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:
-        if not archive and not isinstance(error, ValueError):
-            raise  # Ordinary close preserves its existing I/O error behavior.
+        if superseded or not archive and not isinstance(error, ValueError):
+            raise  # Ordinary close preserves its I/O error behavior; for a cleared session the route was all there was.
         result['route_removed'] = False
         if archive:
             result['route_error'] = str(error)
@@ -1134,7 +1187,7 @@ def add_broker_commands(sub):
 
 def add_session_commands(sub):
     """Routes and the sessions behind them: register, open, model, close."""
-    p = sub.add_parser('register',help='Bind an unused project/name or retry its exact existing identity')
+    p = sub.add_parser('register',help='Bind an unused project/name, retry its exact identity, or follow a Claude Desktop session after /clear')
     p.add_argument('name')
     p.add_argument('--project',required=True)
     p.add_argument('--transport',choices=['realtime','codex','claude','claude-peer','agy'],default='realtime')
@@ -1873,7 +1926,7 @@ def register_command(args):
         require_free_registration_name(args.socket, args.project, args.name)
         new_session_policy(args, 'claude' if args.transport == 'claude-peer' else args.transport)
     observation = registration(args)  # Fills args.session and args.cwd before the request is built.
-    result = broker.request(args.socket, request_fields(args))
+    result = register_route(args)
     if observation:
         result['discovery'] = observation
     if args.transport == 'claude-peer' and result.get('session'):

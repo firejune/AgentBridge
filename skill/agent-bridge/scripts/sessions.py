@@ -1,5 +1,7 @@
 """Read session metadata or open supported desktop new-session entrypoints."""
 from datetime import datetime, timezone
+import fnmatch
+import glob
 import json
 import os
 import re
@@ -848,7 +850,48 @@ def archive_claude_desktop(host_session_id, cli_session_id=None, desktop_dir=Non
         sleep(poll)
 
 
-def archived_claude_desktop_close(sid, error, sessions_dir=None, desktop_dir=None):
+def claude_process_gone(sid, sessions_dir=None):
+    """True only when the live-session registry was read and no running process claims `sid`."""
+    root = Path(sessions_dir) if sessions_dir else claude_sessions_dir()
+    try:
+        paths = [path for path in root.iterdir() if re.fullmatch(r'\d+\.json', path.name)]
+    except OSError:
+        return False
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            record = None  # Rewritten while we looked: it proves nothing about a running process.
+        if ((not isinstance(record, dict) or record.get('sessionId') == sid)
+                and pid_alive(int(path.stem))):
+            return False
+    return True
+
+
+def desktop_metadata_paths(root, pattern='local_*.json'):
+    """Desktop metadata files below `root`. Raises OSError for a folder that cannot be listed."""
+    def refuse(error):
+        raise error
+    for folder, _, names in os.walk(root, onerror=refuse):
+        for name in fnmatch.filter(names, pattern):
+            yield Path(folder) / name
+
+
+def desktop_session_copies(root, host):
+    """Every metadata copy of one Desktop host session, or None when any copy is unreadable."""
+    copies = []
+    try:
+        for path in desktop_metadata_paths(root, f'{glob.escape(host)}.json'):
+            data = json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(data, dict):
+                return None
+            copies.append(data)
+    except (OSError, ValueError):
+        return None
+    return copies
+
+
+def archived_claude_desktop_close(sid, sessions_dir=None, desktop_dir=None):
     """Close result for a Claude Desktop session the app archived and nothing runs, else None (#352).
 
     Archiving a running Desktop session from outside is not durable: the app rewrites its copy, so
@@ -859,32 +902,93 @@ def archived_claude_desktop_close(sid, error, sessions_dir=None, desktop_dir=Non
         sid = str(uuid.UUID(sid))
     except (TypeError, ValueError, AttributeError):
         return None
-    if not str(error).startswith((f'No Claude session file has sessionId {sid}', f'Claude session {sid} is not alive')):
+    if not claude_process_gone(sid, sessions_dir):
         return None
-    try:
-        resolve_claude_peer(sid, sessions_dir)
-    except DiscoveryError:
-        pass
-    else:
-        return None  # It came back while we looked; let the caller's error stand.
     desktop = find_claude_desktop_session(sid, desktop_dir)
     if not desktop or not desktop.get('all_archived'):
         return None
     # The lookup skips unreadable files; here every copy of that host session must read archived.
     root = Path(desktop_dir) if desktop_dir else claude_desktop_sessions_dir()
-    host = desktop['host_session_id']
-    for path in root.rglob(f'{host}.json'):
-        try:
-            data = json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(data, dict) or data.get('isArchived') is not True:
-            return None
+    copies = desktop_session_copies(root, desktop['host_session_id'])
+    if not copies or any(data.get('isArchived') is not True for data in copies):
+        return None
     return {'closed': True, 'session': sid, 'host': 'claude-desktop', 'pid': None, 'resumable': True,
             'method': 'archive', 'archived': True, 'status': 'already_archived',
             'host_session_id': desktop['host_session_id'],
             'note': 'Claude Desktop already archived this session and no CLI process runs it; '
                     'nothing was terminated or written.'}
+
+
+def claude_desktop_successor(sid, sessions_dir=None, desktop_dir=None):
+    """Prove that Claude Desktop replaced CLI session `sid` (/clear), or raise why not (#385).
+
+    /clear keeps the Desktop host session and gives it a new cliSessionId; the old one stays in
+    priorCliSessionIds, anywhere in the list when the chat was cleared again. A missing process is
+    not proof: Desktop pauses idle sessions, and they come back with the same UUID. So exactly one
+    host session may name `sid`, and every metadata copy of it must be readable, list `sid` as
+    prior and agree on one other current session. Undocumented Desktop format; reads only."""
+    sid = str(uuid.UUID(sid))
+    if not claude_process_gone(sid, sessions_dir):
+        raise DiscoveryError(f'a live process may still run Claude session {sid}')
+    root = Path(desktop_dir) if desktop_dir else claude_desktop_sessions_dir()
+
+    def prior(data):
+        ids = data.get('priorCliSessionIds')
+        return isinstance(ids, list) and sid in ids
+
+    hosts = set()
+    path = root
+    try:
+        for path in desktop_metadata_paths(root):
+            raw = path.read_bytes()
+            if sid.encode() not in raw:
+                continue
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError('not an object')
+            if data.get('cliSessionId') == sid or prior(data):
+                hosts.add(path.stem)
+    except (OSError, ValueError) as error:
+        raise DiscoveryError(f'Claude Desktop metadata {path.name} is unreadable ({type(error).__name__})') from None
+    if not hosts:
+        raise DiscoveryError(f'no Claude Desktop metadata names session {sid}')
+    if len(hosts) > 1:
+        raise DiscoveryError(f'{len(hosts)} Claude Desktop sessions name CLI session {sid}; not choosing one')
+    host = hosts.pop()
+    copies = desktop_session_copies(root, host)
+    if not copies:
+        raise DiscoveryError(f'a Claude Desktop metadata copy of {host} is unreadable')
+    current = {data['cliSessionId'] if isinstance(data.get('cliSessionId'), str) else None for data in copies}
+    if sid in current:
+        raise DiscoveryError(f'Claude Desktop still has {sid} as the current session of {host}; it may only be paused')
+    if len(current) > 1 or not all(data.get('sessionId') == host and prior(data) for data in copies):
+        raise DiscoveryError(f'the Claude Desktop metadata copies of {host} disagree')
+    successor = current.pop()
+    try:
+        valid = str(uuid.UUID(successor)) == successor
+    except (TypeError, ValueError, AttributeError):
+        valid = False
+    if not valid:
+        raise DiscoveryError(f'Claude Desktop metadata of {host} names no current session')
+    return {'session': successor, 'host_session_id': host}
+
+
+def cleared_claude_desktop_close(sid, error, archive=False, sessions_dir=None, desktop_dir=None):
+    """Close result for a session Desktop replaced after /clear; raises `error` with the missing proof."""
+    try:
+        found = claude_desktop_successor(sid, sessions_dir, desktop_dir)
+    except DiscoveryError as reason:
+        raise DiscoveryError(f'{error}. It was not proven replaced by /clear either: {reason}') from None
+    if archive:
+        # The Desktop row now belongs to the successor; archiving it would hide a conversation in use.
+        raise DiscoveryError(f'Claude Desktop replaced session {sid} with {found["session"]} (/clear), so there is '
+                             'no session of this route to archive. Nothing was changed; run close without --archive '
+                             'to drop only the route.')
+    return {'closed': True, 'session': sid, 'host': 'claude-desktop', 'pid': None,
+            'method': 'superseded', 'archived': False, 'status': 'superseded',
+            'successor_session': found['session'], 'host_session_id': found['host_session_id'],
+            'note': f'Claude Desktop replaced this session with {found["session"]} (/clear) and no CLI process '
+                    'runs it; nothing was terminated and no Desktop metadata was written. Only the route is left to drop.'}
 
 
 def close_claude(sid, own_session=None, timeout=10, sessions_dir=None, killer=None, poll=0.2,
@@ -893,10 +997,10 @@ def close_claude(sid, own_session=None, timeout=10, sessions_dir=None, killer=No
     try:
         row = resolve_claude_peer(sid, sessions_dir)
     except DiscoveryError as error:
-        archived = archived_claude_desktop_close(sid, error, sessions_dir, desktop_dir)
-        if archived is None:
-            raise
-        return archived
+        archived = archived_claude_desktop_close(sid, sessions_dir, desktop_dir)
+        if archived is not None:
+            return archived
+        return cleared_claude_desktop_close(sid, error, archive, sessions_dir, desktop_dir)
     if own_session and str(own_session) == row['id']:
         raise DiscoveryError('Refusing to close the calling session itself')
     try:
