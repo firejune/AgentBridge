@@ -1503,6 +1503,27 @@ class ClaudeReportTests(unittest.TestCase):
         self.assertNotIn('claude/desktop', text)
         self.assertIn('claude/session [current login] 5h: 81% left', text)
 
+    def test_a_report_past_an_hour_hides_and_marks_nothing(self):
+        self.report(now=T0)
+        self.desktop_read('org-other', now=T0 + timedelta(minutes=1))
+        edge = self.query(T0 + timedelta(hours=1))
+        self.assertEqual({r['limit_id'] for r in edge['buckets']}, {'session'})
+        late = T0 + timedelta(hours=1, seconds=1)
+        summary = self.query(late)
+        self.assertEqual({r['limit_id'] for r in summary['buckets']}, {'desktop', 'session'})
+        self.assertFalse(any(r.get('current') for r in summary['buckets']))
+        self.assertEqual(summary['claude_report']['hidden'], [])
+        text = usage.format_summary(summary, late)
+        self.assertTrue(text.startswith('claude: current login unknown; latest session report is older than 1h ('))
+        self.assertIn('claude/desktop', text)
+        self.assertNotIn('[current login]', text)
+        self.assertNotIn('hidden', text)
+        claude = {fresh: next(r for r in usage.recommend(item, now)['ranking'] if r['pool'] == 'claude')
+                  for fresh, item, now in ((True, edge, T0 + timedelta(hours=1)), (False, summary, late))}
+        self.assertIsNotNone(claude[True]['remaining_percent'])
+        self.assertEqual((claude[False]['state'], claude[False]['score'], claude[False]['reason']),
+                         ('unknown', None, 'no session report within 1h'))
+
     def test_org_keyed_desktop_rows_are_not_the_seat_and_a_new_login_takes_over(self):
         # Desktop history is keyed by organization, a report by seat: on a Team plan
         # the org's figures are not this member's limits, so they never show as current.

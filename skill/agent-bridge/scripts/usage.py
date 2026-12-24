@@ -423,26 +423,30 @@ def claude_current(summary, records, now):
 
     With no report, the summary is unchanged. Buckets whose latest read saw another
     account are dropped and counted, so a figure of another login never reads as ours.
+    A report past CLAUDE_REPORT_FRESH_SECONDS no longer says which login is current:
+    nothing is hidden or marked then, or an old report would hide live figures (#386).
     """
     reports = [r for r in records if r.get('source') == CLAUDE_REPORT_SOURCE and r['status'] != 'failed']
     if not reports:
         return summary
     newest = max(reports, key=lambda r: r['observed_at'])
+    age = (now - parse_time(newest['observed_at'])).total_seconds()
+    summary['claude_report'] = dict(observed_at=newest['observed_at'], age_seconds=age,
+                                    fresh=age <= CLAUDE_REPORT_FRESH_SECONDS, hidden=[])
+    if not summary['claude_report']['fresh']:
+        return summary
     latest = {}
     for item in records:  # Store order is read order, as in current_account().
         if item['status'] != 'failed':
             latest[item['limit_id'], item['slot']] = item.get('account')
-    shown, hidden = [], []
+    shown, hidden = [], summary['claude_report']['hidden']
     for row in summary['buckets']:
         if latest.get((row['limit_id'], row['slot'])) == newest['account']:
             shown.append(dict(row, current=True))
         else:
             hidden.append(dict(limit_id=row['limit_id'], slot=row['slot']))
     shown.sort(key=lambda row: row['limit_id'] != CLAUDE_REPORT_ID)  # Stable: the report's rows first.
-    age = (now - parse_time(newest['observed_at'])).total_seconds()
     summary['buckets'] = shown
-    summary['claude_report'] = dict(observed_at=newest['observed_at'], age_seconds=age,
-                                    fresh=age <= CLAUDE_REPORT_FRESH_SECONDS, hidden=hidden)
     return summary
 
 
@@ -452,8 +456,10 @@ def claude_report_fresh(summary):
 
 
 def format_claude_report(report):
-    lines = [f"claude: current login = latest session report ({local(report['observed_at'])}, "
-             f"{span(report['age_seconds'])} ago" + ('' if report['fresh'] else ', older than 1h') + ')']
+    when = f"{local(report['observed_at'])}, {span(report['age_seconds'])} ago"
+    if not report['fresh']:
+        return [f'claude: current login unknown; latest session report is older than 1h ({when}), every login is shown']
+    lines = [f'claude: current login = latest session report ({when})']
     if report['hidden']:
         count = len(report['hidden'])
         lines.append(f"claude: {count} bucket{'s' if count > 1 else ''} of another account hidden "
@@ -1120,6 +1126,8 @@ def recommend(summary, now):
     )
     ranking = [assess_recommendation(pool, weekly, rows.get(short_key), now)
                for pool, weekly, short_key in pools]
+    if (summary.get('claude_report') or {}).get('fresh') is False:
+        ranking[0]['reason'] = 'no session report within 1h'  # No row is current, so its weekly reading is missing.
     ranking.sort(key=lambda row: (row['score'] is None, -(row['score'] or 0), row['pool']))
     return dict(pool=ranking[0]['pool'] if ranking[0]['state'] == 'eligible' else None, ranking=ranking)
 
