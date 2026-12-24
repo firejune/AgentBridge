@@ -10,6 +10,8 @@ The broker keeps owner-private routing in `routes.json` and bounded corresponden
 
 `register` protects each `(project, name)`: another transport, session UUID or canonical workspace is refused with `Route name is already in use; use a different name`. Same names in different projects are independent. Exact-binding retries return the existing route without rewriting it. An omitted `--executable` preserves the old value; an explicitly different executable is also refused. Existing channels and message routes stay pinned.
 
+Claude Desktop `/clear` keeps the sidebar row but gives the conversation a new session UUID. `register NAME --session NEW` then moves the existing `claude-peer` route to it, with the same project, name, workspace and executable, when Desktop's metadata proves the change: no live process claims the old UUID, exactly one Desktop session names it, and every metadata copy of that session is readable, lists the old UUID in `priorCliSessionIds` and has `NEW` as `cliSessionId`. A stopped process alone is not proof, because Desktop pauses idle sessions. The result adds `previous_session` and `moved_channels`: active channels the route owns move in the same write, each with a new generation, so read the generation again before the next `channel-bind` or `channel-close`. Pending direct mail moves only when its kept `wakes` show the old session could not be reached; it is not pushed, so run `deliver ID`. Channel mail and submitted, dispatching or uncertain messages stay where they are. Without the proof the conflict error says why and how to release the name. If the new session already has another route name, drop the old one with `close NAME` (no `--archive`) instead; it accepts the same proof, terminates nothing and writes no Desktop metadata. The move needs the updated broker.
+
 New-session registration commands check an occupied name before opening a session; the broker still checks atomically at final registration. In the Codex result, a known final conflict preserves the created session with `registered: false` and `uncertain: false`; an ambiguous registration write stays uncertain. Neither path automatically removes the registration or retries it. This protection requires the updated broker; client preflight does not reserve a name.
 
 ## Architecture
@@ -416,7 +418,7 @@ After archive is confirmed, the broker removes eligible retained correspondence 
 | `codex` | Detaches the route | Checks and archives the workspace-matched subtree, with native Desktop handoff for the root when enabled |
 | `realtime` / `claude` | Removes the route | — |
 
-On a Claude Desktop session, direct archive writes `isArchived: true` to the session's `claude-code-sessions/**/local_*.json` metadata and re-reads it for 5 s. The running app keeps each session in memory and its debounced save (1 s, 3 s while running) rewrites that file, so an outside write can be lost. If a re-read shows the flag gone or the file unreadable, close reports `archived: false`, `status: archive_unconfirmed` and `archive_incomplete: true` with what was read in `note`, exits 1 and keeps the route. Archive that session in the app, then run the same `close` again: when no CLI process runs the session and every Desktop metadata copy reads `isArchived: true`, close reports `status: already_archived`, terminates and writes nothing, and removes the route. A flag that survives the window is reported archived, and a later app save of that session can still revert it.
+On a Claude Desktop session, direct archive writes `isArchived: true` to the session's `claude-code-sessions/**/local_*.json` metadata and re-reads it for 5 s. The running app keeps each session in memory and its debounced save (1 s, 3 s while running) rewrites that file, so an outside write can be lost. If a re-read shows the flag gone or the file unreadable, close reports `archived: false`, `status: archive_unconfirmed` and `archive_incomplete: true` with what was read in `note`, exits 1 and keeps the route. Archive that session in the app, then run the same `close` again: when no CLI process runs the session and every Desktop metadata copy reads `isArchived: true`, close reports `status: already_archived`, terminates and writes nothing, and removes the route. A session that `/clear` replaced has the same way out with plain `close`: on the proof `register` uses, it reports `status: superseded` and `successor_session`, terminates nothing, writes no Desktop metadata and removes the route unless it owns an active channel. `--archive` is refused for it and `--remove-worktree` keeps the worktree, because the conversation continues under the new UUID. A flag that survives the window is reported archived, and a later app save of that session can still revert it.
 
 ### Removing worktrees
 
@@ -803,7 +805,7 @@ or closing. Delivery is attempted once; its ID/state or error appears in the
 receipt. A notification error does not undo the saved retro or prevent close;
 inspect that receipt and message before any manual follow-up. Delivery acceptance
 is not HQ action. No other route receives the text. No broker changes or restart
-are needed: these commands use existing routes/send/unregister operations.
+are needed: these commands use existing broker operations.
 
 ### Verified run receipts and handovers (#141)
 

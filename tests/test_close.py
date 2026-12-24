@@ -1248,6 +1248,91 @@ class CloseCommandTests(unittest.TestCase):
                 kill.assert_not_called()
                 self.assertEqual(server.call('routes', project='p'), [])
 
+    def cleared_route(self, server, cwd):
+        """A registered route whose Desktop session was cleared twice since, and the environment that says so."""
+        old, successor, host = str(uuid.uuid4()), str(uuid.uuid4()), 'local_' + str(uuid.uuid4())
+        (Path(cwd) / 'config' / 'sessions').mkdir(parents=True)
+        for copy in ('one', 'two'):
+            folder = Path(cwd) / 'desktop' / copy
+            folder.mkdir(parents=True)
+            (folder / f'{host}.json').write_text(json.dumps(
+                {'sessionId': host, 'cliSessionId': successor, 'isArchived': False,
+                 'priorCliSessionIds': [old, str(uuid.uuid4())]}), encoding='utf-8')
+        server.call('register', project='p', name='old-name', cwd=cwd, transport='claude-peer', session=old)
+        server.call('register', project='p', name='new-name', cwd=cwd, transport='claude-peer', session=successor)
+        return old, successor, {'CLAUDE_CONFIG_DIR': str(Path(cwd) / 'config'),
+                                'CLAUDE_DESKTOP_SESSIONS_DIR': str(Path(cwd) / 'desktop')}
+
+    def close_cleared(self, server, env, *flags):
+        with mock.patch.dict(os.environ, env), mock.patch.object(sessions.os, 'kill') as kill, \
+                mock.patch.object(bridge.wt, 'remove_closed') as remove:
+            result = run(['--socket', server.path, 'close', 'old-name', '--project', 'p', '--no-retro', 'fixture', *flags])
+        kill.assert_not_called()
+        remove.assert_not_called()
+        return result
+
+    def test_close_drops_only_the_route_of_a_cleared_session(self):
+        with RunningBroker() as server, tempfile.TemporaryDirectory() as cwd:
+            old, successor, env = self.cleared_route(server, cwd)
+            mid = server.call('send', project='p', sender='new-name', recipient='old-name', body='b', key='k')['id']
+            files = {p: p.read_bytes() for p in (Path(cwd) / 'desktop').rglob('*.json')}
+            code, result = self.close_cleared(server, env)
+            self.assertEqual(code, 0, result)
+            self.assertEqual((result['status'], result['session'], result['successor_session'], result['archived'],
+                              result['pid'], result['route_removed']), ('superseded', old, successor, False, None, True))
+            self.assertIn('nothing was terminated and no Desktop metadata was written', result['note'])
+            self.assertEqual({p: p.read_bytes() for p in (Path(cwd) / 'desktop').rglob('*.json')}, files)
+            self.assertEqual([(r['name'], r['session']) for r in server.call('routes', project='p')],
+                             [('new-name', successor)])
+            # Like any plain close, retained mail stays where it was.
+            kept = server.call('show', id=mid)
+            self.assertEqual((kept['state'], kept['route']['session']), ('pending', old))
+
+    def test_close_of_a_cleared_session_keeps_the_route_when_anything_is_in_the_way(self):
+        with RunningBroker() as server, tempfile.TemporaryDirectory() as cwd:
+            store = Path(cwd) / 'retros.jsonl'
+            old, successor, env = self.cleared_route(server, cwd)
+            routes = server.call('routes', project='p')
+            code, result = self.close_cleared(server, env, '--archive', '--store', str(store))
+            self.assertEqual(code, 1)
+            self.assertIn('run close without --archive', result['error'])
+            server.call('channel-bind', project='p', name='desk', owner='old-name', description='d')
+            code, result = self.close_cleared(server, env, '--store', str(store))
+            self.assertEqual(code, 1)
+            self.assertIn('owns active channel(s) desk', result['error'])
+            server.call('channel-close', project='p', name='desk', expect_generation=1)
+            broken = next((Path(cwd) / 'desktop').rglob('*.json'))
+            text = broken.read_text()
+            broken.write_text('{')
+            code, result = self.close_cleared(server, env, '--store', str(store))
+            self.assertEqual(code, 1)
+            self.assertIn('the session is not running', result['error'])
+            self.assertIn('not proven replaced by /clear', result['error'])
+            broken.write_text(text)
+            self.assertEqual(server.call('routes', project='p'), routes)
+            self.assertFalse(store.exists())
+
+            # The name was bound to another session between the proof and the removal.
+            real = sessions.claude_desktop_successor
+            def rebound(*args):
+                found = real(*args)
+                server.call('unregister', project='p', name='old-name')
+                server.call('register', project='p', name='old-name', cwd=cwd, transport='claude-peer',
+                            session=str(uuid.uuid4()))
+                return found
+            with mock.patch.object(sessions, 'claude_desktop_successor', side_effect=rebound):
+                code, result = self.close_cleared(server, env)
+            self.assertEqual(code, 1)
+            self.assertIn('Endpoint changed during close', result['error'])
+            self.assertEqual(len(server.call('routes', project='p')), 2)
+
+    def test_close_of_a_cleared_session_leaves_the_worktree_its_successor_uses(self):
+        with RunningBroker() as server, tempfile.TemporaryDirectory() as cwd:
+            _, successor, env = self.cleared_route(server, cwd)
+            code, result = self.close_cleared(server, env, '--remove-worktree')
+            self.assertEqual((code, result['route_removed'], result['worktree']['removed']), (1, True, False))
+            self.assertIn(successor, result['worktree']['reason'])
+
     def test_a_failed_close_writes_no_retro_and_a_confirmed_one_writes_it_once(self):
         with RunningBroker() as server, tempfile.TemporaryDirectory() as cwd:
             store = Path(cwd) / 'retros.jsonl'

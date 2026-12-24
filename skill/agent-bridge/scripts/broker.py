@@ -307,14 +307,17 @@ class State:
         # return routes. Restored endpoints are already initialized this epoch.
         self.inbox_initialized_routes = set(self.endpoints)
 
-    def routing_change(self, collection, key, item):
-        endpoints, channels = self.endpoints.copy(), self.channels.copy()
-        (endpoints if collection == 'endpoints' else channels)[key] = item
+    def commit_routing(self, endpoints, channels):
         # Commit to disk before accepting the action in memory. Save failures
         # leave both maps and the previous complete file untouched.
         if self.store is not None:
             self.store.save(endpoints, channels)
         self.endpoints, self.channels = endpoints, channels
+
+    def routing_change(self, collection, key, item):
+        endpoints, channels = self.endpoints.copy(), self.channels.copy()
+        (endpoints if collection == 'endpoints' else channels)[key] = item
+        self.commit_routing(endpoints, channels)
         if collection == 'endpoints':
             self.inbox_initialized_routes.add(key)
         return item
@@ -322,9 +325,7 @@ class State:
     def routing_remove(self, collection, key):
         endpoints, channels = self.endpoints.copy(), self.channels.copy()
         item = (endpoints if collection == 'endpoints' else channels).pop(key)
-        if self.store is not None:
-            self.store.save(endpoints, channels)
-        self.endpoints, self.channels = endpoints, channels
+        self.commit_routing(endpoints, channels)
         return item
 
     def make_room(self, parent=None, *, restoring=False):
@@ -1259,19 +1260,19 @@ class State:
             planned = self.retention_plan(planned_at)
             if not self.retention_changes(planned):
                 return {'changed': False}, None  # No deep copy or checkpoint write on an idle tick.
-        if args['op'] == 'register' and self.correspondence is not None:
+        if args['op'] in ('register', 'register-successor') and self.correspondence is not None:
             # The route is saved first, as before. Moving pending mail is a separate checkpoint
             # write; a retry of the same registration finds and moves whatever is left (#257).
-            route = self.register_route(args)
+            route, detail = self.registered(args)
             moving = self.readdress_candidates(route)
             if not moving:
-                return self.register_result(route, []), None
+                return self.register_result(route, [], detail), None
             staged = copy(self)
             for field in CHECKPOINT_FIELDS:
                 setattr(staged, field, deepcopy(getattr(self, field)))
             staged.answers = self.answers.copy()
             staged.pending_publications = []
-            return self.register_result(route, staged.readdress(route, moving)), staged
+            return self.register_result(route, staged.readdress(route, moving), detail), staged
         if self.correspondence is None or args['op'] not in mutations:
             if planned is not None:
                 return {'changed': self.sweep_retention(planned_at, planned=planned)}, None
@@ -1475,9 +1476,9 @@ class State:
             return self.inbox_action(args)
         if op == 'ping':
             return self.ping_result()
-        if op == 'register':
-            route = self.register_route(args)
-            return self.register_result(route, self.readdress(route, self.readdress_candidates(route)))
+        if op in ('register', 'register-successor'):
+            route, detail = self.registered(args)
+            return self.register_result(route, self.readdress(route, self.readdress_candidates(route)), detail)
         if op == 'routes':
             return [self.route_with_turn_error(x) if args.get('include_turn_errors') is True else x
                     for (p,_),x in self.endpoints.items() if p==args['project']]
@@ -1690,11 +1691,46 @@ class State:
             return current
         return self.routing_change('endpoints', (project,name), item)
 
+    def registered(self, args):
+        """The route after `register` or `register-successor`, and result fields only a move has."""
+        if args['op'] == 'register':
+            return self.register_route(args), {}
+        return self.move_to_successor(args)
+
+    def move_to_successor(self, args):
+        """Point a claude-peer route and the active channels it owns at the session that replaced its own (#385).
+
+        The caller proves the succession from Claude Desktop metadata; the broker compares the
+        route that proof was made for. A distinct wire operation keeps an older broker from reading
+        this as a plain registration. Only the session changes; message routes stay pinned.
+        """
+        project, name = identifier(args['project']), identifier(args['name'])
+        key = project, name
+        session = str(uuid.UUID(args['session']))
+        current = self.endpoints.get(key)
+        if current is None or current != args['expected_route']:
+            raise ValueError('Endpoint changed during register; its current route was kept')
+        self.require_open_route(current)
+        if current['transport'] != 'claude-peer' or current['session'] == session:
+            raise ValueError('Only a claude-peer route can move to a different successor session')
+        endpoints, channels = self.endpoints.copy(), self.channels.copy()
+        route = endpoints[key] = {**current, 'session': session}
+        moved = []
+        for channel_key, item in self.channels.items():
+            if channel_key[0] == project and item['active'] and item['owner'] == name:
+                # Like any new binding, the pinned route gets its own generation.
+                generation = item['generation'] + 1
+                channels[channel_key] = {**item, 'generation': generation,
+                                         'route': {**item['route'], 'session': session, 'generation': generation}}
+                moved.append({'name': item['name'], 'generation': generation})
+        self.commit_routing(endpoints, channels)
+        return route, {'previous_session': current['session'], 'moved_channels': moved}
+
     @staticmethod
-    def register_result(route, moved):
+    def register_result(route, moved, detail):
         if route['transport'] != 'claude-peer':
             return route
-        return {**route, 'readdressed': len(moved), 'readdressed_ids': moved}
+        return {**route, 'readdressed': len(moved), 'readdressed_ids': moved, **detail}
 
     def readdress_candidates(self, route):
         """Pending mail for this project/name that went to an earlier, unreachable Claude session (#257).
