@@ -1717,7 +1717,7 @@ class RecommendationTests(unittest.TestCase):
         windows = dict(five_hour=(short, timedelta(hours=4)), seven_day=(weekly, timedelta(hours=10)))
         reading = dict(observed=usage.utc(now), source=usage.CLAUDE_SOURCES['ide'], account=usage.account_key(account),
                        utilization={key: dict(utilization=used, resets_at=usage.utc(T0 + reset))
-                                    for key, (used, reset) in windows.items()})
+                                    for key, (used, reset) in windows.items() if used is not None})
         usage.sample(store, lambda: dict(desktop=dict(error='desktop history not found'), ide=reading),
                      lambda: now, normalizer=usage.normalize_claude)
 
@@ -1755,6 +1755,13 @@ class RecommendationTests(unittest.TestCase):
         self.claude(now=T0 - timedelta(hours=2))
         pool, rows = self.ranked()
         self.assertEqual((pool, rows['claude']['reason']), ('claude-ide', 'no session report within 1h'))
+
+    def test_the_ide_windows_of_two_logins_are_never_scored_together(self):
+        self.claude_ide(account='test-old-login')
+        self.claude_ide(weekly=None, now=T0 + timedelta(minutes=1))
+        pool, rows = self.ranked(T0 + timedelta(minutes=1))
+        self.assertIsNone(pool)
+        self.assertEqual((rows['claude-ide']['state'], rows['claude-ide']['reason']), ('unknown', 'weekly reading missing'))
 
     def test_the_ide_login_follows_the_same_exclusions(self):
         self.claude()

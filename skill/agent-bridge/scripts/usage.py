@@ -425,9 +425,17 @@ def claude_current(summary, records, now):
     account are dropped and counted, so a figure of another login never reads as ours.
     A report past CLAUDE_REPORT_FRESH_SECONDS no longer says which login is current:
     nothing is hidden or marked then, or an old report would hide live figures (#386).
-    `claude_ide` keeps the Claude Code login's rows for recommend(), hidden or not (#391).
+    `claude_ide` keeps the Claude Code login's rows for recommend(), hidden or not (#391):
+    only the account its latest read saw, so two logins' windows never make one score.
     """
-    ide = {row['slot']: row for row in summary['buckets'] if row['limit_id'] == 'ide'}
+    latest, ide_account = {}, None
+    for item in records:  # Store order is read order, as in current_account().
+        if item['status'] != 'failed':
+            latest[item['limit_id'], item['slot']] = item.get('account')
+            if item['limit_id'] == 'ide':
+                ide_account = item.get('account')
+    ide = {row['slot']: row for row in summary['buckets']
+           if row['limit_id'] == 'ide' and latest.get(('ide', row['slot'])) == ide_account}
     if ide:
         summary['claude_ide'] = ide
     reports = [r for r in records if r.get('source') == CLAUDE_REPORT_SOURCE and r['status'] != 'failed']
@@ -439,17 +447,13 @@ def claude_current(summary, records, now):
                                     fresh=age <= CLAUDE_REPORT_FRESH_SECONDS, hidden=[])
     if not summary['claude_report']['fresh']:
         return summary
-    latest = {}
-    for item in records:  # Store order is read order, as in current_account().
-        if item['status'] != 'failed':
-            latest[item['limit_id'], item['slot']] = item.get('account')
     shown, hidden = [], summary['claude_report']['hidden']
     for row in summary['buckets']:
         if latest.get((row['limit_id'], row['slot'])) == newest['account']:
             shown.append(dict(row, current=True))
         else:
             hidden.append(dict(limit_id=row['limit_id'], slot=row['slot']))
-    if ide and all(latest.get(('ide', slot)) == newest['account'] for slot in ide):
+    if ide and ide_account == newest['account']:
         del summary['claude_ide']  # One login has one limit: the session report already ranks it.
     shown.sort(key=lambda row: row['limit_id'] != CLAUDE_REPORT_ID)  # Stable: the report's rows first.
     summary['buckets'] = shown
