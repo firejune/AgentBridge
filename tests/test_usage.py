@@ -234,6 +234,25 @@ class BackoffTests(Base):
         collector.cycle()
         self.assertEqual(collector.delay(), 900)
 
+    def test_antigravity_is_read_every_five_minutes_while_its_short_window_moves(self):
+        def run(provider, readings, interval=15):
+            store = usage.UsageStore(self.root / f'{provider}-{interval}' / 'usage', provider=provider)
+            moment, reading = [T0], [None]
+            collector = usage.Collector(store, interval, reader=lambda: reading[0], clock=lambda: moment[0])
+            delays = []
+            for minute, value in readings:
+                moment[0], reading[0] = T0 + timedelta(minutes=minute), value
+                collector.cycle()
+                delays.append(collector.delay() / 60)
+            return delays
+        def agy(used):
+            return agy_summary(gemini_weekly=.9, gemini_5h=1 - used / 100)
+        readings = [(0, agy(10)), (15, agy(10)), (30, agy(12)), (35, agy(12)), (89, agy(12)), (90, agy(12))]
+        self.assertEqual(run('agy', readings), [15, 15, 5, 5, 5, 15])
+        self.assertEqual(run('agy', [(0, agy(10)), (15, agy(12)), (20, None), (50, agy(12))]), [15, 5, 30, 5])
+        self.assertEqual(run('agy', [(0, agy(12)), (15, agy(1))]), [15, 15])  # A reset is not use.
+        self.assertEqual(run('codex', [(0, response(10)), (15, response(40))]), [15, 15])
+
     def test_store_failure_does_not_kill_the_thread(self):
         collector = usage.Collector(self.store, 5, reader=response, clock=lambda: T0)
         with patch.object(usage, 'sample', side_effect=RuntimeError('boom')), \
@@ -1651,6 +1670,7 @@ class RecommendationTests(unittest.TestCase):
             weekly = remaining - hours / 168 * 100
             self.assertEqual(row, dict(pool=row['pool'], state='eligible', reason=None,
                                        weekly=weekly, short=short, score=weekly if short is None else min(weekly, short),
+                                       pace=None,
                                        remaining_percent=remaining,
                                        resets_at=usage.utc(T0 + timedelta(hours=hours))))
         self.assertEqual(self.cli().splitlines()[0],
@@ -1733,7 +1753,7 @@ class RecommendationTests(unittest.TestCase):
         pool, rows = self.ranked()
         self.assertEqual(pool, 'claude-ide')
         self.assertEqual(rows['claude-ide'], dict(
-            pool='claude-ide', state='eligible', reason=None, score=90 - 4 / 5 * 100, short=90 - 4 / 5 * 100,
+            pool='claude-ide', state='eligible', reason=None, score=90 - 4 / 5 * 100, short=90 - 4 / 5 * 100, pace=None,
             weekly=78 - 10 / 168 * 100, remaining_percent=78, resets_at=usage.utc(T0 + timedelta(hours=10))))
         self.assertAlmostEqual(rows['claude']['remaining_percent'], 35)
         text = self.cli()
@@ -1773,6 +1793,87 @@ class RecommendationTests(unittest.TestCase):
         usage.sample(store, lambda: None, lambda: T0 + timedelta(minutes=2), normalizer=usage.normalize_claude)
         row = self.ranked(T0 + timedelta(minutes=3))[1]['claude-ide']
         self.assertEqual((row['state'], row['reason']), ('unknown', 'weekly reading failed'))
+
+    # agy/gemini-5h on 2026-12-25: minutes after 12:44 KST and percent used.
+    BURST = ((0, 0), (30, 4.5029), (45, 11.6519), (60, 16.4848), (75, 21.2304), (90, 27.7249), (105, 30.0824),
+             (120, 79.7612))
+
+    def burn(self, *samples, reset=timedelta(hours=5)):
+        store = usage.UsageStore(self.state / 'usage', provider='agy')
+        for minute, used in samples:
+            result = agy_summary(gemini_weekly=.9, gemini_5h=1 - used / 100,
+                                 gemini_weekly_reset=usage.utc(T0 + timedelta(hours=42)),
+                                 gemini_5h_reset=usage.utc(T0 + reset))
+            usage.sample(store, lambda r=result: r, lambda m=minute: T0 + timedelta(minutes=m))
+
+    def agy_row(self, minute):
+        row = self.ranked(T0 + timedelta(minutes=minute))[1]['agy']
+        return row, row['pace']
+
+    def test_a_fast_burn_lowers_the_score_and_a_lull_does_not_clear_it(self):
+        now = T0 + timedelta(minutes=105)
+        self.codex(remaining=95, observed=now)
+        self.burn(*self.BURST[:7])
+        pool, rows = self.ranked(now)
+        row = rows['agy']
+        self.assertGreater(row['short'], 4)  # Quota against time alone still says there is room.
+        fastest = (27.7249 - 21.2304) * 4
+        self.assertAlmostEqual(row['pace']['percent_per_hour'], fastest, places=3)  # Not the lull's 9 %p/h.
+        self.assertAlmostEqual(row['score'], 100 - 30.0824 - fastest * 3.25, places=3)
+        self.assertEqual(row['score'], row['pace']['left_at_reset'])
+        self.assertEqual(pool, 'codex')
+        self.assertIn(' at the last hour\'s fastest pace, 26%p/h]', self.cli(now=now).splitlines()[0])
+        line = next(l for l in self.cli('--provider', 'agy', now=now).splitlines() if l.startswith('agy/gemini-5h'))
+        self.assertIn('5h empty ~', line)
+
+    def test_a_pace_that_lasts_until_reset_changes_only_a_better_score(self):
+        self.burn((0, 0), (60, 2), (120, 4), reset=timedelta(hours=4))
+        row, pace = self.agy_row(120)
+        self.assertAlmostEqual(pace['percent_per_hour'], 2)
+        self.assertIsNone(pace['empty_at'])
+        self.assertEqual(row['score'], row['short'])
+        self.assertNotIn('empty', self.cli(now=T0 + timedelta(minutes=120)))
+
+    def test_an_empty_window_shows_no_pace(self):
+        self.burn((0, 0), (15, 100))
+        self.assertIsNone(self.agy_row(15)[1])
+        self.assertNotIn('5h empty', self.cli(now=T0 + timedelta(minutes=15)))
+
+    def test_pace_expires_an_hour_after_the_last_use(self):
+        self.burn((0, 0), (15, 40), (74, 40))
+        self.assertAlmostEqual(self.agy_row(74)[1]['percent_per_hour'], 160)
+        self.burn((135, 40))
+        self.assertAlmostEqual(self.agy_row(135)[1]['percent_per_hour'], 0)
+
+    def test_pace_never_crosses_a_reset_or_an_account(self):
+        def item(minute, used, account=None, resets=timedelta(hours=5)):
+            return usage.claude_record(T0 + timedelta(minutes=minute), 'ide', 'primary', used, 300,
+                                       usage.utc(T0 + resets), 'test', account=account)
+        now = T0 + timedelta(minutes=45)
+        late = timedelta(hours=9)
+        self.assertIsNone(usage.recent_pace([item(0, 10), item(15, 90), item(30, 5, resets=late)], now))
+        after = [item(0, 10), item(15, 90), item(30, 5, resets=late), item(45, 7, resets=late)]
+        self.assertAlmostEqual(usage.recent_pace(after, now), 8)
+        self.assertIsNone(usage.recent_pace([item(0, 10, 'a'), item(15, 60, 'b')], now))
+        self.assertIsNone(usage.recent_pace([item(0, 10), item(5, 60)], now))  # Too short a span to judge.
+
+    def test_pace_takes_the_fastest_span_but_no_older_burst(self):
+        def items(*samples):
+            return [usage.claude_record(T0 + timedelta(minutes=m), 'ide', 'primary', used, 300,
+                                        usage.utc(T0 + timedelta(hours=5)), 'test') for m, used in samples]
+        # The nearest start gives 40 %p/h; the span from minute 0 qualifies too and is faster.
+        self.assertAlmostEqual(usage.recent_pace(items((0, 0), (5, 10), (20, 20)), T0 + timedelta(minutes=20)), 60)
+        # A burst two hours ago is not mixed into the quiet hour since.
+        quiet = items((0, 0), (15, 80), (75, 80), (135, 80), (150, 81))
+        self.assertAlmostEqual(usage.recent_pace(quiet, T0 + timedelta(minutes=150)), 4)
+
+    def test_a_weekly_window_has_no_pace(self):
+        self.codex()
+        self.burn(*self.BURST)
+        rows = json.loads(self.cli('--json', now=T0 + timedelta(minutes=120)))['buckets']
+        paced = {row['limit_id'] for row in rows if row['pace']}
+        self.assertIn('gemini-5h', paced)
+        self.assertFalse(any(row['pace'] for row in rows if row['window_mins'] == 10080))
 
     def test_claude_does_not_rank_weekly_from_previous_login(self):
         self.claude(weekly=1)
