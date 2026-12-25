@@ -1118,8 +1118,10 @@ def recent_pace(items, now):
     for end in range(len(items) - 1, 0, -1):
         if times[end] <= now - PACE_SINCE:
             break
-        start = next((i for i in range(end - 1, -1, -1) if times[end] - times[i] >= PACE_SPAN), None)
-        if start is not None:
+        starts = [i for i in range(end) if times[end] - times[i] >= PACE_SPAN]
+        # The nearest start, and others up to twice the span: any longer one holds a
+        # shorter one at least as fast, and could mix in a burst from hours ago.
+        for start in [i for i in starts if times[end] - times[i] <= 2 * PACE_SPAN] or starts[-1:]:
             used = items[end]['used_percent'] - items[start]['used_percent']
             pace = max(0, used / ((times[end] - times[start]).total_seconds() / 3600))
             fastest = pace if fastest is None else max(fastest, pace)

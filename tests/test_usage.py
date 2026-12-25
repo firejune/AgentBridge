@@ -1857,6 +1857,16 @@ class RecommendationTests(unittest.TestCase):
         self.assertIsNone(usage.recent_pace([item(0, 10, 'a'), item(15, 60, 'b')], now))
         self.assertIsNone(usage.recent_pace([item(0, 10), item(5, 60)], now))  # Too short a span to judge.
 
+    def test_pace_takes_the_fastest_span_but_no_older_burst(self):
+        def items(*samples):
+            return [usage.claude_record(T0 + timedelta(minutes=m), 'ide', 'primary', used, 300,
+                                        usage.utc(T0 + timedelta(hours=5)), 'test') for m, used in samples]
+        # The nearest start gives 40 %p/h; the span from minute 0 qualifies too and is faster.
+        self.assertAlmostEqual(usage.recent_pace(items((0, 0), (5, 10), (20, 20)), T0 + timedelta(minutes=20)), 60)
+        # A burst two hours ago is not mixed into the quiet hour since.
+        quiet = items((0, 0), (15, 80), (75, 80), (135, 80), (150, 81))
+        self.assertAlmostEqual(usage.recent_pace(quiet, T0 + timedelta(minutes=150)), 4)
+
     def test_a_weekly_window_has_no_pace(self):
         self.codex()
         self.burn(*self.BURST)
