@@ -934,12 +934,15 @@ class Collector:
             store.provider, lambda: read_codex(executable))
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.failures = 0
+        self.short_used, self.moved_at = {}, None
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.run, name=f'usage-collector-{store.provider}', daemon=True)
 
     def delay(self):
         if not self.failures:
-            return self.interval
+            # A burst can empty a 5-hour window between two default reads (#393).
+            busy = self.moved_at is not None and self.clock() - self.moved_at < PACE_SINCE
+            return min(self.interval, MIN_INTERVAL_MINUTES * 60) if busy else self.interval
         return min(self.interval * 2 ** min(self.failures, 8), max(self.interval, MAX_BACKOFF_SECONDS))
 
     def cycle(self):
@@ -952,6 +955,12 @@ class Collector:
             self.failures += 1
             return
         self.failures = self.failures + 1 if records[0]['status'] == 'failed' else 0
+        if self.store.provider == 'agy' and not self.failures:  # A local read; the others ask a remote service.
+            used = {r['limit_id']: r['used_percent'] for r in records
+                    if is_short_window(r) and r['used_percent'] is not None}
+            if any(value > self.short_used.get(key, value) for key, value in used.items()):
+                self.moved_at = parse_time(records[0]['observed_at'])
+            self.short_used = used
 
     def run(self):
         while not self.stopping.is_set():
@@ -1053,6 +1062,13 @@ def summarize(records, now, since):
 # already restarts the window at a reset inside it.
 RISK_BURN_SINCE = timedelta(hours=3)
 RISK_BURN_LABEL = '3h'
+# Pace (#393): how fast a short window was used at its fastest in the last hour.
+# An average hides a burst, and the latest reading alone hides it again at the
+# first quiet one. The span is one default interval, less a minute of jitter.
+# Short windows only: a few busy hours say nothing about a week.
+SHORT_WINDOW_MINS = 300
+PACE_SINCE = timedelta(hours=1)
+PACE_SPAN = timedelta(minutes=DEFAULT_INTERVAL_MINUTES - 1)
 
 
 def seconds_until_reset(row, now):
@@ -1082,9 +1098,52 @@ def risk(row, rate, now):
     return dict(state='holds', burn_per_hour=burn)
 
 
+def is_short_window(row):
+    return bool(row['window_mins']) and 0 < row['window_mins'] <= SHORT_WINDOW_MINS
+
+
+def recent_pace(items, now):
+    """Fastest percent per hour over any span of PACE_SPAN or more that ends in the last hour, or None.
+
+    `items` are one bucket's samples; only the current account and reset period count.
+    An unchanged reading is not stored, so after a quiet spell a span can start too
+    early: the pace is then too low, never too high.
+    """
+    items = [r for r in current_account(items) if r['used_percent'] is not None]
+    for index in range(len(items) - 1, 0, -1):
+        if is_reset(items[index - 1], items[index]):
+            items = items[index:]
+            break
+    times, fastest = [parse_time(r['observed_at']) for r in items], None
+    for end in range(len(items) - 1, 0, -1):
+        if times[end] <= now - PACE_SINCE:
+            break
+        start = next((i for i in range(end - 1, -1, -1) if times[end] - times[i] >= PACE_SPAN), None)
+        if start is not None:
+            used = items[end]['used_percent'] - items[start]['used_percent']
+            pace = max(0, used / ((times[end] - times[start]).total_seconds() / 3600))
+            fastest = pace if fastest is None else max(fastest, pace)
+    return fastest
+
+
+def runway(row, items, now):
+    """What a short window has left at its reset at the recent pace; None when it cannot be told."""
+    until = seconds_until_reset(row, now)
+    if row['freshness'] != 'fresh' or not row['remaining_percent'] or until is None or until <= 0:
+        return None
+    pace = recent_pace(items, now)
+    if pace is None:
+        return None
+    left = row['remaining_percent'] - pace * until / 3600
+    empty = utc(now + timedelta(hours=row['remaining_percent'] / pace)) if left < 0 else None
+    return dict(percent_per_hour=pace, left_at_reset=left, empty_at=empty)
+
+
 def assess(summary, records, now):
     short = {(r['limit_id'], r['slot']): r['rate'] for r in summarize(records, now, RISK_BURN_SINCE)['buckets']}
     for row in summary['buckets']:
+        row['pace'] = runway(row, [r for r in records if r['status'] != 'failed' and (r['limit_id'], r['slot'])
+                                   == (row['limit_id'], row['slot'])], now) if is_short_window(row) else None
         row['risk'] = risk(row, short.get((row['limit_id'], row['slot'])), now) if has_capacity_verdict(row) else None
     return summary
 
@@ -1109,8 +1168,9 @@ def assess_recommendation(pool, weekly, short, now):
     reset = weekly['resets_at'] if weekly else None
     weekly_headroom, weekly_reason = recommendation_window(weekly, now, 'weekly')
     short_headroom, short_reason = (None, None) if pool == 'codex' else recommendation_window(short, now, 'short window')
+    pace = None if short_headroom is None else short.get('pace')
     entry = dict(pool=pool, state='unknown', score=None, weekly=weekly_headroom, short=short_headroom,
-                 remaining_percent=remaining, resets_at=reset)
+                 remaining_percent=remaining, resets_at=reset, pace=pace)
     if weekly_reason:
         return dict(entry, reason=weekly_reason)
     if remaining == 0 or weekly['allowed'] is False:
@@ -1119,8 +1179,9 @@ def assess_recommendation(pool, weekly, short, now):
         return dict(entry, reason=short_reason)
     if short is not None and short['remaining_percent'] < 10:
         return dict(entry, state='excluded', reason=f"short window below 10% until {short['resets_at']}")
-    score = weekly_headroom if short_headroom is None else min(weekly_headroom, short_headroom)
-    return dict(entry, state='eligible', score=score, reason=None)
+    scores = [weekly_headroom] + ([] if short_headroom is None else [short_headroom])
+    scores += [] if pace is None else [pace['left_at_reset']]  # At the recent pace (#393).
+    return dict(entry, state='eligible', score=min(scores), reason=None)
 
 
 def recommend(summary, now):
@@ -1158,9 +1219,15 @@ def format_recommendation(result):
             value = row[key]
             if value is not None:
                 windows.append(f'{label} {value:+.1f}')
+        if row['pace'] and row['pace']['empty_at']:
+            windows.append(pace_text(row['pace']))
         breakdown = f" [{', '.join(windows)}]" if windows else ''
         parts.append(f"{row['pool']} {score}{breakdown}")
     return f"recommend: {result['pool'] or 'none'} ({' · '.join(parts)})"
+
+
+def pace_text(pace):
+    return f"5h empty ~{local(pace['empty_at'])} at the last hour's fastest pace, {pace['percent_per_hour']:.0f}%p/h"
 
 
 def risk_text(verdict):
@@ -1329,6 +1396,8 @@ def format_summary(summary, now):
                          + (', overdue]' if guess['state'] == 'overdue' else ']'))
         if row.get('risk'):
             parts.append(risk_text(row['risk']))
+        elif (row.get('pace') or {}).get('empty_at'):
+            parts.append(pace_text(row['pace']))
         lines.append(' · '.join(parts))
         for boundary in row['resets']:
             lines.append(f"  RESET between {local(boundary['after'])} and {local(boundary['before'])}: "
