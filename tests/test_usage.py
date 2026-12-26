@@ -1750,12 +1750,33 @@ class RecommendationTests(unittest.TestCase):
         self.assertEqual(pool, 'claude-ide')
         self.assertEqual(rows['claude-ide'], dict(
             pool='claude-ide', state='eligible', reason=None, score=90 - 4 / 5 * 100, short=90 - 4 / 5 * 100, pace=None,
-            weekly=78 - 10 / 168 * 100, remaining_percent=78, resets_at=usage.utc(T0 + timedelta(hours=10))))
+            weekly=78 - 10 / 168 * 100, remaining_percent=78, resets_at=usage.utc(T0 + timedelta(hours=10)),
+            open_locked=False))
         self.assertAlmostEqual(rows['claude']['remaining_percent'], 35)
         text = self.cli()
         self.assertTrue(text.startswith('recommend: claude-ide (claude-ide +10.0 [7d +72.0, 5h +10.0]'), text)
         self.assertNotIn('claude/ide', text)  # Ranked, but another login's table rows stay hidden.
         self.assertNotIn('claude_ide', json.loads(self.cli('--json', '--provider', 'claude')))
+
+    def test_the_ide_open_lock_is_shown_without_changing_the_rank(self):
+        # The lock stops new sessions only; an open session still takes work (#405).
+        self.codex()
+        self.claude_ide()
+        policy = self.state / 'policy.json'
+        plain = self.ranked()
+        self.assertNotIn('LOCKED', self.cli())
+        for text, locked, mark in (('{"open_locks": ["claude/ide"]}', True, 'LOCKED for new sessions'),
+                                   ('{broken', None, 'lock unknown (policy.json unreadable)'),
+                                   ('{"open_locks": []}', False, None)):
+            with self.subTest(locked=locked):
+                policy.write_text(text)
+                pool, rows = self.ranked()
+                self.assertEqual(pool, plain[0])
+                self.assertEqual(rows, {**plain[1], 'claude-ide': dict(plain[1]['claude-ide'], open_locked=locked)})
+                self.assertNotIn('open_locked', rows['codex'])
+                marked = [line for line in self.cli().splitlines() if mark and mark in line]
+                self.assertEqual([line.split(' ')[0] for line in marked],
+                                 ['recommend:', 'claude/ide', 'claude/ide/secondary'] if mark else [])
 
     def test_one_login_on_both_surfaces_is_ranked_once(self):
         self.claude()

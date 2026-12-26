@@ -1227,6 +1227,13 @@
                             "null"
                           ],
                           "maxLength": 256
+                        },
+                        "open_locked": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ],
+                          "description": "claude-ide / limit_id ide only: the owner locked opening new Claude IDE sessions. Open sessions still take work, so rank and score are unchanged. null when the lock cannot be read."
                         }
                       },
                       "required": [
@@ -1238,7 +1245,8 @@
                         "weekly_remaining_percent",
                         "weekly_resets_at",
                         "pace",
-                        "reason"
+                        "reason",
+                        "open_locked"
                       ],
                       "additionalProperties": false
                     }
@@ -1395,6 +1403,13 @@
                       ],
                       "additionalProperties": false,
                       "description": "A 5-hour window at the last hour's fastest pace; null when it cannot be told or for longer windows. empty_at is null when it lasts until the reset."
+                    },
+                    "open_locked": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ],
+                      "description": "claude-ide / limit_id ide only: the owner locked opening new Claude IDE sessions. Open sessions still take work, so rank and score are unchanged. null when the lock cannot be read."
                     }
                   },
                   "required": [
@@ -1411,7 +1426,8 @@
                     "freshness",
                     "current_login",
                     "risk",
-                    "pace"
+                    "pace",
+                    "open_locked"
                   ],
                   "additionalProperties": false
                 }

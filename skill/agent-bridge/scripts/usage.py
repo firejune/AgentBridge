@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 
+from new_session_policy import OPEN_LOCKS, load_policy
 import sessions
 
 DEFAULT_INTERVAL_MINUTES = 15
@@ -416,6 +417,26 @@ def report_claude(state_dir, payload, env=None, now=None):
     return dict(recorded=len(records), observed_at=utc(now), source=CLAUDE_REPORT_SOURCE,
                 windows=[dict(limit_id=r['limit_id'], slot=r['slot'], used_percent=r['used_percent'],
                               resets_at=r['resets_at']) for r in records])
+
+
+def mark_open_lock(summary, state_dir):
+    """Say on the Claude Code login's rows whether the owner locked opening new IDE sessions (#405).
+
+    `open_locked` is None when the policy file cannot be read: --new refuses then, too.
+    """
+    try:
+        locked = 'claude/ide' in load_policy(state_dir)[OPEN_LOCKS]
+    except (OSError, ValueError):
+        locked = None
+    for row in summary['buckets']:
+        if row['limit_id'] == 'ide':
+            row['open_locked'] = locked
+
+
+def open_lock_text(row):
+    """The lock stops only new sessions, so it never changes a score or rank."""
+    return {True: 'LOCKED for new sessions',
+            None: 'lock unknown (policy.json unreadable)'}.get(row.get('open_locked', False))
 
 
 def claude_current(summary, records, now):
@@ -1207,7 +1228,8 @@ def recommend(summary, now):
         ranking[0]['reason'] = 'no session report within 1h'  # No row is current, so its weekly reading is missing.
     ide = summary.get('claude_ide')
     if ide:
-        ranking.append(assess_recommendation('claude-ide', ide.get('secondary'), ide.get('primary'), now))
+        entry = assess_recommendation('claude-ide', ide.get('secondary'), ide.get('primary'), now)
+        ranking.append(dict(entry, open_locked=next(iter(ide.values())).get('open_locked', False)))
     ranking.sort(key=lambda row: (row['score'] is None, -(row['score'] or 0), row['pool']))
     return dict(pool=ranking[0]['pool'] if ranking[0]['state'] == 'eligible' else None, ranking=ranking)
 
@@ -1224,7 +1246,8 @@ def format_recommendation(result):
         if row['pace'] and row['pace']['empty_at']:
             windows.append(pace_text(row['pace']))
         breakdown = f" [{', '.join(windows)}]" if windows else ''
-        parts.append(f"{row['pool']} {score}{breakdown}")
+        lock = open_lock_text(row)
+        parts.append(f"{row['pool']} {score}{breakdown}" + (f' {lock}' if lock else ''))
     return f"recommend: {result['pool'] or 'none'} ({' · '.join(parts)})"
 
 
@@ -1387,6 +1410,8 @@ def format_summary(summary, now):
                  f"observed {local(row['observed_at'])} ({span(row['age_seconds'])} ago, {row['freshness']})"]
         if row['allowed'] is False:
             parts.append('usage not allowed')
+        if open_lock_text(row):
+            parts.append(open_lock_text(row))
         if row['rate']:
             parts.append(f"burn {row['rate']['percent_per_hour']:+.2f}%p/h over {span(row['rate']['hours'] * 3600)}")
         else:
@@ -1483,6 +1508,7 @@ def _query_one(directory, since, provider, now):
     summary['provider'] = provider
     assess(summary, records, now)
     if provider == 'claude':
+        mark_open_lock(summary, directory.parent)
         claude_current(summary, records, now)
     summary['announcements'] = announcements
     return records, summary
@@ -1536,7 +1562,7 @@ def snapshot(state_dir, provider='all', now=None):
                    used_percent=rounded(row['used_percent']), remaining_percent=rounded(row['remaining_percent']),
                    resets_at=row['resets_at'], allowed=row['allowed'], observed_at=row['observed_at'],
                    age_seconds=int(row['age_seconds']), freshness=row['freshness'],
-                   current_login=bool(row.get('current')), risk=risk_fields(row['risk']), pace=pace(row['pace']))
+                   current_login=bool(row.get('current')), open_locked=row.get('open_locked', False), risk=risk_fields(row['risk']), pace=pace(row['pace']))
               for row in summary['buckets']]
     recommendation = None
     if provider == 'all':
@@ -1544,7 +1570,8 @@ def snapshot(state_dir, provider='all', now=None):
         recommendation = dict(pool=found['pool'], ranking=[
             dict(pool=row['pool'], state=row['state'], score=rounded(row['score']), weekly_headroom=rounded(row['weekly']),
                  short_headroom=rounded(row['short']), weekly_remaining_percent=rounded(row['remaining_percent']),
-                 weekly_resets_at=row['resets_at'], pace=pace(row['pace']), reason=row['reason'])
+                 weekly_resets_at=row['resets_at'], pace=pace(row['pace']), reason=row['reason'],
+                 open_locked=row.get('open_locked', False))
             for row in found['ranking']])
     return dict(provider=provider, server_time=utc(now), recommend=recommendation, limits=limits)
 
