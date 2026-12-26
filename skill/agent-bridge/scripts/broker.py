@@ -2297,6 +2297,17 @@ CLOSE_CLAIM_NOTE = 'Enrolled Codex operator accepted the native archive handoff'
 HANDOFF_ARCHIVE_STEP = 'Archive the thread in Codex Desktop or have an enrolled operator claim the handoff'
 
 
+def unsent_handoff(state, route):
+    """How to send a close request still waiting for its first delivery (#401), or None."""
+    message = state.close_message(route['closing'])
+    if message is None or message['state'] != 'pending':
+        return None
+    flags = '--archive' if 'closing_native_scope' in route else '--archive --handoff'
+    return (f"The archive request {message['id']} was not delivered to the close operator, and --finish does not "
+            f"send it. Run close {route['name']} --project {route['project']} {flags} to send it, "
+            'then rerun this command if the route is still closing.')
+
+
 async def finish_close(state, args, *, requeue=False):
     finished_target = None if requeue else state.finished_close_target(args)
     route = finished_target if finished_target is not None else state.closing_route(args)
@@ -2331,6 +2342,9 @@ async def finish_close(state, args, *, requeue=False):
             raise ValueError(f'{error}. The archive bit is set, but the rollout is still under sessions/. '
                              'Leave the thread as is and report it. '
                              'This state cannot be finished through Agent Bridge yet.') from None
+        unsent = unsent_handoff(state, route)
+        if unsent is not None:
+            raise ValueError(f'{error}. The archive bit is 0. {unsent}') from None
         raise ValueError(f'{error}. The archive bit is 0. {HANDOFF_ARCHIVE_STEP}, '
                          'then rerun this exact command.') from None
     result = await state.serialized(commit_close, state, args, route)

@@ -177,6 +177,8 @@ Codex 종료는 스레드의 보관 비트와 `archived_sessions` 아래에 연�
 
 담당자가 라우트를 제거한 뒤 원래 종료 ID와 세션으로 `close --finish`를 실행하면, 일치하는 완료 기록이 `done`으로 남아 있고 네이티브 보관이 확인될 때 종료 코드 0과 `already_finished: true`를 반환한다.
 
+종료 결과가 `operator_delivery: pending`이면 보관 요청이 전달되지 않은 것이다. 같은 `close` 명령을 다시 실행한다. `--finish`는 보관 여부만 확인한다(#401).
+
 `archive-sweep --cwd-prefix /absolute/workspace`로 Codex 보관 후보와 거부 사유를 읽기 전용으로 확인한다. 비공개 JSON을 검토한 뒤 `archive-sweep --apply --manifest FILE`로 적용한다. Codex 종료는 네이티브 보관(보관 비트와 `archived_sessions`로 옮겨진 rollout)을 확인하며 Codex 상태에 쓰지 않는다. 일괄 보관은 보관 비트를 다시 읽어 확인한다. 되돌리기는 하위 스레드에도 영향을 줄 수 있다. [Codex 일괄 보관](usage.md#codex-일괄-보관).
 
 Claude 데스크톱은 세션을 스스로 닫는다. 화면에 안 보이는 세션은 마지막 턴 뒤 900초가 지나면 멈추고, 메모리가 부족하면 가장 오래 쉰 세션을 내린다. 그러면 CLI가 끝나고 레지스트리 기록과 inbox 소켓이 사라진다. 이런 라우트로 `claude-peer` push가 오면 브릿지가 먼저 세션을 깨운다. 데스크톱 메타데이터에서 `cliSessionId`로 찾은 `claude://claude.ai/epitaxy/<local_id>`를 열면, 앱이 같은 세션 ID와 대화 기록을 새 PID로 이어 받는다. 새 inbox 소켓이 뜨면 메시지를 한 번만 push한다. 그때까지 메시지는 `dispatching`이고, 다른 결과면 아무것도 보내지 않은 채 `pending`으로 돌아간다. 브릿지는 스스로 다시 열거나 다시 보내지 않는다. `bridge.py wake NAME --project P`는 같은 단계를 명시적으로 한다. 링크를 열면 앱이 그 세션으로 포커스를 옮기고 앞으로 올 수 있다. 예약 작업 세션(앱이 세션 간 메시징을 끈 채 띄운다)과 IDE 세션은 `unsupported`다.
