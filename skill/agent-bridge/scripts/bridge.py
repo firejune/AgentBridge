@@ -1340,7 +1340,7 @@ def add_lookup_commands(sub):
     p.add_argument('name')
     p.add_argument('--project',required=True)
     p.add_argument('--force',action='store_true',help='Replace a title the session already has')
-    p = sub.add_parser('policy',help='Show the model policy (defaults, denylist) the bridge enforces; read-only')
+    p = sub.add_parser('policy',help='Show the owner policy (defaults, denylist, open locks) the bridge enforces; read-only')
     p.add_argument('--state-dir')
     p = sub.add_parser('codex-model',help="Deprecated UUID alias for model NAME --set; changes next-turn settings")
     p.add_argument('id',metavar='SESSION_ID')

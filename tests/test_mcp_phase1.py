@@ -1317,6 +1317,23 @@ class PhaseTest(unittest.TestCase):
             resolve.assert_called_once()
             opening.assert_not_called()
 
+    def test_create_under_the_claude_ide_lock_is_definite_and_opens_nothing(self):
+        backend = phase.Backend(str(self.root / 'broker.sock'))
+        self.engine.backend = backend
+        state = self.root / 'broker.state'
+        state.mkdir(exist_ok=True)
+        (state / 'policy.json').write_text('{"open_locks": ["claude/ide"]}')
+        with patch.object(backend, 'instance', return_value='instance1'), \
+                patch.object(phase.sessions, 'open_session') as opening:
+            accepted = self.call('bridge_session_create', workspace_alias='test',
+                                 idempotency_key='create_locked_ide')['data']
+            self.engine.tick()
+            result = self.call('bridge_operation_get', operation_id=accepted['operation_id'])['data']
+            self.assertEqual((result['status'], result['failure']['code']), ('failed', 'NOT_AUTHORIZED'))
+            self.assertIn('locked opening new Claude IDE sessions', result['failure']['message'])
+            self.assertNotIn(str(state), json.dumps(result))
+            opening.assert_not_called()
+
     def test_explicit_model_does_not_reclassify_ambiguous_open(self):
         backend = phase.Backend(str(self.root / 'broker.sock'))
         self.engine.backend = backend

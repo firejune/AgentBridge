@@ -70,7 +70,7 @@ python3 "$bridge_cli" register claude-worker --project PROJECT --transport claud
 - **대기 중인 전송**. `show`와 CLI `inbox`는 다른 전송에 막힌 `pending` 메시지에 `blocked_by`와 `pending behind <id> since <time>`을 표시한다. `dispatching` 전송(깨우기 등) 뒤의 `claude-peer` push는 자기 한도 안에서 그 전송을 한 번 기다린다. 그 전송이 전달로 끝나면 한 번 push하고, 아니면 앞 전송이 끝난 상태를 붙인 그 노트(`… (<상태>); not sent`)를 남긴다. 차단 중인 전송을 `resolve`하기 전에 발신 측 전송 클라이언트가 종료됐는지와 정확한 수신 세션을 확인한다. 미확정 전송은 자동 재시도하지 않는다. `peerToken` 키는 메모리에서만 읽는다.
 - **유휴로 닫힌 세션 (wake)**: Claude 데스크톱은 안 보이는 세션을 마지막 턴 뒤 900초에 멈추고, 메모리가 부족하면 쉬는 세션을 내린다. 그러면 기록과 소켓이 사라진다. 그 라우트로 push하면 먼저 `claude://claude.ai/epitaxy/<local_id>`를 열고, 같은 `sessionId`가 inbox 소켓과 함께 돌아오기를 기다린 뒤 한 번 push한다(최대 30초, 전송 한도 안에서, push용 5초를 남긴다)(결과에 `wake: woken`). `unsupported`나 `uncertain`이면 아무것도 보내지 않은 채 `pending`으로 돌아간다. 이걸 반복해서 돌리지 않는다. 명시적으로는 `wake NAME --project P`로 확인한다(`woken` · `already-live`는 종료 코드 0, `unsupported` · `uncertain`은 1). 링크를 열면 앱이 그 세션으로 포커스를 옮기고 앞으로 올 수 있다. 예약 작업 세션과 IDE 세션은 `unsupported`다.
 - **새 세션 열기**:
-  - **IDE (`--host ide`)**: IDE CLI로 해당 폴더 창을 포커스/오픈한 뒤 `<scheme>://anthropic.claude-code/open`을 열어 `--cwd` 아래 새 `entrypoint == "claude-vscode"` 레코드 하나를 사람 개입 없이 즉시 등록한다.
+  - **IDE (`--host ide`)**: IDE CLI로 해당 폴더 창을 포커스/오픈한 뒤 `<scheme>://anthropic.claude-code/open`을 열어 `--cwd` 아래 새 `entrypoint == "claude-vscode"` 레코드 하나를 사람 개입 없이 즉시 등록한다. 소유자의 열기 잠금이 걸려 있으면 거부한다.
   - **데스크톱 (기본)**: `claude://code/new?folder=…&q=…`를 열고 사람이 Enter를 눌러 생성된 `entrypoint == "claude-desktop"`(`hostSessionId: "local_…"`) 레코드를 `--timeout`까지 기다려 등록한다.
   - 새 Claude 세션 생성 시 `--model`은 거부된다(UI 선택기 또는 데스크톱 `model --set` 사용).
 - ⛔ **`--transport claude`(resume)는 라이브 세션에 절대 쓰지 않는다.** 살아 있는 대화에 들어가지 않고 별개의 CLI 사본을 띄운다. 쉬고 있는 전용 CLI 세션에만 사용한다.
@@ -204,6 +204,7 @@ python3 "$bridge_cli" policy                                    # 적용 중인 
 ```
 
 - **정책**: `<state-dir>/policy.json`(예: `{"defaults": {"agy": "gemini-4-argon-medium"}, "deny": {"codex": ["gpt-6-astra"]}}`)에 저장하며 사람만 수정한다. 파일이 없을 때는 시드 거부 목록 `{"codex": ["gpt-6-astra"]}`가 적용된다.
+- **열기 잠금**: `policy.json`에 `"open_locks": ["claude/ide"]`가 있으면 `open`, `register --new`, MCP 생성은 IDE를 건드리기 전에 새 Claude IDE 세션을 거부한다. 링크나 IDE CLI로 우회하지 말고 소유자에게 열어 달라고 한 뒤 그 ID를 `--discover`로 등록한다. 이미 있는 세션, Claude 데스크톱, Antigravity에는 영향이 없다.
 - **Antigravity (`agy`)**: 마지막 generator의 `plannerConfig`를 읽는다. 전환은 대기 중일 때만 허용되며, 기존 플래너 설정을 유지한 채 `requestedModel`만 바꿔 **새 모델로 실제 턴 1회**를 실행한다(실측 generator 2–8개, 10–90초; `generators_spent`·`busy_after` 보고). `busy_after: true`면 전환은 완료된 것이므로 다시 보내지 말고 대기 상태가 될 때까지 기다린다.
 - **Codex (`codex`)**: 정확한 데스크톱 소유자의 **다음 턴 모델 설정**을 읽고 `thread-follower-update-thread-settings`로 전환 후 재조회로 검증한다. 진행 중인 턴은 끊지 않는다. 기본 로컬 IPC 소켓이 없거나 수신 서버가 없으면 등록된 데스크톱 롤아웃의 마지막 모델과 출처를 표시한다.
 - **Claude (`claude-peer`)**: 대화 기록의 최신 assistant 메시지에서 모델을 읽는다. 데스크톱 세션 전환은 `policy.json`에 지정된 `command_post` 세션(`{"command_post": {"claude": "<경로>"}}`)을 통해 `set_session_model`을 중계하며, 전환 응답(`applies: next turn`)이 확정 결과다(한 턴이 돌기 전까지 기록 조회에 이전 모델이 보여도 재전환하지 않는다). VS Code / IDE 세션 전환은 `unsupported (STOP)`다.

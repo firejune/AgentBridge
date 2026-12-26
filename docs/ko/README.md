@@ -210,12 +210,13 @@ Antigravity (`agy`) 공급자 실패 관찰은 등록된 모든 `agy` 라우트�
 ```bash
 python3 "$bridge_cli" model NAME --project my-app              # 현재 모델 조회
 python3 "$bridge_cli" model NAME --project my-app --set MODEL  # 모델 전환 후 재조회 검증
-python3 "$bridge_cli" policy                                   # 적용 중인 기본값 및 거부 목록 확인
+python3 "$bridge_cli" policy                                   # 적용 중인 기본값 · 거부 목록 · 열기 잠금 확인
 ```
 
 - **Antigravity (`agy`)**: 마지막 generator의 `plannerConfig`에서 모델을 읽는다. 대기 중 전환 시 기존 플래너 설정(`knowledgeConfig` 등)을 유지한 채 `requestedModel`만 바꿔 1회 호출로 적용한다.
 - **Codex (`codex`)**: 정확한 데스크톱 소유자의 다음 턴 모델 설정을 읽고 `thread-follower-update-thread-settings`로 전환 후 재조회로 검증한다. 기본 로컬 IPC 소켓이 없거나 수신 서버가 없으면 등록된 데스크톱 롤아웃의 마지막 모델과 출처를 표시한다.
 - **Claude (`claude-peer`)**: 대화 기록의 최신 assistant 메시지에서 모델을 읽는다. 데스크톱 세션 전환은 `policy.json`에 지정된 `command_post` 세션을 통해 `set_session_model`을 중계하며, IDE 세션 전환은 `unsupported`(IDE 모델 선택기 사용)다.
+- **열기 잠금**: 소유자가 `policy.json`에 `"open_locks": ["claude/ide"]`를 넣으면 브리지는 `open`, `register --new`, MCP 어느 쪽으로도 새 Claude IDE 세션을 열지 않는다. 이미 있는 세션은 그대로 쓸 수 있고, 소유자가 직접 연 세션은 `--session ID --discover`로 등록한다.
 
 ### 3. 구독 한도 및 위험도 모니터링 (`usage`)
 

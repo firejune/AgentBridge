@@ -45,7 +45,8 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(models.load_policy(self.dir)['deny'], {})
 
     def test_malformed_policy_is_an_error_not_an_empty_list(self):
-        for text in ('{', '[]', '{"deny": {"codex": "gpt-6-astra"}}', '{"defaults": {"agy": ""}}'):
+        for text in ('{', '[]', '{"deny": {"codex": "gpt-6-astra"}}', '{"defaults": {"agy": ""}}',
+                     '{"open_locks": "claude/ide"}', '{"open_locks": ["claude-ide"]}', '{"open_locks": [1]}'):
             (self.dir / 'policy.json').write_text(text)
             with self.assertRaises(ValueError):
                 models.load_policy(self.dir)
@@ -224,6 +225,48 @@ class NewSessionPolicyTest(unittest.TestCase):
             self.assertEqual((code, out.get('unsupported')), (1, True))
             self.assertIn('cannot be given a model', out['error'])
             opened.assert_not_called()
+
+    def test_claude_ide_lock_refuses_every_cli_opening_before_the_ide_is_touched(self):
+        Path(self.state, 'policy.json').write_text('{"open_locks": ["claude/ide"]}')
+        with patch.object(sessions, 'open_claude_ide') as opened, \
+                patch.object(bridge, 'require_free_registration_name'):
+            for argv in (['open', '--provider', 'claude'],
+                         ['register', 'w', '--project', 'p', '--transport', 'claude-peer', '--new']):
+                with self.subTest(command=argv[0]):
+                    code, out = run([*argv, '--host', 'ide', '--cwd', self.state, '--state-dir', self.state])
+                    self.assertEqual(code, 1)
+                    self.assertIn('owner locked opening new Claude IDE sessions', out['error'])
+                    self.assertIn('--session ID --discover', out['error'])
+            opened.assert_not_called()
+
+    def test_claude_ide_lock_leaves_other_hosts_and_an_unlocked_ide_open(self):
+        policy = Path(self.state, 'policy.json')
+        argv = ['open', '--provider', 'claude', '--cwd', self.state, '--state-dir', self.state]
+        policy.write_text('{"open_locks": ["claude/ide"]}')
+        with patch.object(sessions, 'open_claude', return_value={'created': True}) as opened:
+            self.assertEqual(run(argv)[0], 0)
+            opened.assert_called_once()
+        with patch.object(agy_live, 'discover_host_server', return_value={}), \
+                patch.object(agy_live, 'resolve_model', return_value={'model_id': 'm', 'model_enum': 'E'}), \
+                patch.object(agy_live, 'open_agy', return_value={'created': True}) as opened:
+            self.assertEqual(run(['open', '--provider', 'agy', '--host', 'ide', *argv[3:]])[0], 0)
+            opened.assert_called_once()
+        for text in ('{}', '{"open_locks": []}', None):
+            policy.write_text(text) if text else policy.unlink()
+            with self.subTest(policy=text), \
+                    patch.object(sessions, 'open_claude_ide', return_value={'created': True}) as opened:
+                self.assertEqual(run([*argv, '--host', 'ide'])[0], 0)
+                opened.assert_called_once()
+
+    def test_claude_ide_lock_keeps_registration_of_an_existing_session(self):
+        Path(self.state, 'policy.json').write_text('{"open_locks": ["claude/ide"]}')
+        row = {'id': SID, 'cwd': self.state}
+        with patch.object(sessions, 'resolve_claude_peer', return_value=row), \
+                patch.object(bridge, 'register_route', return_value={}) as registered:
+            code, _ = run(['register', 'w', '--project', 'p', '--transport', 'claude-peer', '--session', SID,
+                           '--discover', '--state-dir', self.state])
+        self.assertEqual(code, 0)
+        registered.assert_called_once()
 
     def test_agy_new_refuses_a_denied_alias_and_passes_the_resolved_id(self):
         Path(self.state, 'policy.json').write_text('{"deny": {"agy": ["Gemini 3.8 Flash (Medium)"]}}')

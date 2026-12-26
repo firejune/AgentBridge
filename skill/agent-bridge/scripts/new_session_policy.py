@@ -9,6 +9,8 @@ from pathlib import Path
 POLICY_FILE = 'policy.json'
 CODEX_DESKTOP_WAKE_PERMISSIONS = 'codex_desktop_wake_permissions'
 CODEX_SELF_ARCHIVE = 'codex_self_archive'
+OPEN_LOCKS = 'open_locks'
+LOCKABLE = {'claude/ide': 'Claude IDE'}
 # Seed from the owner's rule of 2026-10-23; applies only while no policy file exists.
 SEED_DENY = {'codex': ['gpt-6-astra']}
 DEFAULT_MODELS = {'codex': 'gpt-6.2-sol'}
@@ -20,12 +22,23 @@ class CodexDesktopWakePolicyError(ValueError):
                          'or set to "workspace-write"')
 
 
+class OpenLocked(ValueError):
+    """The owner reserved opening this kind of session; nothing was opened."""
+
+    def __init__(self, label, path):
+        self.summary = f'The owner locked opening new {label} sessions; only the owner opens one'
+        super().__init__(f'{self.summary}. Nothing was opened. Ask the owner to open it in the IDE, then bind it '
+                         'with: register NAME --project PROJECT --transport claude-peer --session ID --discover. '
+                         f'The lock is "{OPEN_LOCKS}" in {path}; only a person edits that file')
+
+
 def load_policy(state_dir):
     path = Path(state_dir).expanduser() / POLICY_FILE
     try:
         raw = path.read_text(encoding='utf-8')
     except FileNotFoundError:
-        return {'path': str(path), 'exists': False, 'defaults': {}, 'deny': SEED_DENY, 'command_post': {}}
+        return {'path': str(path), 'exists': False, 'defaults': {}, 'deny': SEED_DENY, 'command_post': {},
+                OPEN_LOCKS: []}
     try:
         data = json.loads(raw)
     except ValueError as error:
@@ -44,7 +57,11 @@ def load_policy(state_dir):
     if not isinstance(post, dict) or not all(isinstance(k, str) and isinstance(v, str) and v.strip()
                                              for k, v in post.items()):
         raise ValueError(f'{path}: "command_post" must map a provider to a registered route name')
-    policy = {'path': str(path), 'exists': True, 'defaults': defaults, 'deny': deny, 'command_post': post}
+    locks = data.get(OPEN_LOCKS, [])
+    if not isinstance(locks, list) or not all(isinstance(item, str) and item in LOCKABLE for item in locks):
+        raise ValueError(f'{path}: "{OPEN_LOCKS}" must be a list of: ' + ', '.join(sorted(LOCKABLE)))
+    policy = {'path': str(path), 'exists': True, 'defaults': defaults, 'deny': deny, 'command_post': post,
+              OPEN_LOCKS: locks}
     if CODEX_DESKTOP_WAKE_PERMISSIONS in data:
         if data[CODEX_DESKTOP_WAKE_PERMISSIONS] != 'workspace-write':
             raise CodexDesktopWakePolicyError()
@@ -68,6 +85,12 @@ def require_allowed(policy, provider, *names):
         where = policy['path'] if policy['exists'] else f"the built-in seed (no {policy['path']})"
         raise ValueError(f'Model {hit!r} is on the {provider} denylist in {where}; '
                          'only a person edits that list')
+
+
+def require_unlocked(policy, provider, host):
+    kind = f'{provider}/{host}'
+    if kind in policy[OPEN_LOCKS]:
+        raise OpenLocked(LOCKABLE[kind], policy['path'])
 
 
 def env_name(provider):
