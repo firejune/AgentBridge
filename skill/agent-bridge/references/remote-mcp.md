@@ -150,6 +150,9 @@ row per window with the percent left, reset time, `observed_at`, `freshness`,
 the way local `bridge.py usage` does: `claude` is the login of a Claude session
 report from the last hour, `claude-ide` the Claude Code login. The score is the
 lowest of `weekly_headroom`, `short_headroom` and `pace.left_at_reset`.
+`open_locked` is true on the `ide` limits and the `claude-ide` pool while the owner
+locks opening new Claude IDE sessions. Rank and score do not change: sessions that
+are already open still take work. It is null when the lock cannot be read.
 
 The tool only reads samples the broker already keeps, normally up to 15 minutes
 apart. It cannot force a refresh, and a burst after the last sample is not seen:

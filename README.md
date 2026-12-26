@@ -236,7 +236,7 @@ python3 "$bridge_cli" policy                                   # Show active def
 - **Antigravity (`agy`)**: Reads the latest generator's `plannerConfig`. Switching while idle runs one invocation preserving existing planner settings (`knowledgeConfig`, etc.).
 - **Codex (`codex`)**: Reads and updates the exact Desktop owner's next-turn model settings (`thread-follower-update-thread-settings`) without interrupting an active turn. With the default local IPC socket missing or unserved, readback reports the last recorded model from the registered Desktop rollout and names that source.
 - **Claude (`claude-peer`)**: Reads the latest assistant model from the transcript. Desktop switching relays `set_session_model` through a configured `command_post` route in `policy.json`; IDE switching is `unsupported` (use the IDE picker).
-- **Open lock**: The owner can add `"open_locks": ["claude/ide"]` to `policy.json`. The bridge then refuses to open a new Claude IDE session through `open`, `register --new` or MCP. Existing sessions still work, and a session the owner opened is registered with `--session ID --discover`.
+- **Open lock**: The owner can add `"open_locks": ["claude/ide"]` to `policy.json`. The bridge then refuses to open a new Claude IDE session through `open`, `register --new` or MCP. Existing sessions still work, and a session the owner opened is registered with `--session ID --discover`. While the lock is on, `usage` marks the `claude/ide` rows and the `claude-ide` recommendation `LOCKED for new sessions` (JSON `open_locked`). Score and rank stay the same, because a session that is already open can still take work (#405).
 
 ### 3. Subscription Usage & Risk Monitoring (`usage`)
 

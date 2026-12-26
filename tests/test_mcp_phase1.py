@@ -1236,6 +1236,14 @@ class PhaseTest(unittest.TestCase):
             self.assertEqual(row['score'], row['pace']['left_at_reset'])
             self.assertNotIn('private', json.dumps(payload))
             self.assertNotIn(str(self.root), json.dumps(payload))
+            self.assertEqual({r['open_locked'] for r in data['limits']} | {row['open_locked']}, {False})
+            policy = directory.parent / 'policy.json'
+            for text, locked in (('{"open_locks": ["claude/ide"]}', True), ('{broken', None)):
+                policy.write_text(text)
+                marked = call()['data']
+                self.assertEqual({r['open_locked'] for r in marked['limits']}, {locked})
+                self.assertEqual({r['pool']: r['open_locked'] for r in marked['recommend']['ranking']}['claude-ide'], locked)
+            policy.unlink()
             only = call(provider='claude')['data']
             self.assertEqual((only['recommend'], len(only['limits'])), (None, 2))
             self.assertEqual(call(provider='codex')['data']['limits'], [])
