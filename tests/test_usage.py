@@ -675,10 +675,6 @@ class EventCliTests(EventBase):
         self.assertIn('next early reset ~', [line for line in lines if line.startswith('codex/codex 7d:')][-1])
         self.assertEqual(len(self.store.load()), 2)  # nothing was sampled
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class RiskTests(Base):
     def brief(self, now):
         return usage.brief(self.root / 'state', now=now)
@@ -1886,3 +1882,7 @@ class RecommendationTests(unittest.TestCase):
         row = next(r for r in result['ranking'] if r['pool'] == 'claude')
         self.assertEqual((row['state'], row['reason']), ('unknown', 'weekly reading missing'))
         self.assertIsNone(row['remaining_percent'])
+
+
+if __name__ == '__main__':
+    unittest.main()
