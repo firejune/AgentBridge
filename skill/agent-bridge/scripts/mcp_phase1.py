@@ -1212,6 +1212,9 @@ class Engine:
                 except ModelSelectionRefusal:
                     self.fail(op, 'MODEL_UNAVAILABLE', unknown=False)
                     return
+                except models.OpenLocked as error:
+                    self.fail(op, 'NOT_AUTHORIZED', unknown=False, message=error.summary)
+                    return
                 self.update(op,stage='created',backend_session=sid)
                 session = {'id':opaque('as_'),'uuid':sid,'alias':op['alias'],'workspace':op['workspace'],
                            'agent_type':agent_type,'transport':AGENT_TRANSPORTS[agent_type],

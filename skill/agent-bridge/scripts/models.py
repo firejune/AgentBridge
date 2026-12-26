@@ -17,8 +17,8 @@ import sessions
 import codex_live
 import codex_new
 import codex_wake_open
-from new_session_policy import (CODEX_DESKTOP_WAKE_PERMISSIONS, POLICY_FILE, SEED_DENY, default_model, denied,
-                                env_name, load_policy, require_allowed)
+from new_session_policy import (CODEX_DESKTOP_WAKE_PERMISSIONS, POLICY_FILE, SEED_DENY, OpenLocked, default_model,
+                                denied, env_name, load_policy, require_allowed, require_unlocked)
 
 PROVIDER = {'codex': 'codex', 'agy': 'agy', 'claude-peer': 'claude', 'claude': 'claude'}
 
@@ -36,14 +36,15 @@ class SwitchError(ValueError):
 # --- Policy: per-provider defaults and the denylist -------------------------
 # A person edits <state-dir>/policy.json; the bridge only reads it.
 #   {"defaults": {"agy": "gemini-4-argon-medium"}, "deny": {"codex": ["gpt-6-astra"]},
-#    "command_post": {"claude": "hq"}}
+#    "command_post": {"claude": "hq"}, "open_locks": ["claude/ide"]}
 # "command_post" names, per provider, the registered route that performs a
 # switch the bridge cannot make itself (Claude desktop: see claude_desktop_switch).
 
 
 def new_session_policy(args, provider, state_dir):
-    """Apply the owner's defaults and denylist before any session is created."""
+    """Apply the owner's open locks, defaults and denylist before any session is created."""
     policy = load_policy(state_dir)
+    require_unlocked(policy, provider, getattr(args, 'host', 'desktop'))
     if provider == 'codex':
         args.model, source = codex_new.resolve_model(args.model, policy=policy)
         args.queue_wake_workspace_write = CODEX_DESKTOP_WAKE_PERMISSIONS in policy

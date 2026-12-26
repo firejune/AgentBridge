@@ -178,7 +178,9 @@ are limited to 128 characters. Omit `model` to preserve existing default
 behavior. Create still requires the create scope and enabled writes. An explicit
 Claude model returns `UNSUPPORTED_MODEL_SELECTION`. A requested model that is
 unavailable or refused by model policy fails with `MODEL_UNAVAILABLE` without
-falling back to another model. Catalog lookup also reports `MODEL_UNAVAILABLE`
+falling back to another model. While the owner's `policy.json` has
+`"open_locks": ["claude/ide"]`, creating a Claude IDE session fails with
+`NOT_AUTHORIZED` and opens nothing. Catalog lookup also reports `MODEL_UNAVAILABLE`
 when it cannot determine the provider's selectable models. Poll `bridge_operation_get` after durable
 acceptance. Reusing a create idempotency key with a changed, added, or removed
 model conflicts. Model listings are discovery snapshots and availability can
