@@ -1027,14 +1027,30 @@ def preflight_native_close_operator(args, target, *, explicit=False):
     if operator is not None:
         # Explicit handoffs dispatch over IPC only; direct ones may use the verified queue.
         allow_queue = not explicit and Path(args.socket).expanduser() == broker.DEFAULT_SOCKET
-        try:
+
+        def check():
             codex_live.deliver(operator['route'], str(uuid.uuid4()), '', args.timeout, dry_run=True,
                                allow_queue=allow_queue, close_handoff=True)
+
+        try:
+            try:
+                check()
+            except codex_queue.ThreadNotLoaded:
+                # Desktop does not keep an idle chat loaded, and the queue needs it loaded beside ChatGPT Dot.
+                try:
+                    codex_queue.load_thread(operator['route']['session'])
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass  # The check below decides and says what is wrong.
+                check()
         except codex_live.EndpointUnavailable as error:
             detail = ' The local Desktop queue could not be verified.' if allow_queue and error.default_absent else ''
             raise ValueError(f'Enrolled Codex close operator is unavailable. {error}{detail}') from None
-        except codex_queue.QueueOwnerUnavailable:
-            raise
+        except codex_queue.QueueOwnerUnavailable as error:
+            # "This thread" in the detail is the operator chat (#397).
+            name = f"{operator['route']['project']}/{operator['route']['name']}"
+            detail = str(error).removeprefix(error.SUMMARY).strip()
+            raise codex_queue.QueueOwnerUnavailable(
+                f'This is the enrolled close operator chat {name}, not the session being closed. {detail}') from None
         except codex_live.DeliveryError as error:
             raise ValueError(f'Enrolled Codex close operator is unavailable. {error}') from None
     return operator
@@ -1875,6 +1891,8 @@ def close_operator_health(args, budget=CODEX_HEALTH_SECONDS, wait=CLOSE_OPERATOR
             outcome['result'] = {'state': 'unavailable', 'reason': 'operator chat is archived'}
         except codex_live.EndpointUnavailable:
             outcome['result'] = {'state': 'unavailable', 'reason': 'no Codex delivery path'}
+        except codex_queue.ThreadNotLoaded:
+            outcome['result'] = {'state': 'ok', 'reason': 'operator chat is not loaded; the next close opens it'}
         except Exception:
             outcome['result'] = {'state': 'unavailable', 'reason': 'operator chat cannot be reached'}
         else:

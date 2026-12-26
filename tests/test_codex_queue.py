@@ -247,6 +247,77 @@ class QueueOwnerTests(unittest.TestCase):
                 self.assertNotIn(self.THREAD, detail)
                 self.assertIsNone(self.owner_with_lock(read(), state)[0])
 
+    def test_only_an_unloaded_thread_raises_the_loadable_refusal(self):
+        for holders, state, loadable in (('', 'missing', True), ('', 'none', True),
+                                         ('4243\n', 'exclusive', False), ('4242\n', 'shared', False)):
+            with self.subTest(holders=holders, state=state):
+                with self.assertRaises(codex_queue.QueueOwnerUnavailable) as raised:
+                    self.owner_with_lock(self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT), holders),
+                                         state, explain=True)
+                self.assertIs(isinstance(raised.exception, codex_queue.ThreadNotLoaded), loadable)
+
+    def test_load_thread_opens_the_exact_thread_and_waits_for_its_lock(self):
+        lock = Path('/tmp') / codex_queue.WRITER_LOCKS / f'{self.THREAD}.lock'
+        with (patch.object(codex_queue, 'default_stores', return_value=(Path('/tmp/state'), Path('/tmp/queue'))),
+              patch.object(codex_queue.subprocess, 'run') as opened,
+              patch.object(codex_queue.time, 'sleep'),
+              patch.object(codex_queue, 'query_writer_lock', side_effect=['missing', 'none', 'exclusive']) as query):
+            self.assertIs(codex_queue.load_thread(self.THREAD), True)
+            self.assertEqual(opened.call_args.args[0], ['/usr/bin/open', '-g', '-a', str(codex_queue.APP),
+                                                       f'codex://threads/{self.THREAD}'])
+            opened.assert_called_once()
+            query.assert_called_with(lock)
+            query.side_effect = None
+            query.return_value = 'none'
+            self.assertIs(codex_queue.load_thread(self.THREAD, timeout=0), False)
+            opened.reset_mock()
+            for thread in ('../x', self.THREAD.upper(), ''):
+                with self.subTest(thread=thread), self.assertRaises(ValueError):
+                    codex_queue.load_thread(thread)
+            opened.assert_not_called()
+
+    def test_close_preflight_loads_the_operator_chat_once_and_names_it_in_refusals(self):
+        operator = {'route': {'project': 'ops', 'name': 'archiver', 'transport': 'codex', 'cwd': '/tmp',
+                              'session': self.THREAD}}
+        target = {'project': 'p', 'name': 'target', 'session': str(uuid.uuid4())}
+        args = Mock(socket=str(bridge.broker.DEFAULT_SOCKET), timeout=1)
+        unloaded = codex_queue.ThreadNotLoaded(codex_queue.NOT_LOADED)
+        other = codex_queue.QueueOwnerUnavailable('Queue holders: pid 42, pid 43.')
+        failed = subprocess.CalledProcessError(1, ['open'])
+        cases = {
+            'loaded': ([None], None, 0, None),
+            'opened': ([unloaded, None], None, 1, None),
+            'still unloaded': ([unloaded, unloaded], None, 1, 'has not loaded this thread'),
+            'open failed': ([unloaded, unloaded], failed, 1, 'has not loaded this thread'),
+            'another conflict': ([other], None, 0, 'pid 42, pid 43'),
+        }
+        for name, (checks, opening, loads, refusal) in cases.items():
+            with (self.subTest(case=name),
+                  patch.object(bridge.broker, 'request', return_value={'operator': operator}),
+                  patch.object(codex_live, 'deliver', side_effect=checks) as deliver,
+                  patch.object(codex_queue, 'load_thread', side_effect=opening) as load):
+                if refusal is None:
+                    self.assertEqual(bridge.preflight_native_close_operator(args, target), operator)
+                else:
+                    with self.assertRaises(codex_queue.QueueOwnerUnavailable) as raised:
+                        bridge.preflight_native_close_operator(args, target)
+                    text = str(raised.exception)
+                    self.assertIn('close operator chat ops/archiver, not the session being closed. ', text)
+                    self.assertIn(refusal, text)
+                    self.assertEqual(text.count(codex_queue.QueueOwnerUnavailable.SUMMARY), 1)
+                self.assertEqual(deliver.call_count, len(checks))
+                self.assertTrue(all(call.kwargs['dry_run'] for call in deliver.call_args_list))
+                self.assertEqual([call.args for call in load.call_args_list], [(self.THREAD,)] * loads)
+
+    def test_ping_reports_an_unloaded_operator_chat_without_opening_it(self):
+        operator = {'route': {'session': self.THREAD}}
+        with (patch.object(bridge.broker, 'request', return_value={'operator': operator}),
+              patch.object(codex_live, 'deliver', side_effect=codex_queue.ThreadNotLoaded('x')),
+              patch.object(codex_queue, 'load_thread') as load):
+            self.assertEqual(bridge.close_operator_health(Mock(socket='/tmp/none'), wait=5),
+                             {'state': 'ok', 'reason': 'operator chat is not loaded; the next close opens it'})
+            load.assert_not_called()
+
     def test_missing_lock_file_reads_as_not_loaded(self):
         # lsof exits 1 with a status error on stderr for a missing file.
         lock = str(Path('queue').parent / codex_queue.WRITER_LOCKS / f'{self.THREAD}.lock')

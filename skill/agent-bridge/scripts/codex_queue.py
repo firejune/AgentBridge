@@ -65,6 +65,10 @@ class QueueOwnerUnavailable(QueueUnavailable):
         super().__init__(self.SUMMARY, detail=f'{self.SUMMARY} {detail}')
 
 
+class ThreadNotLoaded(QueueOwnerUnavailable):
+    """The verified Desktop shares the queue with ChatGPT Dot and no process has loaded the thread (#397)."""
+
+
 class QueueSignatureUnavailable(QueueUnavailable):
     SUMMARY = 'Codex Desktop queue CLI signature check failed.'
 
@@ -312,6 +316,30 @@ def _lock_holder_pids(read, path):
     return pids
 
 
+NOT_LOADED = ('The Codex Desktop app-server has not loaded this thread: '
+              'no process holds its writer lock. Open the thread in Codex Desktop, or quit ChatGPT Dot.')
+LOAD_SECONDS = 20
+LOAD_INTERVAL = 0.2
+
+
+def load_thread(thread, timeout=LOAD_SECONDS):
+    """Open a saved thread in Codex Desktop, in the background, and wait until its writer lock is held.
+
+    A wake link does not load an idle thread; the thread's own link does (#397). True only says that
+    some process holds the lock: the caller must run the full owner check again.
+    """
+    path = writer_lock_path(default_stores()[1], thread)
+    subprocess.run(['/usr/bin/open', '-g', '-a', str(APP), f'codex://threads/{thread}'],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=timeout, check=True)
+    deadline = time.monotonic() + timeout
+    while query_writer_lock(path) != 'exclusive':
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(LOAD_INTERVAL)
+    return True
+
+
 def thread_lock_refusal(queue, thread, owner_pid, read, *, unloaded_ok=False):
     """None when only `owner_pid` holds the thread writer lock in exclusive mode, else a reason.
 
@@ -329,8 +357,7 @@ def thread_lock_refusal(queue, thread, owner_pid, read, *, unloaded_ok=False):
     if not before and not after and state in ('missing', 'none'):
         if unloaded_ok:
             return None
-        return ('The Codex Desktop app-server has not loaded this thread: '
-                'no process holds its writer lock. Open the thread in Codex Desktop, or quit ChatGPT Dot.')
+        return NOT_LOADED
     if before != {owner_pid} or after != {owner_pid}:
         return 'This thread’s writer lock is not held by the Desktop app-server alone.'
     if state != 'exclusive':
@@ -413,7 +440,7 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
         else:
             if owner is not None:
                 return owner
-    lock_detail = ''
+    lock_detail, refusal = '', QueueOwnerUnavailable
     if pair_ok and len(pids) == 2:
         try:
             key = frozenset(pids)
@@ -427,6 +454,8 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
                 if reason is None:
                     return owner
                 lock_detail = reason + ' '
+                if reason == NOT_LOADED:
+                    refusal = ThreadNotLoaded
         except OwnerProbeStillRunning:
             raise
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):
@@ -436,7 +465,7 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
     if explain:
         detail = queue_holder_detail(sorted(pids, key=int), read, message_id=message_id,
                                      include_command=include_command, roles=roles.get(frozenset(pids)))
-        raise QueueOwnerUnavailable(lock_detail + detail)
+        raise refusal(lock_detail + detail)
     return None
 
 
