@@ -128,6 +128,18 @@ class RetentionTTLTests(unittest.TestCase):
         self.assertNotIn(source['id'], self.state.messages)
         self.assertIn(control['id'], self.state.messages)
 
+    def test_open_close_request_outlives_the_age_limit_until_it_is_done(self):
+        # Deleting a delivered close request strands its closing route (#403).
+        message = self.send()
+        self.call('resolve', id=message['id'], state='submitted', note='Synthetic acceptance')
+        self.state.messages[message['id']]['close_request'] = {'close_id': 'c'}
+        self.sweep(retention.BODY_TTL * 3)
+        self.assertEqual(self.state.messages[message['id']]['state'], 'submitted')
+        self.assertEqual(self.call('retention-plan')['protected'], {'open_close_request': 1})
+        self.state.status(self.state.messages[message['id']], 'done')
+        self.sweep(retention.BODY_TTL * 5)
+        self.assertIn(message['id'], self.state.compact_messages)
+
     def test_age_removal_frees_capacity_without_compact_quota(self):
         terminal = self.send('terminal')
         self.complete(terminal)
