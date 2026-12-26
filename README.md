@@ -320,6 +320,8 @@ Local agents (Claude Code, Codex, Antigravity) invoke `bridge.py` directly via t
 
 Remote clients with `bridge:read` can use `bridge_models_list` for an allowed workspace and pass a returned model ID to `bridge_session_create` for Codex or Antigravity. Omit `model` to use the existing default behavior. Claude does not offer model selection. [Session model selection](skill/agent-bridge/references/remote-mcp.md#session-model-selection).
 
+Remote clients with `bridge:read` can call `bridge_usage_get` to read the host's subscription limits and the recommended provider pool from the broker's stored samples. [Subscription usage](skill/agent-bridge/references/remote-mcp.md#subscription-usage).
+
 With the facade stopped, local operators can reconcile an unknown message post using `--recover-message-send`. [Message recovery procedure](skill/agent-bridge/references/remote-mcp.md#recover-an-unknown-message-send).
 
 Use `bridge_message_reply({message_id, message, idempotency_key})` to answer independent inbox mail when the connection has `bridge:message:send`. The signed inbox ID selects the original sender’s frozen return route. Reply and ACK are separate actions.

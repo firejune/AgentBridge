@@ -22,7 +22,7 @@ except ImportError:
     jsonschema = None
 
 CALL = {'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'bridge_status','arguments':{}}}
-OTHER_TOOLS = ('bridge_sessions_list','bridge_models_list','bridge_session_create','bridge_session_reopen','bridge_message_send','bridge_operation_get')
+OTHER_TOOLS = ('bridge_sessions_list','bridge_models_list','bridge_usage_get','bridge_session_create','bridge_session_reopen','bridge_message_send','bridge_operation_get')
 
 
 class FakeBroker:
@@ -356,7 +356,7 @@ class ModernProtocolTest(unittest.TestCase):
         rows = [json.loads(line) for line in process.stdout.splitlines()]
         self.assertEqual([row['id'] for row in rows], [1, 2, 3, 4, 5])
         self.assertEqual([row['result'].get('resultType') for row in rows], ['complete']*3 + [None, None])
-        self.assertEqual(len(rows[1]['result']['tools']), 7)
+        self.assertEqual(len(rows[1]['result']['tools']), 8)
         for row in rows[:2]:
             self.assertEqual((row['result']['ttlMs'], row['result']['cacheScope']), (0, 'private'))
         for row in rows[2:]:

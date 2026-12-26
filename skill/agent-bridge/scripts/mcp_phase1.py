@@ -29,12 +29,14 @@ import delivery
 import models
 import reopen
 import sessions
+import usage
 
 TOOLS = json.loads(Path(__file__).with_name('mcp_phase1_tools.json').read_text())['tools']
 SCOPES = {'bridge_status':'bridge:read', 'bridge_sessions_list':'bridge:read',
           'bridge_operation_get':'bridge:read', 'bridge_session_create':'bridge:session:create',
           'bridge_session_reopen':'bridge:session:create',
           'bridge_models_list':'bridge:read',
+          'bridge_usage_get':'bridge:read',
           'bridge_message_send':'bridge:message:send',
           'bridge_inbox_list':'bridge:read', 'bridge_message_get':'bridge:read',
           'bridge_message_ack':'bridge:message:send', 'bridge_message_reply':'bridge:message:send'}
@@ -314,6 +316,9 @@ class Backend:
 
     def models_list(self, workspace, agent_type):
         return models.session_model_options(workspace, agent_type, self.model_state_dir())
+
+    def usage(self, provider):
+        return usage.snapshot(self.model_state_dir(), provider)
 
     def reopen(self, session, *, title=None, timeout=60):
         workspace = session['workspace']
@@ -926,6 +931,8 @@ class Engine:
                 data = self.list_sessions(args,principal)
             elif name == 'bridge_models_list':
                 data = self.models_list(args)
+            elif name == 'bridge_usage_get':
+                data = self.usage(args)
             elif name == 'bridge_operation_get':
                 data = self.get(args,principal)
             elif name in INBOX_TOOLS:
@@ -968,6 +975,12 @@ class Engine:
         return {'workspace_alias':args['workspace_alias'], 'agent_type':agent_type,
                 'supports_model_selection':options['supports_model_selection'],
                 'default_model':options['default_model'], 'models':options['models']}
+
+    def usage(self, args):
+        try:
+            return self.backend.usage(args.get('provider', 'all'))
+        except Exception:  # Never a path or stored content in a tool result.
+            raise Fault('BACKEND_UNAVAILABLE', 'The stored usage samples could not be read') from None
 
     def accept(self, tool, args, principal):
         creating = tool == 'bridge_session_create'

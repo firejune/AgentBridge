@@ -79,6 +79,7 @@
                     "bridge_status",
                     "bridge_sessions_list",
                     "bridge_models_list",
+                    "bridge_usage_get",
                     "bridge_session_create",
                     "bridge_session_reopen",
                     "bridge_message_send",
@@ -90,7 +91,7 @@
                   ]
                 },
                 "minItems": 1,
-                "maxItems": 11,
+                "maxItems": 12,
                 "uniqueItems": true,
                 "contains": {
                   "const": "bridge_status"
@@ -977,6 +978,450 @@
               "supports_model_selection",
               "default_model",
               "models"
+            ],
+            "additionalProperties": false
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "INVALID_ARGUMENT",
+                  "PHASE_DISABLED",
+                  "NOT_AUTHORIZED",
+                  "NOT_FOUND",
+                  "WORKSPACE_NOT_ALLOWED",
+                  "IDEMPOTENCY_CONFLICT",
+                  "IDEMPOTENCY_EXPIRED",
+                  "SESSION_BUSY",
+                  "CAPACITY_EXCEEDED",
+                  "BACKEND_UNAVAILABLE",
+                  "UNSUPPORTED_MODEL_SELECTION",
+                  "MODEL_UNAVAILABLE",
+                  "BACKEND_PROTOCOL_ERROR",
+                  "DELIVERY_UNKNOWN",
+                  "OPERATION_EXPIRED",
+                  "INTERNAL_ERROR"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "operation_id": {
+                "type": "string",
+                "pattern": "^op_[A-Za-z0-9_-]{16,128}$",
+                "not": {
+                  "pattern": "[^A-Za-z0-9_-]"
+                }
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [],
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            },
+            "required": [
+              "ok",
+              "data"
+            ],
+            "not": {
+              "required": [
+                "error"
+              ]
+            }
+          },
+          {
+            "properties": {
+              "ok": {
+                "const": false
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ],
+            "not": {
+              "required": [
+                "data"
+              ]
+            }
+          }
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "bridge_usage_get",
+      "description": "Read subscription limits of the host's Codex, Antigravity (agy) and Claude logins, and the provider pool with the most room. Requires bridge:read. Reads samples the broker already keeps, up to 15 minutes apart: check observed_at, read again before each new batch of work and start sessions a few at a time, because a burst after the last sample is not seen. claude is the login of a recent Claude session report; claude-ide is the Claude Code login. The recommendation compares quota only. Never asks a provider, starts a model turn or writes.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "all",
+              "codex",
+              "agy",
+              "claude"
+            ],
+            "description": "Limits to read (default: all). Only all includes the recommendation."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "all",
+                  "codex",
+                  "agy",
+                  "claude"
+                ]
+              },
+              "server_time": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "recommend": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "pool": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "claude",
+                      "claude-ide",
+                      "codex",
+                      "agy",
+                      null
+                    ]
+                  },
+                  "ranking": {
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "pool": {
+                          "type": "string",
+                          "enum": [
+                            "claude",
+                            "claude-ide",
+                            "codex",
+                            "agy"
+                          ]
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "eligible",
+                            "excluded",
+                            "unknown"
+                          ]
+                        },
+                        "score": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "description": "Lowest of the headrooms and pace.left_at_reset; null unless eligible."
+                        },
+                        "weekly_headroom": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "description": "Percent left minus the percent of the window still to run."
+                        },
+                        "short_headroom": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "weekly_remaining_percent": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "weekly_resets_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "pace": {
+                          "type": [
+                            "object",
+                            "null"
+                          ],
+                          "properties": {
+                            "percent_per_hour": {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            "left_at_reset": {
+                              "type": "number"
+                            },
+                            "empty_at": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "format": "date-time"
+                            }
+                          },
+                          "required": [
+                            "percent_per_hour",
+                            "left_at_reset",
+                            "empty_at"
+                          ],
+                          "additionalProperties": false,
+                          "description": "A 5-hour window at the last hour's fastest pace; null when it cannot be told or for longer windows. empty_at is null when it lasts until the reset."
+                        },
+                        "reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 256
+                        }
+                      },
+                      "required": [
+                        "pool",
+                        "state",
+                        "score",
+                        "weekly_headroom",
+                        "short_headroom",
+                        "weekly_remaining_percent",
+                        "weekly_resets_at",
+                        "pace",
+                        "reason"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "pool",
+                  "ranking"
+                ],
+                "additionalProperties": false,
+                "description": "Best pool first; null unless provider is all."
+              },
+              "limits": {
+                "type": "array",
+                "maxItems": 100,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "codex",
+                        "agy",
+                        "claude"
+                      ]
+                    },
+                    "limit_id": {
+                      "type": "string",
+                      "maxLength": 128
+                    },
+                    "slot": {
+                      "type": "string",
+                      "maxLength": 128
+                    },
+                    "window_mins": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "used_percent": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "remaining_percent": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "resets_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "allowed": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "observed_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "age_seconds": {
+                      "type": "integer"
+                    },
+                    "freshness": {
+                      "type": "string",
+                      "enum": [
+                        "fresh",
+                        "stale",
+                        "failed"
+                      ]
+                    },
+                    "current_login": {
+                      "type": "boolean",
+                      "description": "Claude only: this is the login of a session report from the last hour."
+                    },
+                    "risk": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "holds",
+                            "at_risk",
+                            "exhausted",
+                            "unknown"
+                          ]
+                        },
+                        "reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 256
+                        },
+                        "burn_per_hour": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "empty_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "state",
+                        "reason",
+                        "burn_per_hour",
+                        "empty_at"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "pace": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "percent_per_hour": {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        "left_at_reset": {
+                          "type": "number"
+                        },
+                        "empty_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "percent_per_hour",
+                        "left_at_reset",
+                        "empty_at"
+                      ],
+                      "additionalProperties": false,
+                      "description": "A 5-hour window at the last hour's fastest pace; null when it cannot be told or for longer windows. empty_at is null when it lasts until the reset."
+                    }
+                  },
+                  "required": [
+                    "provider",
+                    "limit_id",
+                    "slot",
+                    "window_mins",
+                    "used_percent",
+                    "remaining_percent",
+                    "resets_at",
+                    "allowed",
+                    "observed_at",
+                    "age_seconds",
+                    "freshness",
+                    "current_login",
+                    "risk",
+                    "pace"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "provider",
+              "server_time",
+              "recommend",
+              "limits"
             ],
             "additionalProperties": false
           },

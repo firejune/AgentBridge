@@ -1,6 +1,7 @@
 """MCP tests use disposable brokers and fake providers."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
@@ -1076,7 +1077,7 @@ class PhaseTest(unittest.TestCase):
     def test_mcp_opt_in_and_stdio(self):
         req={'jsonrpc':'2.0','id':1,'method':'tools/list'}
         self.assertEqual(len(mcp_server.handle(req,'/missing')['result']['tools']),1)
-        self.assertEqual(len(mcp_server.handle(req,'/missing',self.engine)['result']['tools']),7)
+        self.assertEqual(len(mcp_server.handle(req,'/missing',self.engine)['result']['tools']),8)
         call={'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'bridge_session_create','arguments':{'workspace_alias':'test','idempotency_key':'stdio_create_001'}}}
         output=io.StringIO();mcp_server.serve_stdio('/missing',io.StringIO(json.dumps(call)+'\n'),output,self.engine)
         result=json.loads(output.getvalue())['result']
@@ -1197,6 +1198,59 @@ class PhaseTest(unittest.TestCase):
         self.assertEqual(workspace, before)
         self.assertEqual(list(self.engine.rows()), [])
         self.assertEqual(self.engine.db.execute('SELECT COUNT(*) FROM owned_sessions').fetchone()[0], 0)
+
+    def test_usage_get_reads_stored_samples_only_and_publishes_fixed_fields(self):
+        usage = phase.usage
+        backend = phase.Backend(str(self.root / 'broker.sock'))
+        self.engine.backend = backend
+        now = datetime.now(timezone.utc)
+        week, short = usage.utc(now + timedelta(days=3)), usage.utc(now + timedelta(hours=2))
+        directory = self.root / 'broker.state' / 'usage'
+        def call(**args):
+            request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                       'params': {'name': 'bridge_usage_get', 'arguments': args}}
+            payload = mcp_server.handle(request, backend.path, self.engine)['result']['structuredContent']
+            if jsonschema:
+                tool = next(t for t in phase.TOOLS if t['name'] == 'bridge_usage_get')
+                jsonschema.validate(payload, tool['outputSchema'])
+            return payload
+        with patch.object(backend, 'rpc') as rpc, patch.object(usage, 'read_agy') as agy, \
+                patch.object(usage, 'read_claude') as claude, patch.object(usage, 'read_codex') as codex:
+            empty = call()['data']
+            self.assertEqual((empty['limits'], empty['recommend']['pool']), ([], None))
+            store = usage.UsageStore(directory, provider='claude')
+            def reading(minutes, used):
+                at = now - timedelta(minutes=minutes)
+                return [usage.claude_record(at, 'ide', 'primary', used, 300, short, 'private-source', account='private-account'),
+                        usage.claude_record(at, 'ide', 'secondary', 40, 10080, week, 'private-source', account='private-account')]
+            store.append(reading(20, 10), now)
+            store.append(reading(1, 60), now)
+            before = {p.name: p.read_bytes() for p in directory.iterdir()}
+            payload = call()
+            data = payload['data']
+            self.assertEqual(data['provider'], 'all')
+            self.assertEqual([(r['limit_id'], r['slot'], r['remaining_percent']) for r in data['limits']],
+                             [('ide', 'primary', 40), ('ide', 'secondary', 60)])
+            self.assertIsNotNone(data['limits'][0]['pace']['empty_at'])
+            row = next(r for r in data['recommend']['ranking'] if r['pool'] == 'claude-ide')
+            self.assertEqual(row['score'], row['pace']['left_at_reset'])
+            self.assertNotIn('private', json.dumps(payload))
+            self.assertNotIn(str(self.root), json.dumps(payload))
+            only = call(provider='claude')['data']
+            self.assertEqual((only['recommend'], len(only['limits'])), (None, 2))
+            self.assertEqual(call(provider='codex')['data']['limits'], [])
+            for bad in ({'provider': 'other'}, {'provider': None}, {'refresh': True}):
+                self.assertEqual(call(**bad)['error']['code'], 'INVALID_ARGUMENT')
+            self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, before)
+            with patch.object(usage, 'query', side_effect=OSError('private path')):
+                failure = call()
+            self.assertEqual(failure['error']['code'], 'BACKEND_UNAVAILABLE')
+            self.assertNotIn('private', json.dumps(failure))
+            self.engine.scopes = self.engine.scopes - {'bridge:read'}
+            self.assertEqual(self.call('bridge_usage_get')['error']['code'], 'NOT_AUTHORIZED')
+            for reader in (rpc, agy, claude, codex):
+                reader.assert_not_called()
+        self.assertEqual(list(self.engine.rows()), [])
 
     def test_create_model_idempotency_and_transient_workspace(self):
         args = {'workspace_alias': 'test', 'agent_type': 'agy', 'idempotency_key': 'create_model_0001'}

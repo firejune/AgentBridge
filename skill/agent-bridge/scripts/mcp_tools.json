@@ -79,6 +79,7 @@
                     "bridge_status",
                     "bridge_sessions_list",
                     "bridge_models_list",
+                    "bridge_usage_get",
                     "bridge_session_create",
                     "bridge_session_reopen",
                     "bridge_message_send",
@@ -90,7 +91,7 @@
                   ]
                 },
                 "minItems": 1,
-                "maxItems": 11,
+                "maxItems": 12,
                 "uniqueItems": true,
                 "contains": {
                   "const": "bridge_status"

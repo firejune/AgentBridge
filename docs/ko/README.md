@@ -294,6 +294,8 @@ python3 "$bridge_cli" close agy-worker --project my-app --archive --remove-workt
 
 `bridge:read` 권한이 있는 원격 클라이언트는 `bridge_models_list`로 승인된 워크스페이스의 모델을 조회할 수 있다. Codex와 Antigravity 세션을 만들 때 `bridge_session_create`의 `model`에 조회한 ID를 넘긴다. 생략하면 기존 기본값을 사용한다. Claude는 모델 선택을 지원하지 않는다. [세션 모델 선택 계약](../../skill/agent-bridge/references/remote-mcp.md#session-model-selection).
 
+`bridge:read` 권한이 있는 원격 클라이언트는 `bridge_usage_get`으로 브로커가 저장한 표본에서 구독 한도와 추천 공급자를 조회할 수 있다. [사용량 조회](../../skill/agent-bridge/references/remote-mcp.md#subscription-usage).
+
 파사드를 중지한 뒤 로컬 운영자는 `--recover-message-send`로 결과가 불명확한 메시지 전송을 복구할 수 있다. [메시지 복구 절차](../../skill/agent-bridge/references/remote-mcp.md#recover-an-unknown-message-send).
 
 연결에 `bridge:message:send` 권한이 있으면 `bridge_message_reply({message_id, message, idempotency_key})`로 독립 수신 메시지에 답장할 수 있다. 서명된 수신함 ID로 원문에 고정된 발신자 반환 경로를 선택한다. 답장과 ACK는 별개의 동작이다.
