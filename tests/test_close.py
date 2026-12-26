@@ -1147,6 +1147,55 @@ class CloseCodexTests(unittest.TestCase):
             self.server.call('claim', id=prepared['operator_message_id'])
         self.assertEqual(self.server.call('routes', project='p')[0]['closing'], prepared['close_id'])
 
+    def test_close_waits_for_another_delivery_to_the_operator_then_sends_once(self):
+        # Parallel closes share one operator chat (#401).
+        self.enroll()
+        other = self.server.call('send', project='ops', sender='trigger', recipient='archive', key='o', body='x')
+        self.server.call('claim', id=other['id'])
+        polls = []
+
+        def release(_):
+            polls.append(1)
+            if len(polls) == 2:
+                self.server.call('finish', id=other['id'], state='submitted')
+        with mock.patch.object(codex_live, 'deliver',
+                               return_value={'delivery_mode': 'idle', 'turn_id': 'test'}) as deliver, \
+                mock.patch.object(bridge.time, 'sleep', side_effect=release):
+            code, prepared = self.close('--archive', '--handoff')
+        self.assertEqual((code, prepared['operator_delivery'], len(polls)), (0, 'submitted', 2))
+        self.assertNotIn('operator_error', prepared)
+        self.assertEqual(dispatches(deliver), 1)
+
+    def test_blocked_close_reports_the_reason_and_finish_names_the_resend_command(self):
+        self.enroll()
+        other = self.server.call('send', project='ops', sender='trigger', recipient='archive', key='o', body='x')
+        self.server.call('claim', id=other['id'])
+        with mock.patch.object(codex_live, 'deliver',
+                               return_value={'delivery_mode': 'idle', 'turn_id': 'test'}) as deliver:
+            with self.subTest('wait limit'), mock.patch.object(bridge, 'HANDOFF_TURN_WAIT', 0):
+                code, prepared = self.close('--archive', '--handoff')
+                self.assertEqual((code, prepared['operator_delivery']), (1, 'pending'))
+                self.assertIn('active or uncertain delivery', prepared['operator_error'])
+                self.assertIn(other['id'], prepared['operator_error'])
+                self.assertIn('Nothing was sent', prepared['operator_error'])
+            with self.subTest('uncertain blocker is not waited for'):
+                self.server.call('finish', id=other['id'], state='uncertain')
+                with mock.patch.object(bridge.time, 'sleep', side_effect=AssertionError('waited')):
+                    self.assertEqual(self.close('--archive', '--handoff')[1]['operator_delivery'], 'pending')
+            self.assertEqual(dispatches(deliver), 0)
+            finish = ('--finish', prepared['close_id'], '--expect-session', self.sid)
+            code, refused = self.close(*finish)
+            self.assertEqual(code, 1)
+            self.assertIn('was not delivered to the close operator', refused['error'])
+            self.assertIn('close target --project p --archive --handoff', refused['error'])
+            self.assertNotIn('exact command', refused['error'])
+            self.server.call('resolve', id=other['id'], state='submitted', note='checked')
+            code, sent = self.close('--archive', '--handoff')
+            self.assertEqual((code, sent['operator_message_id'], sent['operator_delivery']),
+                             (0, prepared['operator_message_id'], 'submitted'))
+            self.assertEqual(dispatches(deliver), 1)
+        self.assertIn('rerun this exact command', self.close(*finish)[1]['error'])
+
     def test_operator_replacement_refuses_original_request(self):
         self.enroll()
         with mock.patch.object(codex_live, 'deliver', return_value={'delivery_mode': 'idle', 'turn_id': 'test'}) as deliver:

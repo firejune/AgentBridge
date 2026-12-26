@@ -1056,6 +1056,30 @@ def preflight_native_close_operator(args, target, *, explicit=False):
     return operator
 
 
+HANDOFF_TURN_WAIT = 60.0  # seconds one close waits for other closes to reach the shared operator chat
+
+
+def push_close_handoff(args, message, *, guarded_close, poll=0.25):
+    """Push a close request, waiting while another delivery to the operator chat is in progress (#401).
+
+    The broker refuses such a claim before anything is sent, so claiming again cannot send twice.
+    An uncertain delivery is not waited for: only its receiver can settle it.
+    """
+    deadline = time.monotonic() + HANDOFF_TURN_WAIT
+    while True:
+        try:
+            return push_codex(args.socket, message, args.timeout, close_dispatch=True, guarded_close=guarded_close)
+        except ValueError as error:
+            if isinstance(error, PushFailed) or not str(error).startswith(BUSY_CLAIM):
+                raise
+            message = broker.request(args.socket, {'op': 'show', 'id': message['id']})
+            blocker = message.get('blocked_by')
+            if (message['state'] != 'pending' or blocker and blocker['state'] != 'dispatching'
+                    or time.monotonic() >= deadline):
+                raise
+        time.sleep(poll)
+
+
 def prepare_archive_handoff(args, address, route, *, expected_operator=None, native_scope=None, cascade=None,
                             check_only=False):
     expected = route_store.route_record(route)
@@ -1084,16 +1108,25 @@ def prepare_archive_handoff(args, address, route, *, expected_operator=None, nat
             message = dispatch['message']
             # A handoff the operator released without acting is pending again (#377).
             if dispatch['created'] or message['state'] == 'pending':
-                message = push_codex(args.socket, message, args.timeout, close_dispatch=True,
-                                     guarded_close='closing_native_scope' in target)
+                message = push_close_handoff(args, message, guarded_close='closing_native_scope' in target)
                 if 'delivery_path' in message:
                     result['operator_delivery_path'] = message['delivery_path']
                 result.update({key: message[key] for key in ('wake_requested', 'wake_reason') if key in message})
         except PushFailed as error:
             message = error.message
-            result['operator_error'] = 'Codex close handoff delivery could not be confirmed'
-        except (ValueError, OSError, KeyError, TypeError):
-            result['operator_error'] = 'Codex close handoff could not be dispatched; inspect the closing route'
+            result['operator_error'] = f'Codex close handoff delivery could not be confirmed. {error}'
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            detail = str(error) if isinstance(error, (ValueError, OSError)) else type(error).__name__
+            result['operator_error'] = f'Codex close handoff could not be dispatched. {detail}'
+            if message is not None:
+                try:
+                    message = broker.request(args.socket, {'op': 'show', 'id': message['id']})
+                except (ValueError, OSError):
+                    pass  # Keep the last known state; the reason above stands.
+                else:
+                    if message['state'] == 'pending':
+                        result['operator_error'] += ('. Nothing was sent. Run this close command again to send it; '
+                                                     '--finish only verifies the archive.')
     if message is not None:
         result.update(operator_message_id=message['id'], operator_delivery=message['state'])
         if message['state'] in ('pending', 'uncertain', 'failed'):
