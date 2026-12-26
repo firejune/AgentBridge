@@ -60,7 +60,7 @@ issued before the change are refused afterwards (`INVALID_ARGUMENT`); list the
 inbox again.
 
 Register a single remote connector (`Agent Bridge`) pointing to the private
-stdio tunnel. With all three scopes, it exposes six tools by default and ten with
+stdio tunnel. With all three scopes, it exposes eight tools by default and twelve with
 `inbox_enabled: true`, as defined in `mcp_phase1_tools.json`. The operator
 configures and starts the tunnel. See [Optional MCP Events](#optional-mcp-events)
 for webhook subscription leases and signing key rotation.
@@ -140,6 +140,25 @@ records are never aged out. Detail expiry cannot recycle a key.
 `bridge_session_reopen` uses the existing `bridge:session:create` scope. Pass the opaque `agent_session_id` of an archived dedicated Codex or Antigravity session owned by this connection and an `idempotency_key`. An optional `title` replaces the saved title and `timeout` sets the number of seconds (1–180, default 60). The operation only restores within the session's approved workspace and reuses the existing reply route. The local CLI accepts a workspace override for Codex (Antigravity refuses a differing `--cwd`). The remote tool inherits the saved workspace under the existing grant.
 
 Poll `bridge_operation_get` for `kind: session_reopen`. For Antigravity, a verified restore registers the route and completes with `result.type: session_reopened`. For Codex, a verified saved restore reports `BACKEND_UNAVAILABLE` and leaves registration to the local operator (reload Desktop if the exact restored thread is not visible, register the route, and press Resume once if queued under “Queue paused because the turn was interrupted”). Repeating the same key returns the existing operation. After an unknown outcome, ask the local operator to inspect the native archive and route status. Provider UUIDs and local paths stay local.
+
+## Subscription usage
+
+Call `bridge_usage_get({provider?})` with `bridge:read` to read the host's
+subscription limits: `all` (default), `codex`, `agy` or `claude`. `limits` has one
+row per window with the percent left, reset time, `observed_at`, `freshness`,
+`risk` and, for a 5-hour window, `pace`. With `all`, `recommend` ranks the pools
+the way local `bridge.py usage` does: `claude` is the login of a Claude session
+report from the last hour, `claude-ide` the Claude Code login. The score is the
+lowest of `weekly_headroom`, `short_headroom` and `pace.left_at_reset`.
+
+The tool only reads samples the broker already keeps, normally up to 15 minutes
+apart. It cannot force a refresh, and a burst after the last sample is not seen:
+read it again before each new batch and start sessions a few at a time. The
+recommendation compares quota only. It returns no account identifier, path or
+sample source. If the samples cannot be read it returns `BACKEND_UNAVAILABLE`.
+
+Like `bridge_models_list`, it uses the broker's default state directory, the socket
+path with a `.state` suffix. With a custom `serve --state-dir`, `limits` is empty or old.
 
 ## Session model selection
 
@@ -480,7 +499,7 @@ and coordinate any separately required broker upgrade, preserving the private
 correspondence checkpoint and checking the broker’s corruption/loss diagnostics;
 (2) add `inbox_enabled: true` to the approved private configuration without changing scopes or owner binding; (3)
 restart only the corresponding facade while preserving its ledger and the broker;
-(4) refresh/reconnect the intended client's tool list and verify ten tools (with all three scopes);
+(4) refresh/reconnect the intended client's tool list and verify twelve tools (with all three scopes);
 (5) have the authorized HQ send a new independent `reply_to:null` message, retrieve
 it through the owner client's direct tools, confirm sender still sees it unacknowledged, then
 explicitly ACK and verify the sender's `done`/`acknowledged_at` transition. Do not
@@ -541,7 +560,7 @@ still requires the explicit acknowledgement tool.
 Add `"events_enabled": true` to the approved private Phase 1 config only when
 `"inbox_enabled": true` and `bridge:read` are already enabled. Default/false
 exposes no Events methods or capability; Phase 0 remains status-only. Events add
-no tool or scope: the inbox-enabled tool count remains ten with all three scopes. When enabled, initialize
+no tool or scope: the inbox-enabled tool count remains twelve with all three scopes. When enabled, initialize
 advertises both `capabilities.events: {}` and
 `capabilities.extensions["io.modelcontextprotocol/events"]: {}`. This does not
 change legacy protocol-version negotiation; modern handling is the separate
@@ -577,7 +596,7 @@ subscription and its actual consumer behavior separately from local tests.
    for this verified setup.
 3. Rescan/refresh the existing Agent Bridge plugin in ChatGPT's plugin settings.
    Confirm `bridge.inbox.message.created` appears alongside its tools. Reuse the
-   existing connector; the inbox-enabled tool count remains ten with all three scopes.
+   existing connector; the inbox-enabled tool count remains twelve with all three scopes.
 4. Open the intended Work chat on ChatGPT web, or select Work and Cloud in the
    desktop app, with Agent Bridge available. For example, ask:
 
@@ -745,7 +764,7 @@ fsynced; the existing ledger lock keeps a single facade process. Record shapes:
   and `notifications/cancelled`; all others become `other`. Logging these names
   does not implement unsupported methods; `server/discover` is implemented only
   by the separate modern opt-in. Tool names are from a fixed allowlist
-  that includes `bridge_message_reply` and `bridge_models_list`, with unrecognized names recorded as
+  that includes `bridge_message_reply`, `bridge_models_list` and `bridge_usage_get`, with unrecognized names recorded as
   `other`. All request receipts include normalized `requested_protocol`, taken
   from initialize parameters or the per-request protocol metadata.
 - `mcp_response`: a handler-produced response, not proof of transport delivery

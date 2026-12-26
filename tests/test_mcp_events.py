@@ -528,7 +528,7 @@ class EventTests(unittest.TestCase):
             self.assertEqual(self.rpc('initialize')['result']['capabilities'], {'tools': {'listChanged': False}})
         finally:
             self.engine.events = self.service
-        self.assertEqual(len(self.engine.tools()), 11)
+        self.assertEqual(len(self.engine.tools()), 12)
 
     def test_catalog_and_subscribe_signature(self):
         self.assertEqual(self.rpc('events/list')['result']['events'], [events.CATALOG])

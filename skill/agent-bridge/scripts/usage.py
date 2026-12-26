@@ -1517,6 +1517,38 @@ def query(state_dir, since='6h', provider='codex', now=None):
     return records, summary, now
 
 
+def snapshot(state_dir, provider='all', now=None):
+    """The limits and recommendation as fixed public fields, for the remote facade (#395). Files only.
+
+    Fields are named one by one, so a new internal one (an account key, a source)
+    is never published by accident.
+    """
+    _, summary, now = query(state_dir, provider=provider, now=now)
+    def rounded(value):
+        return None if value is None else round(value, 2)
+    def pace(value):
+        return value and dict(percent_per_hour=rounded(value['percent_per_hour']),
+                              left_at_reset=rounded(value['left_at_reset']), empty_at=value['empty_at'])
+    def risk_fields(value):
+        return value and dict(state=value['state'], reason=value.get('reason'),
+                              burn_per_hour=rounded(value.get('burn_per_hour')), empty_at=value.get('empty_at'))
+    limits = [dict(provider=row['provider'], limit_id=row['limit_id'], slot=row['slot'], window_mins=row['window_mins'],
+                   used_percent=rounded(row['used_percent']), remaining_percent=rounded(row['remaining_percent']),
+                   resets_at=row['resets_at'], allowed=row['allowed'], observed_at=row['observed_at'],
+                   age_seconds=int(row['age_seconds']), freshness=row['freshness'],
+                   current_login=bool(row.get('current')), risk=risk_fields(row['risk']), pace=pace(row['pace']))
+              for row in summary['buckets']]
+    recommendation = None
+    if provider == 'all':
+        found = recommend(summary, now)
+        recommendation = dict(pool=found['pool'], ranking=[
+            dict(pool=row['pool'], state=row['state'], score=rounded(row['score']), weekly_headroom=rounded(row['weekly']),
+                 short_headroom=rounded(row['short']), weekly_remaining_percent=rounded(row['remaining_percent']),
+                 weekly_resets_at=row['resets_at'], pace=pace(row['pace']), reason=row['reason'])
+            for row in found['ranking']])
+    return dict(provider=provider, server_time=utc(now), recommend=recommendation, limits=limits)
+
+
 def seed_announcements(state_dir, path, now=None):
     now = now or datetime.now(timezone.utc)
     store = AnnouncementStore(Path(state_dir).expanduser() / 'usage')
