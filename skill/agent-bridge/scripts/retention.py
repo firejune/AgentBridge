@@ -70,6 +70,8 @@ def removal_protection(message, waiters, sources, parent=None):
     if (message.get('provider_retry', {}).get('status', 'recovered') != 'recovered'
             or mid in sources):
         return 'provider_episode'
+    if 'close_request' in message:
+        return 'open_close_request'  # Its route stays closing until the archive is verified (#403).
     return None
 
 

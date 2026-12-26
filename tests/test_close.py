@@ -1196,6 +1196,42 @@ class CloseCodexTests(unittest.TestCase):
             self.assertEqual(dispatches(deliver), 1)
         self.assertIn('rerun this exact command', self.close(*finish)[1]['error'])
 
+    def test_lost_close_request_is_created_again_under_the_same_close_id(self):
+        # Retention deleted a delivered request and left the route closing (#403).
+        self.enroll()
+        with mock.patch.object(codex_live, 'deliver',
+                               return_value={'delivery_mode': 'idle', 'turn_id': 'test'}) as deliver:
+            prepared = self.close('--archive', '--handoff')[1]
+            lost = prepared['operator_message_id']
+            self.server.call('shutdown')
+            self.server.process.communicate(timeout=5)
+            for path in Path(self.server.state_dir).glob('correspondence*'):
+                path.unlink()
+            self.server.start()
+            with self.assertRaisesRegex(ValueError, 'Unknown message'):
+                self.server.call('show', id=lost)
+            code, again = self.close('--archive', '--handoff')
+            mid = again['operator_message_id']
+            self.assertEqual((code, again['close_id'], again['operator_delivery']),
+                             (0, prepared['close_id'], 'submitted'))
+            self.assertNotEqual(mid, lost)
+            self.assertEqual(self.close('--archive', '--handoff')[1]['operator_message_id'], mid)
+            self.assertEqual(dispatches(deliver), 2)
+        claimed = self.server.call('close-operator', id=mid, operator_session=self.operator_sid)
+        self.assertEqual((claimed['close_id'], claimed['target']['session']), (prepared['close_id'], self.sid))
+        self.rollout.rename(self.archive)
+        self.record_archive(self.archive)
+        code, done = self.close('--finish', prepared['close_id'], '--expect-session', self.sid)
+        self.assertEqual((code, done['route_removed'], done['operator_receipt']), (0, True, 'done'))
+
+    def test_finish_reports_a_missing_request_only_for_a_direct_close(self):
+        route = {'project': 'p', 'name': 'target', 'closing': 'c'}
+        state = mock.Mock(close_message=mock.Mock(return_value=None))
+        self.assertIsNone(bridge.broker.unsent_handoff(state, route))
+        text = bridge.broker.unsent_handoff(state, {**route, 'closing_native_scope': 's'})
+        self.assertIn('No archive request is on record', text)
+        self.assertIn('Run close target --project p --archive to send it', text)
+
     def test_operator_replacement_refuses_original_request(self):
         self.enroll()
         with mock.patch.object(codex_live, 'deliver', return_value={'delivery_mode': 'idle', 'turn_id': 'test'}) as deliver:

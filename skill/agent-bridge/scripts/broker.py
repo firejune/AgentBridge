@@ -2081,8 +2081,9 @@ class State:
                 raise ValueError('Codex route is closing; inspect the existing archive handoff')
             message = self.close_message(current['closing'])
             prepared = {'route': current, 'message': message}
-            if message is not None and message['state'] == 'pending':
+            if message is None or message['state'] == 'pending':
                 # A released or undelivered handoff is delivered again to the same operator (#377).
+                # One missing from the store is created again under the same close ID (#403).
                 prepared['operator'] = self.close_operator(
                     prefer_native_for_direct='closing_native_scope' in current)
             return prepared
@@ -2298,13 +2299,18 @@ HANDOFF_ARCHIVE_STEP = 'Archive the thread in Codex Desktop or have an enrolled 
 
 
 def unsent_handoff(state, route):
-    """How to send a close request still waiting for its first delivery (#401), or None."""
+    """How to send a close request that is undelivered (#401) or missing (#403), or None."""
     message = state.close_message(route['closing'])
-    if message is None or message['state'] != 'pending':
+    if message is None:
+        if 'closing_native_scope' not in route:
+            return None  # An explicit handoff may have no operator: the owner archives by hand.
+        missing = 'No archive request is on record for this close'
+    elif message['state'] == 'pending':
+        missing = f"The archive request {message['id']} was not delivered to the close operator"
+    else:
         return None
     flags = '--archive' if 'closing_native_scope' in route else '--archive --handoff'
-    return (f"The archive request {message['id']} was not delivered to the close operator, and --finish does not "
-            f"send it. Run close {route['name']} --project {route['project']} {flags} to send it, "
+    return (f"{missing}, and --finish does not send it. Run close {route['name']} --project {route['project']} {flags} to send it, "
             'then rerun this command if the route is still closing.')
 
 
