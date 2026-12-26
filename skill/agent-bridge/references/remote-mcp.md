@@ -157,6 +157,9 @@ read it again before each new batch and start sessions a few at a time. The
 recommendation compares quota only. It returns no account identifier, path or
 sample source. If the samples cannot be read it returns `BACKEND_UNAVAILABLE`.
 
+Like `bridge_models_list`, it uses the broker's default state directory, the socket
+path with a `.state` suffix. With a custom `serve --state-dir`, `limits` is empty or old.
+
 ## Session model selection
 
 Call `bridge_models_list({workspace_alias, agent_type?})` with `bridge:read` to
