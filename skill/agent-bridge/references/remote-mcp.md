@@ -477,7 +477,8 @@ Instance pings share the bounded 3-second RPC budget with other facade calls.
 A slow checkpoint taking over 0.5 seconds can complete before the ping is treated
 as backend loss. An unresponsive connected broker is detected within 3 seconds
 rather than the former 0.5-second budget. A refused connection fails immediately.
-This budget does not reduce the cost of whole-checkpoint mutations.
+This budget does not reduce the cost of whole-checkpoint writes. Unchanged records
+are not validated again.
 
 `BROKER_RESTARTED.correspondence_lost` reflects the broker's durable loss ledger.
 It is false for an intact checkpoint, true after recorded corruption or when the
