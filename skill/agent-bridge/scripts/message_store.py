@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import marshal
 import math
 import os
 from pathlib import Path
@@ -303,6 +304,46 @@ def snapshot_record(value):
                 expires=value['expires'], bytes=size)
 
 
+def signature(value):
+    """Exact bytes of a source record, or None when it cannot be compared safely.
+
+    Format 2 has no object references, so equal bytes mean equal types, values
+    and order: 1, True and 1.0 differ, unlike with ==.
+    """
+    try:
+        return marshal.dumps(value, 2)
+    except ValueError:
+        return None
+
+
+def message_signature(raw):
+    # message_record never reads these two fields and always writes them empty.
+    return signature({key: value for key, value in raw.items() if key not in ('note', 'events')})
+
+
+def fragment(value):
+    return json.dumps(value, ensure_ascii=False).encode()
+
+
+def message_entry(raw):
+    record = message_record(raw)
+    return (fragment(record), 'one_way' in record or 'reply_deadline_at' in record,
+            {key: record[key] for key in ('id', 'sender', 'recipient', 'created')})
+
+
+def compact_entry(raw):
+    data = fragment(message_record(raw))
+    if len(data) + 1 > retention.MAX_COMPACT_BYTES:
+        raise ValueError('Compact correspondence limit reached')
+    return (data,)
+
+
+def key_entry(row):
+    key, intent, mid = row
+    record = intent_record(key, intent)
+    return fragment([key, record, mid]), set(record) != set(INTENT_FIELDS)
+
+
 def loss_identity(raw):
     item = {field: raw[field] for field in ('id', 'sender', 'recipient', 'created')}
     if any(value is not None and not isinstance(value, str) for value in item.values()):
@@ -332,6 +373,8 @@ class MessageStore:
         self.last_save_seconds = None
         self.max_save_seconds = 0.0
         self.checkpoint_bytes = 0
+        # Validated records of the last encoded checkpoint, by section and key.
+        self.validated = dict(messages={}, compact={}, keys={})
         self.max_bytes = max_messages * FRAME_BYTES + SNAPSHOT_BYTES + MAX_RECEIPTS * 1024 + retention.MAX_COMPACT * retention.MAX_COMPACT_BYTES
         self.restore_bytes = max(max_messages, RESTORE_MESSAGES) * FRAME_BYTES + SNAPSHOT_BYTES + MAX_RECEIPTS * 1024 + retention.MAX_COMPACT * retention.MAX_COMPACT_BYTES
 
@@ -396,12 +439,32 @@ class MessageStore:
         self.last_save_seconds = saved.last_save_seconds
         self.max_save_seconds = saved.max_save_seconds
         self.checkpoint_bytes = saved.checkpoint_bytes
+        self.validated = saved.validated
+
+    def _entries(self, section, rows, sign, build):
+        """Validate and encode new or changed rows; reuse the ones proven unchanged.
+
+        An entry is reused only for the exact source it was built from, so it
+        stays correct even if the write that followed failed.
+        """
+        known, fresh = self.validated[section], {}
+        entries = []
+        for key, raw in rows:
+            signed = sign(raw)
+            previous = known.get(key) if signed is not None else None
+            entry = previous[1] if previous is not None and previous[0] == signed else build(raw)
+            if signed is not None:
+                fresh[key] = signed, entry
+            entries.append(entry)
+        return entries, fresh
 
     def _encode_checkpoint(self, state):
-        compact = [message_record(m) for m in state.compact_messages.values()]
-        if len(compact) > retention.MAX_COMPACT or any(len(encoded(m)) > retention.MAX_COMPACT_BYTES for m in compact):
+        if len(state.compact_messages) > retention.MAX_COMPACT:
             raise ValueError('Compact correspondence limit reached')
-        messages = [message_record(m) for m in state.messages.values()]
+        compact, known_compact = self._entries(
+            'compact', state.compact_messages.items(), message_signature, compact_entry)
+        messages, known_messages = self._entries(
+            'messages', state.messages.items(), message_signature, message_entry)
         if len(messages) > self.retained_limit:
             raise ValueError('Correspondence message count limit reached')
         current = time.time()
@@ -413,18 +476,23 @@ class MessageStore:
             raise ValueError('Correspondence inbox count limit reached')
         if sum(value['bytes'] for value in snapshots.values()) > SNAPSHOT_BYTES:
             raise ValueError('Correspondence inbox byte limit reached')
-        keys = [[key, intent_record(key, intent), mid]
-                for key, (intent, mid) in state.keys.items()
-                if mid in state.messages or mid in state.compact_messages]
+        keys, known_keys = self._entries(
+            'keys', ((key, [key, intent, mid]) for key, (intent, mid) in state.keys.items()
+                     if mid in state.messages or mid in state.compact_messages), signature, key_entry)
         # Version 2 is required once compact receipts exist: a v1 writer cannot
         # preserve their dedup and return routes. Rollback needs this reader.
-        version = 2 if (compact or any('one_way' in m or 'reply_deadline_at' in m for m in messages)
-                               or any(set(intent) != set(INTENT_FIELDS) for _, intent, _ in keys)) else 1
-        data = encoded(dict(version=version, messages=messages, compact=compact, keys=keys, receipts=receipts, snapshots=snapshots))
+        version = 2 if (compact or any(entry[1] for entry in messages)
+                               or any(entry[1] for entry in keys)) else 1
+        # The same bytes as encoding the whole checkpoint object at once.
+        data = b''.join((
+            b'{"version": %d, "messages": [' % version, b', '.join(entry[0] for entry in messages),
+            b'], "compact": [', b', '.join(entry[0] for entry in compact),
+            b'], "keys": [', b', '.join(entry[0] for entry in keys),
+            b'], "receipts": ', fragment(receipts), b', "snapshots": ', fragment(snapshots), b'}\n'))
         if len(data) > self.max_bytes:
             raise ValueError('Correspondence checkpoint byte limit reached')
-        index = [{key: m[key] for key in ('id', 'sender', 'recipient', 'created')} for m in messages]
-        return data, index, len(messages)
+        self.validated = dict(messages=known_messages, compact=known_compact, keys=known_keys)
+        return data, [entry[2] for entry in messages], len(messages)
 
     def _save(self, state, stages):
         with measure_stage(stages, 'validation_serialize'):

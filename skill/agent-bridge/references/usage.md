@@ -643,7 +643,7 @@ Snapshots and ACK receipts remain valid only within the broker epoch. Startup
 validates their checkpoint records and releases them, while message ACK state
 and `acknowledged_at` remain durable. A fresh list issues new handles. Read-only
 `inbox_list` updates pagination state in memory and skips the durable write.
-Other mutations still rewrite the checkpoint. Active message records in either version include the body. Any corresponding idempotency entry also stores the body as part of the original intent. Compact TTL records omit the body and any corresponding idempotency entry stores a fingerprint. Compact lookup receipts follow the TTL policy across broker epochs. The facade instance ping shares
+Other mutations still rewrite the checkpoint. A save validates and encodes only records that are new or changed since the last encoded save and reuses the validated bytes of the rest. Startup still validates every record. Active message records in either version include the body. Any corresponding idempotency entry also stores the body as part of the original intent. Compact TTL records omit the body and any corresponding idempotency entry stores a fingerprint. Compact lookup receipts follow the TTL policy across broker epochs. The facade instance ping shares
 the bounded 3-second socket-operation timeout used by other RPCs so it can wait
 behind a busy broker.
 
