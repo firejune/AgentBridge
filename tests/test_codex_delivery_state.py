@@ -112,11 +112,15 @@ class CodexDeliveryHealthTests(unittest.TestCase):
         helper = (f'{codex_queue.APP}/Contents/Frameworks/Codex Framework.framework/Versions/1/Helpers/'
                   'Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)')
 
-        def health(parent, pids='4243\n4242\n'):
+        def health(parent, pids='4243\n4242\n', slow=None):
+            probes = []
             servers = {'4242': ('77', helper, 'app-server --analytics-default-enabled'),
                        '4243': ('78', parent, 'app-server --listen stdio://')}
 
             def checked(argv, timeout):
+                probes.append(argv[0])
+                if len(probes) == slow:
+                    raise subprocess.TimeoutExpired(argv, timeout)
                 if argv[0] == '/usr/sbin/lsof':
                     return pids
                 wanted, columns = argv[argv.index('-p') + 1].split(','), argv[-1]
@@ -139,6 +143,11 @@ class CodexDeliveryHealthTests(unittest.TestCase):
         refused = {'path': 'unavailable', 'reason': 'no single Desktop queue owner'}
         self.assertEqual(health('/tmp/Spot.app/Contents/MacOS/Spot'), refused)
         self.assertEqual(health(codex_queue.SPOT, '4243\n'), refused)
+        for slow in (2, 3, 4):  # Any process read past the bound is still running, not a refusal.
+            with self.subTest(slow=slow):
+                late = health(codex_queue.SPOT, slow=slow)
+                self.assertEqual(late['path'], 'checking')
+                self.assertRegex(late['reason'], r'^queue owner check still running \([a-z ]+, \d+\.\d s\)$')
 
     def test_an_unusable_or_configured_socket_does_not_fall_back_to_the_queue(self):
         for name, reason, expected in (

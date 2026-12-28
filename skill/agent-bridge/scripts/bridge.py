@@ -1858,7 +1858,7 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
     """
     started = time.monotonic()
     deadline = started + budget
-    holders = set()
+    holders, late = set(), []
     try:
         client = codex_live.Client(timeout=budget / 4)
         try:
@@ -1883,15 +1883,21 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
 
         def read(argv):
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(argv, 0)
-            output = codex_queue.checked_output(argv, timeout=remaining)
+            try:
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, 0)
+                output = codex_queue.checked_output(argv, timeout=remaining)
+            except subprocess.TimeoutExpired:
+                late.append(codex_queue.probe_stage(argv))  # Naming two holders swallows a timeout.
+                raise
             if argv[0] == '/usr/sbin/lsof':
                 holders.update(output.split())
             return output
 
         try:
             owner = codex_queue.desktop_queue_owner(queue, read, unloaded_ok=True)
+            if owner is None and late:
+                raise codex_queue.OwnerProbeStillRunning(late[0])
         except codex_queue.OwnerProbeStillRunning as error:
             elapsed = time.monotonic() - started
             return {'path': 'checking',
