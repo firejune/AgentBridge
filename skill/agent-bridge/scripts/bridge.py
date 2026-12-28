@@ -1843,6 +1843,9 @@ CODEX_HEALTH_SECONDS = 2
 CLOSE_OPERATOR_HEALTH_SECONDS = 10
 
 
+SHARED_QUEUE_REASON = 'ChatGPT Dot shares the queue; each send also needs its chat loaded in Codex Desktop'
+
+
 def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
     """Which path a Codex delivery would take now, checked client-side within `budget` seconds.
 
@@ -1850,9 +1853,12 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
     Desktop queue store and its single owner. No codesign. The reason is a fixed string; paths,
     pids and ids never appear. Never raises. An owner check that has not finished within `budget`
     reports path `checking`: a slow read is no refusal, and deliveries make their own checks (#380).
+    The verified Desktop and ChatGPT Dot pair is a usable path too, with a reason: a delivery also
+    checks the writer lock of its own thread, and there is no thread here (#409).
     """
     started = time.monotonic()
     deadline = started + budget
+    holders = set()
     try:
         client = codex_live.Client(timeout=budget / 4)
         try:
@@ -1879,10 +1885,13 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(argv, 0)
-            return codex_queue.checked_output(argv, timeout=remaining)
+            output = codex_queue.checked_output(argv, timeout=remaining)
+            if argv[0] == '/usr/sbin/lsof':
+                holders.update(output.split())
+            return output
 
         try:
-            owner = codex_queue.desktop_queue_owner(queue, read)
+            owner = codex_queue.desktop_queue_owner(queue, read, unloaded_ok=True)
         except codex_queue.OwnerProbeStillRunning as error:
             elapsed = time.monotonic() - started
             return {'path': 'checking',
@@ -1891,7 +1900,7 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
             owner = None
         if owner is None:  # Also a second app-server (another tool's `codex app-server`) holding the store.
             return {'path': 'unavailable', 'reason': 'no single Desktop queue owner'}
-        return {'path': 'desktop-queue', 'reason': None}
+        return {'path': 'desktop-queue', 'reason': SHARED_QUEUE_REASON if len(holders) > 1 else None}
     except Exception:
         return {'path': 'unavailable', 'reason': 'health check failed'}
 

@@ -104,6 +104,42 @@ class CodexDeliveryHealthTests(unittest.TestCase):
                 finally:
                     target.side_effect, target.return_value = original
 
+    def test_the_desktop_and_chatgpt_dot_pair_is_the_queue_path_with_a_reason(self):
+        # #409: deliveries accept this pair, so ping must not call it unavailable.
+        self.absent()
+        self.owner.side_effect = self.real_owner
+        uid = os.getuid()
+        helper = (f'{codex_queue.APP}/Contents/Frameworks/Codex Framework.framework/Versions/1/Helpers/'
+                  'Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)')
+
+        def health(parent, pids='4243\n4242\n'):
+            servers = {'4242': ('77', helper, 'app-server --analytics-default-enabled'),
+                       '4243': ('78', parent, 'app-server --listen stdio://')}
+
+            def checked(argv, timeout):
+                if argv[0] == '/usr/sbin/lsof':
+                    return pids
+                wanted, columns = argv[argv.index('-p') + 1].split(','), argv[-1]
+                rows = []
+                for pid, (owner, executable, args) in servers.items():
+                    values = {'pid': pid, 'uid': uid, 'ppid': owner, 'etime': '01:05',
+                              'command': f'{codex_queue.CLI} {args}', 'comm': codex_queue.CLI}
+                    app = {'pid': owner, 'uid': uid, 'ppid': '1', 'etime': '01:06',
+                           'command': executable, 'comm': executable}
+                    rows += [row for row in (values, app) if row['pid'] in wanted]
+                return ''.join(' '.join(str(row[name.rstrip('=')]) for name in columns.split(',')) + '\n'
+                               for row in rows)
+
+            with patch.object(codex_queue, 'checked_output', side_effect=checked):
+                return bridge.codex_delivery_health()
+
+        self.assertEqual(health(codex_queue.SPOT),
+                         {'path': 'desktop-queue', 'reason': bridge.SHARED_QUEUE_REASON})
+        self.assertEqual(health(codex_queue.SPOT, '4242\n'), {'path': 'desktop-queue', 'reason': None})
+        refused = {'path': 'unavailable', 'reason': 'no single Desktop queue owner'}
+        self.assertEqual(health('/tmp/Spot.app/Contents/MacOS/Spot'), refused)
+        self.assertEqual(health(codex_queue.SPOT, '4243\n'), refused)
+
     def test_an_unusable_or_configured_socket_does_not_fall_back_to_the_queue(self):
         for name, reason, expected in (
                 (self.unavailable.DEFAULT, self.unavailable.UNSAFE, 'Codex IPC socket unusable'),
@@ -118,7 +154,7 @@ class CodexDeliveryHealthTests(unittest.TestCase):
         self.absent()
         timeouts = []
 
-        def owner(queue, read):
+        def owner(queue, read, *, unloaded_ok):
             for argv in (['/usr/sbin/lsof'], ['/bin/ps']):
                 read(argv)
             return '1', '2', 'app'
