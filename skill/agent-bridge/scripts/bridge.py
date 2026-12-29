@@ -1028,20 +1028,9 @@ def preflight_native_close_operator(args, target, *, explicit=False):
         # Explicit handoffs dispatch over IPC only; direct ones may use the verified queue.
         allow_queue = not explicit and Path(args.socket).expanduser() == broker.DEFAULT_SOCKET
 
-        def check():
+        try:
             codex_live.deliver(operator['route'], str(uuid.uuid4()), '', args.timeout, dry_run=True,
                                allow_queue=allow_queue, close_handoff=True)
-
-        try:
-            try:
-                check()
-            except codex_queue.ThreadNotLoaded:
-                # Desktop does not keep an idle chat loaded, and the queue needs it loaded beside ChatGPT Dot.
-                try:
-                    codex_queue.load_thread(operator['route']['session'])
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    pass  # The check below decides and says what is wrong.
-                check()
         except codex_live.EndpointUnavailable as error:
             detail = ' The local Desktop queue could not be verified.' if allow_queue and error.default_absent else ''
             raise ValueError(f'Enrolled Codex close operator is unavailable. {error}{detail}') from None
@@ -1843,10 +1832,6 @@ CODEX_HEALTH_SECONDS = 2
 CLOSE_OPERATOR_HEALTH_SECONDS = 10
 
 
-SHARED_QUEUE_REASON = ('ChatGPT Dot or a browser tool shares the queue; '
-                       'each send also needs its chat loaded in Codex Desktop')
-
-
 def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
     """Which path a Codex delivery would take now, checked client-side within `budget` seconds.
 
@@ -1859,7 +1844,7 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
     """
     started = time.monotonic()
     deadline = started + budget
-    holders, late = set(), []
+    late = []
     try:
         client = codex_live.Client(timeout=budget / 4)
         try:
@@ -1887,13 +1872,10 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
             try:
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(argv, 0)
-                output = codex_queue.checked_output(argv, timeout=remaining)
+                return codex_queue.checked_output(argv, timeout=remaining)
             except subprocess.TimeoutExpired:
                 late.append(codex_queue.probe_stage(argv))  # Naming two holders swallows a timeout.
                 raise
-            if argv[0] == '/usr/sbin/lsof':
-                holders.update(output.split())
-            return output
 
         try:
             owner = codex_queue.desktop_queue_owner(queue, read, unloaded_ok=True)
@@ -1907,7 +1889,7 @@ def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):
             owner = None
         if owner is None:  # Also a second app-server (another tool's `codex app-server`) holding the store.
             return {'path': 'unavailable', 'reason': 'no single Desktop queue owner'}
-        return {'path': 'desktop-queue', 'reason': SHARED_QUEUE_REASON if len(holders) > 1 else None}
+        return {'path': 'desktop-queue', 'reason': None}
     except Exception:
         return {'path': 'unavailable', 'reason': 'health check failed'}
 
@@ -1940,8 +1922,6 @@ def close_operator_health(args, budget=CODEX_HEALTH_SECONDS, wait=CLOSE_OPERATOR
             outcome['result'] = {'state': 'unavailable', 'reason': 'operator chat is archived'}
         except codex_live.EndpointUnavailable:
             outcome['result'] = {'state': 'unavailable', 'reason': 'no Codex delivery path'}
-        except codex_queue.ThreadNotLoaded:
-            outcome['result'] = {'state': 'ok', 'reason': 'operator chat is not loaded; the next close opens it'}
         except Exception:
             outcome['result'] = {'state': 'unavailable', 'reason': 'operator chat cannot be reached'}
         else:

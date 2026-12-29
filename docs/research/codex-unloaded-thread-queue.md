@@ -36,6 +36,8 @@ Research for [Agent Bridge #221][issue], 2026-11-22.
 
 [inference] A separately authorized test could use a disposable Desktop profile and two saved, idle threads with empty queues. After the profile's Desktop restarts, submit one ordinary bridge notice to each exact thread and record acceptance plus the absence of a new turn while they remain unloaded. Open the documented navigation link for one and the build-specific wake link for the other, once each. Check which exact thread runs each notice and whether the broker records `received`. This would distinguish ordinary cold delivery from the prior self-archive and new-thread results. Opening the navigation link can change the visible chat. Either link can start a model turn and run queued instructions, so only isolated test threads with known queue contents are suitable. No live probe was performed for this study.
 
+[observed, 2026-12-30] Codex Desktop 26.1218 with ChatGPT Dot running, one disposable idle thread. `codex queue` accepted a message, and 12 s later no process had loaded the thread. The wake link then loaded it: after 0.3 s only the Desktop app-server held its writer lock, and the queued turn ran. The same link does nothing for a thread with an empty queue (#397). Since #413 the bridge delivers to unloaded threads this way.
+
 [issue]: https://github.com/firejune/AgentBridge/issues/221
 [writer-lock]: codex-writer-lock.md
 [release]: https://github.com/openai/codex/releases/tag/rust-v0.171.0-alpha.13

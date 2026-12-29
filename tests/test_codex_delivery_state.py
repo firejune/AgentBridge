@@ -104,7 +104,7 @@ class CodexDeliveryHealthTests(unittest.TestCase):
                 finally:
                     target.side_effect, target.return_value = original
 
-    def test_the_desktop_and_chatgpt_dot_pair_is_the_queue_path_with_a_reason(self):
+    def test_the_desktop_and_chatgpt_dot_pair_is_the_queue_path(self):
         # #409: deliveries accept this pair, so ping must not call it unavailable.
         self.absent()
         self.owner.side_effect = self.real_owner
@@ -138,9 +138,9 @@ class CodexDeliveryHealthTests(unittest.TestCase):
                 return bridge.codex_delivery_health()
 
         self.assertEqual(health(codex_queue.SPOT),
-                         {'path': 'desktop-queue', 'reason': bridge.SHARED_QUEUE_REASON})
+                         {'path': 'desktop-queue', 'reason': None})
         self.assertEqual(health(codex_queue.NODE_REPL),
-                         {'path': 'desktop-queue', 'reason': bridge.SHARED_QUEUE_REASON})
+                         {'path': 'desktop-queue', 'reason': None})
         self.assertEqual(health(codex_queue.SPOT, '4242\n'), {'path': 'desktop-queue', 'reason': None})
         refused = {'path': 'unavailable', 'reason': 'no single Desktop queue owner'}
         self.assertEqual(health('/tmp/Spot.app/Contents/MacOS/Spot'), refused)
