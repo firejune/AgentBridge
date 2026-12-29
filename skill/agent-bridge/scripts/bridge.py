@@ -1843,7 +1843,8 @@ CODEX_HEALTH_SECONDS = 2
 CLOSE_OPERATOR_HEALTH_SECONDS = 10
 
 
-SHARED_QUEUE_REASON = 'ChatGPT Dot shares the queue; each send also needs its chat loaded in Codex Desktop'
+SHARED_QUEUE_REASON = ('ChatGPT Dot or a browser tool shares the queue; '
+                       'each send also needs its chat loaded in Codex Desktop')
 
 
 def codex_delivery_health(budget=CODEX_HEALTH_SECONDS):

@@ -139,6 +139,8 @@ class CodexDeliveryHealthTests(unittest.TestCase):
 
         self.assertEqual(health(codex_queue.SPOT),
                          {'path': 'desktop-queue', 'reason': bridge.SHARED_QUEUE_REASON})
+        self.assertEqual(health(codex_queue.NODE_REPL),
+                         {'path': 'desktop-queue', 'reason': bridge.SHARED_QUEUE_REASON})
         self.assertEqual(health(codex_queue.SPOT, '4242\n'), {'path': 'desktop-queue', 'reason': None})
         refused = {'path': 'unavailable', 'reason': 'no single Desktop queue owner'}
         self.assertEqual(health('/tmp/Spot.app/Contents/MacOS/Spot'), refused)

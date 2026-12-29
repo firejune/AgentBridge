@@ -215,6 +215,59 @@ class QueueOwnerTests(unittest.TestCase):
         owner, _ = self.owner_with_lock(self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT)), explain=True)
         self.assertEqual(owner, ('4242', '77', HELPER))
 
+    def shared_read(self, *parents, args='--listen stdio://'):
+        """The Desktop plus one stdio app-server under each executable in `parents`."""
+        servers = {'4242': ('77', HELPER, SERVER)}
+        for index, parent in enumerate(parents):
+            servers[str(4243 + index)] = (str(78 + index), parent, f'{codex_queue.CLI} app-server {args}')
+
+        def read(argv):
+            if argv[0].endswith('lsof'):
+                return ''.join(f'{pid}\n' for pid in servers)
+            wanted, columns, rows = argv[argv.index('-p') + 1].split(','), argv[-1].split(','), []
+            for pid, (parent, executable, command) in servers.items():
+                rows += [row for row in (
+                    {'pid': pid, 'uid': UID, 'ppid': parent, 'etime': '01:05', 'command': command,
+                     'comm': codex_queue.CLI},
+                    {'pid': parent, 'uid': UID, 'ppid': '1', 'etime': '01:06', 'command': executable,
+                     'comm': executable}) if row['pid'] in wanted]
+            return ''.join(' '.join(str(row[name.rstrip('=')]) for name in columns) + '\n' for row in rows)
+        return read
+
+    def test_browser_tool_servers_follow_the_writer_lock_rule_with_and_without_chatgpt_dot(self):
+        # #411: they run the same CLI as ChatGPT Dot's server, so the same lock rule covers them.
+        repl, spot = codex_queue.NODE_REPL, codex_queue.SPOT
+        recheck = Mock(side_effect=AssertionError('no recheck'))
+        for parents in ((repl,), (spot, repl), (repl, spot, repl)):
+            with self.subTest(parents=len(parents)):
+                owner, _ = self.owner_with_lock(self.lock_read(self.shared_read(*parents)), explain=True,
+                                                recheck_read=recheck)
+                self.assertEqual(owner, ('4242', '77', HELPER))
+                owner, _ = self.owner_with_lock(self.lock_read(self.shared_read(*parents), ''), 'missing',
+                                                unloaded_ok=True)
+                self.assertEqual(owner, ('4242', '77', HELPER))
+                # Without the target thread there is no lock to prove the owner.
+                self.assertIsNone(codex_queue.desktop_queue_owner('queue', self.shared_read(*parents)))
+                for holders, state in (('4243\n', 'exclusive'), ('4242\n4243\n', 'exclusive'),
+                                       ('4242\n', 'shared'), ('', 'missing')):
+                    read = self.lock_read(self.shared_read(*parents), holders)
+                    self.assertIsNone(self.owner_with_lock(read, state)[0])
+        recheck.assert_not_called()
+
+    def test_one_unverified_or_repeated_holder_refuses_the_whole_shared_set(self):
+        repl, spot = codex_queue.NODE_REPL, codex_queue.SPOT
+        cases = {
+            'unknown third holder': self.shared_read(spot, repl, '/tmp/other-tool'),
+            'node_repl outside the app': self.shared_read(spot, '/tmp/node_repl'),
+            'two ChatGPT Dot servers': self.shared_read(spot, spot),
+            'another listener': self.shared_read(repl, args='--listen ws://x'),
+        }
+        for name, base in cases.items():
+            with self.subTest(case=name):
+                owner, query = self.owner_with_lock(self.lock_read(base))
+                self.assertIsNone(owner)
+                query.assert_not_called()
+
     def test_chatgpt_dot_pair_does_not_wait_for_the_holder_recheck(self):
         recheck = Mock(side_effect=AssertionError('no recheck'))
         owner, _ = self.owner_with_lock(self.lock_read(self.chatgpt_dot_read(codex_queue.SPOT)),

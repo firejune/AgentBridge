@@ -317,7 +317,7 @@ def _lock_holder_pids(read, path):
 
 
 NOT_LOADED = ('The Codex Desktop app-server has not loaded this thread: '
-              'no process holds its writer lock. Open the thread in Codex Desktop, or quit ChatGPT Dot.')
+              'no process holds its writer lock. Open the thread in Codex Desktop.')
 LOAD_SECONDS = 20
 LOAD_INTERVAL = 0.2
 
@@ -365,19 +365,21 @@ def thread_lock_refusal(queue, thread, owner_pid, read, *, unloaded_ok=False):
     return None
 
 
-def _desktop_dot_pair(pids, read, roles=None):
-    """The verified Desktop owner when the holders are exactly it and the exact ChatGPT Dot server."""
-    if len(pids) != 2:
+def _shared_desktop_owner(pids, read):
+    """The verified Desktop owner when every other holder is a known bundled stdio app-server.
+
+    Those are at most one ChatGPT Dot server and any number of browser/CUA servers a bundled
+    node_repl started. All run the Desktop's own CLI, so the writer-lock rule covers each (#366, #411).
+    """
+    if len(pids) < 2:
+        return None, None
+    roles = holder_roles(sorted(pids, key=int), read)
+    found = [roles[pid][0] for pid in pids]
+    if (found.count('Desktop app-server') != 1 or found.count(DOT_ROLE) > 1
+            or not set(found) <= {'Desktop app-server', DOT_ROLE, CUA_ROLE}):
         return None, roles
-    if roles is None:
-        roles = holder_roles(sorted(pids, key=int), read)
-    dots = [pid for pid in pids if roles[pid][0] == DOT_ROLE]
-    if len(dots) != 1:
-        return None, roles
-    other, = pids - set(dots)
-    if roles[other][0] != 'Desktop app-server':
-        return None, roles
-    return desktop_process_owner(other, read), roles
+    desktop, = (pid for pid in pids if roles[pid][0] == 'Desktop app-server')
+    return desktop_process_owner(desktop, read), roles
 
 
 def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='MESSAGE_ID',
@@ -386,28 +388,28 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
 
     Multiple owners could load the same persistent UUID, so competing processes are refused
     instead of letting an enqueue choose the runtime. With `thread`, the exact ChatGPT Dot
-    server may also hold the store when the Desktop owner alone holds that thread's writer
-    lock in exclusive mode: Codex loads a thread only under that lock, and only a loaded
-    thread starts or claims its queued rows (#366).
+    server and bundled browser/CUA servers may also hold the store when the Desktop owner alone
+    holds that thread's writer lock in exclusive mode: Codex loads a thread only under that lock,
+    and only a loaded thread starts or claims its queued rows (#366, #411).
 
-    With `unloaded_ok`, the pair is also accepted while no process has loaded `thread`, or
+    With `unloaded_ok`, that set is also accepted while no process has loaded `thread`, or
     without `thread` at all, for a new thread that does not exist yet. The caller must then
     require the Desktop's writer lock with `thread` once the thread has run its first turn (#371).
     """
-    pair_ok = thread is not None or unloaded_ok
-    roles, pairs = {}, {}
+    shared_ok = thread is not None or unloaded_ok
+    roles, owners = {}, {}
 
     def settled(pids):
-        # Classify each distinct holder set once; a stable Desktop + ChatGPT Dot pair needs no wait.
+        # Classify each distinct holder set once; a verified shared set needs no wait.
         key = frozenset(pids)
-        if not pair_ok or len(key) != 2:
+        if not shared_ok or len(key) < 2:
             return False
-        if key not in pairs:
+        if key not in owners:
             try:
-                pairs[key], roles[key] = _desktop_dot_pair(set(key), read)
+                owners[key], roles[key] = _shared_desktop_owner(set(key), read)
             except (OSError, subprocess.SubprocessError, ValueError, KeyError):
-                pairs[key] = None
-        return pairs[key] is not None
+                owners[key] = None
+        return owners[key] is not None
 
     try:
         pids = _queue_holder_pids(queue, read, recheck_read, settled)
@@ -441,13 +443,13 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
             if owner is not None:
                 return owner
     lock_detail, refusal = '', QueueOwnerUnavailable
-    if pair_ok and len(pids) == 2:
+    if shared_ok and len(pids) > 1:
         try:
             key = frozenset(pids)
-            if key in pairs:
-                owner = pairs[key]
+            if key in owners:
+                owner = owners[key]
             else:
-                owner, roles[key] = _desktop_dot_pair(pids, read)
+                owner, roles[key] = _shared_desktop_owner(pids, read)
             if owner is not None:
                 reason = (None if thread is None else
                           thread_lock_refusal(queue, thread, owner[0], read, unloaded_ok=unloaded_ok))
