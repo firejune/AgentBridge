@@ -65,10 +65,6 @@ class QueueOwnerUnavailable(QueueUnavailable):
         super().__init__(self.SUMMARY, detail=f'{self.SUMMARY} {detail}')
 
 
-class ThreadNotLoaded(QueueOwnerUnavailable):
-    """The verified Desktop shares the queue with ChatGPT Dot and no process has loaded the thread (#397)."""
-
-
 class QueueSignatureUnavailable(QueueUnavailable):
     SUMMARY = 'Codex Desktop queue CLI signature check failed.'
 
@@ -316,35 +312,12 @@ def _lock_holder_pids(read, path):
     return pids
 
 
-NOT_LOADED = ('The Codex Desktop app-server has not loaded this thread: '
-              'no process holds its writer lock. Open the thread in Codex Desktop.')
-LOAD_SECONDS = 20
-LOAD_INTERVAL = 0.2
-
-
-def load_thread(thread, timeout=LOAD_SECONDS):
-    """Open a saved thread in Codex Desktop, in the background, and wait until its writer lock is held.
-
-    A wake link does not load an idle thread; the thread's own link does (#397). True only says that
-    some process holds the lock: the caller must run the full owner check again.
-    """
-    path = writer_lock_path(default_stores()[1], thread)
-    subprocess.run(['/usr/bin/open', '-g', '-a', str(APP), f'codex://threads/{thread}'],
-                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                   timeout=timeout, check=True)
-    deadline = time.monotonic() + timeout
-    while query_writer_lock(path) != 'exclusive':
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(LOAD_INTERVAL)
-    return True
-
-
+NOT_LOADED = 'The Codex Desktop app-server has not loaded this thread: no process holds its writer lock.'
 def thread_lock_refusal(queue, thread, owner_pid, read, *, unloaded_ok=False):
     """None when only `owner_pid` holds the thread writer lock in exclusive mode, else a reason.
 
-    With `unloaded_ok`, a thread that no process has loaded is also accepted: a new thread
-    before its first Desktop turn has no writer lock yet (#371).
+    With `unloaded_ok`, a thread that no process has loaded is also accepted: a new thread before
+    its first Desktop turn (#371), or an idle one the Desktop unloaded (#413).
 
     lsof names the processes that have the lock file open and F_GETLK gives the lock mode. A flock
     lives on an open file, so when the only process with the file open is the owner, the owner holds it.
@@ -392,9 +365,10 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
     holds that thread's writer lock in exclusive mode: Codex loads a thread only under that lock,
     and only a loaded thread starts or claims its queued rows (#366, #411).
 
-    With `unloaded_ok`, that set is also accepted while no process has loaded `thread`, or
-    without `thread` at all, for a new thread that does not exist yet. The caller must then
-    require the Desktop's writer lock with `thread` once the thread has run its first turn (#371).
+    With `unloaded_ok`, that set is also accepted while no process has loaded `thread`: its queued
+    row waits until the wake link loads it in the Desktop (#413). It is accepted without `thread`
+    too, for a new thread that does not exist yet; that caller must then require the Desktop's
+    writer lock with `thread` once the thread has run its first turn (#371).
     """
     shared_ok = thread is not None or unloaded_ok
     roles, owners = {}, {}
@@ -442,7 +416,7 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
         else:
             if owner is not None:
                 return owner
-    lock_detail, refusal = '', QueueOwnerUnavailable
+    lock_detail = ''
     if shared_ok and len(pids) > 1:
         try:
             key = frozenset(pids)
@@ -456,8 +430,6 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
                 if reason is None:
                     return owner
                 lock_detail = reason + ' '
-                if reason == NOT_LOADED:
-                    refusal = ThreadNotLoaded
         except OwnerProbeStillRunning:
             raise
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):
@@ -467,7 +439,7 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
     if explain:
         detail = queue_holder_detail(sorted(pids, key=int), read, message_id=message_id,
                                      include_command=include_command, roles=roles.get(frozenset(pids)))
-        raise refusal(lock_detail + detail)
+        raise QueueOwnerUnavailable(lock_detail + detail)
     return None
 
 
@@ -500,7 +472,7 @@ def owner_refusal(thread=None):
     try:
         _, queue = default_stores()
         codex_preview.require_owned_store(queue)
-        desktop_queue_owner(queue, explain=True, thread=thread)
+        desktop_queue_owner(queue, explain=True, thread=thread, unloaded_ok=True)
     except QueueOwnerUnavailable as error:
         return error
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -558,7 +530,7 @@ def check_route(route, *, message_id='MESSAGE_ID'):
     with queue_check('Codex Desktop queue store is unavailable or is not owned and protected.'):
         codex_preview.require_owned_store(queue)
     if desktop_queue_owner(queue, probe_output, explain=True, message_id=message_id, recheck_read=probe_output,
-                           thread=route.get('session')) is None:
+                           thread=route.get('session'), unloaded_ok=True) is None:
         raise QueueOwnerUnavailable('The queue holder could not be verified.')
 
 

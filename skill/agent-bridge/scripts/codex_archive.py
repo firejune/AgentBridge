@@ -153,7 +153,7 @@ def desktop_helpers(rows, thread=None):
     the bundled node workers such a node_repl starts for computer use (#373).
     Anything unverified is not exempt: no single Desktop owner, another parent, another command line.
     With `thread`, the owner is also found while ChatGPT Dot holds the queue, when the Desktop
-    alone holds that thread's writer lock (the delivery rule, #366); Dot's helpers stay unexempt.
+    alone holds that thread's writer lock or no process does (the delivery rule, #366, #413); Dot's helpers stay unexempt.
     """
     try:
         mcp = configured_mcp_commands()
@@ -166,7 +166,8 @@ def desktop_helpers(rows, thread=None):
         return set()
     read = codex_queue.probe_output
     try:
-        owner = codex_queue.desktop_queue_owner(codex_queue.default_stores()[1], read, thread=thread)
+        owner = codex_queue.desktop_queue_owner(codex_queue.default_stores()[1], read, thread=thread,
+                                                unloaded_ok=thread is not None)
         if owner is None:
             return set()
         listing = read(['/bin/ps', '-ww', '-o', 'pid=,ppid=,uid=,command=', '-p', ','.join(map(str, candidates))])
