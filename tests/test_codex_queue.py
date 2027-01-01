@@ -254,6 +254,77 @@ class QueueOwnerTests(unittest.TestCase):
                     self.assertIsNone(self.owner_with_lock(read, state)[0])
         recheck.assert_not_called()
 
+    BRIDGE = '/opt/python/Python /x/agent-bridge/scripts/bridge.py close naru --retro-file it\'s.txt'
+
+    def bridge_read(self, *commands, args='--stdio'):
+        """The Desktop, ChatGPT Dot, and one app-server under each parent command line."""
+        base = self.shared_read(codex_queue.SPOT, *commands, args=args)
+        dot = self.shared_read(codex_queue.SPOT)
+
+        def read(argv):
+            output = base(argv)
+            if argv[-1].endswith('command='):  # ChatGPT Dot keeps its own arguments.
+                fixed = {row.split()[0]: row for row in dot(argv).splitlines()}
+                output = ''.join(fixed.get(row.split()[0], row) + '\n' for row in output.splitlines())
+            return output
+        return read
+
+    def test_bridge_started_servers_follow_the_writer_lock_rule(self):
+        # #420: the bridge's own saved-state reads open the same queue store for a moment.
+        recheck = Mock(side_effect=AssertionError('no recheck'))
+        mcp = '/usr/bin/python3 -u mcp_server.py'
+        for parents in ((self.BRIDGE,), (self.BRIDGE, mcp, self.BRIDGE)):
+            with self.subTest(parents=len(parents)):
+                base = self.bridge_read(*parents)
+                owner, _ = self.owner_with_lock(self.lock_read(base), explain=True, recheck_read=recheck)
+                self.assertEqual(owner, ('4242', '77', HELPER))
+                owner, _ = self.owner_with_lock(self.lock_read(base, ''), 'missing', unloaded_ok=True)
+                self.assertEqual(owner, ('4242', '77', HELPER))
+                self.assertIsNone(codex_queue.desktop_queue_owner('queue', base))
+                for holders in ('4244\n', '4242\n4244\n'):
+                    self.assertIsNone(self.owner_with_lock(self.lock_read(base, holders))[0])
+
+    def test_bridge_look_alike_servers_are_refused(self):
+        cases = {
+            'another script': self.bridge_read('/usr/bin/python3 /x/other.py bridge.py'),
+            'inline code': self.bridge_read('/usr/bin/python3 -c bridge.py'),
+            'module': self.bridge_read('/usr/bin/python3 -m bridge.py'),
+            'not Python': self.bridge_read('/bin/cat bridge.py'),
+            'another listener': self.bridge_read(self.BRIDGE, args='--listen ws://x'),
+            'one unknown beside a bridge server': self.bridge_read(self.BRIDGE, '/tmp/other-tool'),
+        }
+        for name, base in cases.items():
+            with self.subTest(case=name):
+                owner, query = self.owner_with_lock(self.lock_read(base))
+                self.assertIsNone(owner)
+                query.assert_not_called()
+
+    def test_a_holder_that_exited_before_the_process_listing_is_left_out(self):
+        base = self.bridge_read(self.BRIDGE)
+
+        def gone(columns):
+            def read(argv):
+                output = base(argv)
+                if argv[0].endswith('ps') and argv[-1] in columns:
+                    output = ''.join(row + '\n' for row in output.splitlines() if row.split()[0] != '4244')
+                return output
+            return read
+        listing, names = 'pid=,uid=,ppid=,etime=,command=', 'pid=,uid=,comm='
+        for columns in ((listing, names), (names,)):
+            with self.subTest(columns=columns):
+                owner, _ = self.owner_with_lock(self.lock_read(gone(columns)))
+                self.assertEqual(owner, ('4242', '77', HELPER))
+                self.assertIsNone(self.owner_with_lock(self.lock_read(gone(columns), '4244\n'))[0])
+
+    def test_an_empty_process_listing_does_not_prove_an_exit(self):
+        def read(argv):
+            return '4242\n4244\n' if argv[0].endswith('lsof') else ''
+        owner, query = self.owner_with_lock(read)
+        self.assertIsNone(owner)
+        query.assert_not_called()
+        self.assertEqual({row[0] for row in codex_queue.holder_roles(['4242', '4244'], read).values()},
+                         {'unverified'})
+
     def test_one_unverified_or_repeated_holder_refuses_the_whole_shared_set(self):
         repl, spot = codex_queue.NODE_REPL, codex_queue.SPOT
         cases = {
@@ -353,7 +424,7 @@ class QueueOwnerTests(unittest.TestCase):
             'Spot outside the app': self.chatgpt_dot_read('/tmp/Spot.app/Contents/MacOS/Spot'),
             'Spot with another listener': self.chatgpt_dot_read(codex_queue.SPOT, args='--listen ws://x'),
             'Spot with extra arguments': self.chatgpt_dot_read(codex_queue.SPOT, args='--listen stdio:// --x'),
-            'Dot plus a third holder': self.chatgpt_dot_read(codex_queue.SPOT, pids='4243\n4242\n4244\n'),
+            'Dot plus a third holder': self.shared_read(codex_queue.SPOT, '/tmp/other-tool'),
             'Dot without the Desktop': self.chatgpt_dot_read(codex_queue.SPOT, pids='4243\n'),
         }
         for name, base in cases.items():
