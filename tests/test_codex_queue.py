@@ -722,9 +722,10 @@ class CloseHandoffQueueTests(unittest.TestCase):
         mid = receipt['operator_message_id']
         holder = (12345, 'shell', str(Path(self.cwd) / 'nested'))
         with patch.dict(os.environ, {'CODEX_THREAD_ID': self.operator}), \
+                patch.object(codex_archive, 'outside_codex', return_value=set()), \
                 patch.object(codex_archive.wt, 'open_files', return_value=[holder]) as scan:
             self.assertEqual(self.cli('close-operator', mid), (1, {
-                'error': 'A running process uses the Codex native close workspace. Closing route kept.'
+                'error': 'A running Codex process uses the Codex native close workspace. Closing route kept.'
                          ' The claim was released; the next close --archive for this route sends the handoff again.'}))
         scan.assert_called_once()
         route, = self.server.call('routes', project='work')

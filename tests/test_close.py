@@ -802,7 +802,7 @@ class CloseCodexTests(unittest.TestCase):
                                      (1, False, False), result)
                     self.assertEqual(result['results'][0]['refusals'][0]['reason'], 'running_process_cwd')
                     if not archived:
-                        self.assertEqual(result['note'], 'A running process uses this Codex thread’s folder, '
+                        self.assertEqual(result['note'], 'A running Codex process uses this Codex thread’s folder, '
                                          'so it was not archived. Closing route kept.')
                     route, = self.server.call('routes', project='p')
                     self.assertEqual(route['session'], self.sid)
@@ -935,7 +935,7 @@ class CloseCodexTests(unittest.TestCase):
             def scoped(path, payload, **kwargs):
                 result = claim(path, payload, **kwargs)
                 return {**result, 'native_scope': 'scope'} if payload['op'] == 'close-operator' else result
-            refusal = ValueError('A running process uses the Codex native close workspace. Closing route kept.')
+            refusal = ValueError('A running Codex process uses the Codex native close workspace. Closing route kept.')
             with mock.patch.object(bridge.broker, 'request', side_effect=scoped), \
                     mock.patch.object(codex_archive, 'check_native_operator_processes', side_effect=refusal):
                 code, refused = self.operator(mid, self.operator_sid)
