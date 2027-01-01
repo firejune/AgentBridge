@@ -164,6 +164,141 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
             return await asyncio.to_thread(run, ['--socket', str(self.cwd.parent / 'fixture.sock'),
                                                  'close-operator', prepared['operator_message_id']])
 
+    async def queue_operator_close(self, name):
+        """Reserve a close for `name` and leave its request pending in the operator line."""
+        sid = str(uuid.uuid4())
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO threads VALUES (?, ?, 0, NULL, 'fixture', 1, ?)",
+                       (sid, str(self.cwd), str(self.rollout.with_name(f'rollout-{sid}.jsonl'))))
+        route = self.state.action({'op': 'register', 'project': 'p', 'name': name, 'transport': 'codex',
+                                   'cwd': str(self.cwd), 'session': sid})
+        expected = route_store.route_record(route)
+        operator = self.state.close_operator(prefer_native_for_direct=True)
+        prepared = await self.state.action_async({
+            'op': 'close-prepare', 'project': 'p', 'name': name, 'expected_route': expected,
+            'native_scope': codex_archive.native_handoff_scope(expected)[1], 'expected_operator': operator})
+        sent = await self.state.action_async({
+            'op': 'close-dispatch', 'project': 'p', 'name': name, 'session': sid,
+            'close_id': prepared['route']['closing'], 'operator': prepared['operator']})
+        return sent['message'], sid
+
+    async def claim_turn(self, message):
+        return await self.state.action_async({'op': 'claim', 'id': message['id'],
+                                              'close_id': message['close_request']['close_id']})
+
+    async def test_close_requests_reach_the_operator_one_at_a_time(self):
+        self.configure_operator_cascade()
+        (first, _), (second, _), (third, gone) = [await self.queue_operator_close(name) for name in ('a', 'b', 'c')]
+        self.assertEqual(self.state.next_close_handoff()['id'], first['id'])
+        await self.claim_turn(first)
+        self.assertIsNone(self.state.next_close_handoff())  # Still being delivered.
+        await self.state.action_async({'op': 'finish', 'id': first['id'], 'state': 'submitted', 'event': 'pushed'})
+        self.assertIsNone(self.state.next_close_handoff())  # Waiting in the operator chat.
+        with self.assertRaisesRegex(ValueError, f"{broker.CLOSE_TURN_WAIT} behind {first['id']}"):
+            await self.claim_turn(second)
+        route = self.state.endpoints['p', 'b']
+        self.assertIn('Agent Bridge sends it by itself', broker.unsent_handoff(self.state, route))
+
+        # An operator that stopped making progress does not hold the line for ever.
+        late = broker.time.time() + broker.CLOSE_TURN_STALL_SECONDS + 1
+        with mock.patch.object(broker.time, 'time', return_value=late):
+            self.assertEqual(self.state.next_close_handoff()['id'], second['id'])
+
+        # The next request is sent when the first one ends, and one that cannot be sent goes last.
+        await self.state.action_async({'op': 'close-operator', 'id': first['id'], 'operator_session': self.operator_sid,
+                                       'native_guard_version': broker.CLOSE_OPERATOR_GUARD_VERSION})
+        self.assertIsNone(self.state.next_close_handoff())
+        self.state.routing_remove('endpoints', ('p', 'a'))
+        await self.state.action_async({'op': 'resolve', 'id': first['id'], 'state': 'done', 'note': 'fixture'})
+        self.add_cascade_child(parent=self.state.endpoints['p', 'b']['session'])
+        held = self.state.next_close_handoff()
+        self.assertEqual(held['held'], second['id'])
+        await self.state.action_async({'op': 'close-hold', 'id': held['held'], 'reason': held['reason']})
+        self.assertEqual(self.state.next_close_handoff()['id'], third['id'])
+
+        # Three attempts, two minutes apart, then it waits for a person to ask again.
+        for attempt in (2, 3):
+            self.assertEqual(broker.close_attempts(self.state.get(second['id'])), attempt - 1)
+            await self.state.action_async({'op': 'close-hold', 'id': second['id'], 'reason': 'x'})
+        self.assertFalse(self.state.close_turn_eligible(self.state.get(second['id'])))
+        self.assertIn('was not delivered', broker.unsent_handoff(self.state, self.state.endpoints['p', 'b']))
+        target = self.state.endpoints['p', 'b']
+        again = await self.state.action_async({
+            'op': 'close-dispatch', 'project': 'p', 'name': 'b', 'session': target['session'],
+            'close_id': target['closing'], 'operator': self.state.close_operator(prefer_native_for_direct=True)})
+        self.assertFalse(again['created'])
+        self.assertTrue(self.state.close_turn_eligible(self.state.get(second['id'])))
+
+    async def test_refused_operator_claim_returns_to_the_line(self):
+        self.configure_operator_cascade()
+        message, sid = await self.queue_operator_close('a')
+        await self.claim_turn(message)
+        await self.state.action_async({'op': 'finish', 'id': message['id'], 'state': 'submitted', 'event': 'pushed'})
+        self.add_cascade_child(parent=sid)
+        code, result = await self.claim_operator_cascade({'operator_message_id': message['id']})
+        self.assertEqual(code, 1)
+        self.assertIn('unarchived descendant', result['error'])
+        self.assertIn('The claim was released', result['error'])
+        current = self.state.get(message['id'])
+        self.assertEqual(current['state'], 'pending')
+        self.assertTrue(current['note'].startswith(broker.CLOSE_RELEASE_NOTE))
+        self.assertIsNone(self.state.next_close_handoff())  # Not again at once.
+
+    async def test_close_turn_loop_sends_the_waiting_request(self):
+        self.configure_operator_cascade()
+        message, _ = await self.queue_operator_close('a')
+        self.state.socket_path = broker.DEFAULT_SOCKET
+        task = asyncio.create_task(broker.close_turn_loop(self.state, interval=.01))
+        try:
+            for _ in range(500):
+                if self.state.get(message['id'])['state'] == 'submitted':
+                    break
+                await asyncio.sleep(.01)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(self.state.get(message['id'])['state'], 'submitted')
+        self.assertEqual(bridge.codex_live.deliver.call_args.kwargs['close_handoff'], True)
+
+    def test_only_the_default_broker_manages_the_close_line(self):
+        self.assertTrue(self.state.sends_close_turns)
+        self.assertFalse(broker.State(socket_path=self.cwd / 'other.sock').sends_close_turns)
+
+    def test_open_native_store_is_read_beside_its_writer_without_copying(self):
+        with closing(sqlite3.connect(self.db)) as writer:
+            with mock.patch.object(codex_preview, 'private_store_copy', wraps=codex_preview.private_store_copy) as copy:
+                with codex_preview.readable_store(self.db) as readable:
+                    self.assertNotEqual(readable, self.db)  # No WAL yet: a reader could create its files.
+                copy.assert_called_once()
+                writer.execute('PRAGMA journal_mode=WAL')
+                with writer:
+                    writer.execute("UPDATE threads SET title='changed'")
+                copy.reset_mock()
+                stop = threading.Event()
+
+                def churn():
+                    with closing(sqlite3.connect(self.db, timeout=5)) as other:
+                        while not stop.is_set():
+                            with other:
+                                other.execute('UPDATE threads SET updated_at=updated_at+1')
+                thread = threading.Thread(target=churn)
+                thread.start()
+                try:
+                    for _ in range(50):
+                        self.assertIn(self.sid, codex_archive.preview_snapshot(self.db).rows)
+                finally:
+                    stop.set()
+                    thread.join()
+                copy.assert_not_called()
+
+    def test_unreadable_state_is_not_reported_as_a_changed_subtree(self):
+        for error, detail in ((ValueError('Codex state changed during preview'), 'changed during preview'),
+                              (OSError('/private/path'), 'OSError')):
+            with self.subTest(detail), mock.patch.object(codex_archive, 'preview_snapshot', side_effect=error):
+                with self.assertRaisesRegex(ValueError, 'could not read the saved Codex state: .*' + detail) as caught:
+                    codex_archive.self_archive_snapshot(self.route, [], [], 'x')
+                self.assertNotIn('/private', str(caught.exception))
+
     async def test_operator_cascade_verifies_whole_subtree_after_restart(self):
         self.configure_operator_cascade()
         child = self.add_cascade_child()

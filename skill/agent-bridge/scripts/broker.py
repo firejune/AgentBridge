@@ -150,9 +150,34 @@ DISPATCH_EXPIRED_NOTE = (f'Dispatch outcome was not reported within {DISPATCH_LI
                          'check the receiving session before resolving')
 PENDING_ATTENTION_SECONDS = 3600
 AUTO_DELIVERY_GRACE = 60
+# The broker keeps one close request at a time in the operator chat and sends the rest itself (#424).
+CLOSE_TURN_INTERVAL = 3
+CLOSE_TURN_STALL_SECONDS = 600  # without progress for this long, a request stops holding the line
+CLOSE_TURN_ATTEMPTS = 3
+CLOSE_TURN_RETRY_SECONDS = 120
+CLOSE_TURN_WAIT = 'Close request waits its turn'
+CLOSE_RELEASE_NOTE = 'Close operator released the handoff without acting: '
+CLOSE_HELD_NOTE = 'Close request held before sending: '
+CLOSE_AGAIN_NOTE = 'Close requested again'
 STALE_DELIVERY_LIMIT = 20
 ARCHIVE_BLOCKED_ERROR = 'Archive cleanup blocked by an active delivery, provider continuation or wait'
 SELF_ARCHIVE_TIMEOUT = 180
+
+
+def close_progress_at(message):
+    return message['events'][-1]['at'] if message['events'] else message['created']
+
+
+def close_attempts(message):
+    """How often this close request was sent, or held before sending, since it was last asked for."""
+    count = 0
+    for event in message['events']:
+        note = event.get('note') or ''
+        if note == CLOSE_AGAIN_NOTE:
+            count = 0
+        elif event['state'] == 'dispatching' or note.startswith(CLOSE_HELD_NOTE):
+            count += 1
+    return count
 
 
 def delivery_destination(route):
@@ -254,6 +279,7 @@ class State:
         self.codex_turn_errors = {}
         self.initial_self_archive_submissions = set()
         self.socket_path = socket_path
+        self.sends_close_turns = Path(socket_path).expanduser() == DEFAULT_SOCKET
         self.events = deque(maxlen=1024)
         self.sequence = 0
         self.subscribers = []
@@ -1236,7 +1262,7 @@ class State:
         mutations = ('send', 'send-with-retention', 'reply', 'ack', 'progress', 'resolve', 'claim', 'finish',
                      'claim-guarded', 'release-claim', 'note-pending',
                      'inbox_ack', 'inbox_reply', 'provider-failure', 'provider-retry', 'retention-sweep',
-                     'archive-correspondence', 'close-dispatch', 'close-operator', 'close-operator-release', 'close-retro-notify',
+                     'archive-correspondence', 'close-dispatch', 'close-operator', 'close-operator-release', 'close-hold', 'close-retro-notify',
                      'dispatch-expire', 'codex-queue-arm', 'codex-queue-read', codex_hook_mail.OFFER_OP,
                      codex_turn_errors.EVENT)
         if args['op'] == 'codex-queue-read' and codex_hook_mail.exact_uuid(args.get('id')):
@@ -1459,6 +1485,8 @@ class State:
             return self.claim_close(args)
         if op == 'close-operator-release':
             return self.release_close(args)
+        if op == 'close-hold':
+            return self.hold_close(args)
         if op == 'retention-plan':
             return dict(self.retention_plan()['counts'], dry_run=True, live_waiters_visible=True,
                         active_waits=sum(self.waiters.values()), retention_ttl_enabled=self.retention_ttl,
@@ -1660,6 +1688,63 @@ class State:
                 continue
             return public_message(message)
         return None
+
+    def close_turn_holder(self, message, current):
+        """Another close request the same operator chat still has to finish, or None."""
+        destination = delivery_destination(message['route'])
+        for other in self.messages.values():
+            if (other is not message and 'close_request' in other and other['state'] in ('submitted', 'in_progress')
+                    and delivery_destination(other['route']) == destination):
+                age = seconds_since(close_progress_at(other), current)
+                if age is not None and age < CLOSE_TURN_STALL_SECONDS:
+                    return other
+        return None
+
+    def close_turn_managed(self, message):
+        """Whether the broker sends this close request in turn.
+
+        Such a request goes through the Desktop queue, which only the default broker may use.
+        An explicit --handoff has no reviewed scope and keeps its one direct delivery.
+        """
+        if not self.sends_close_turns or 'close_request' not in message:
+            return False
+        target = self.close_target(message['close_request'])
+        return target is not None and 'closing_native_scope' in target
+
+    def close_turn_eligible(self, message):
+        return (message['state'] == 'pending' and self.close_turn_managed(message)
+                and close_attempts(message) < CLOSE_TURN_ATTEMPTS)
+
+    def next_close_handoff(self):
+        """The next close request to send. One that cannot be sent now is noted and goes behind the others."""
+        current = time.time()
+        waiting = []
+        for message in self.messages.values():
+            if not self.close_turn_eligible(message):
+                continue
+            attempts, age = close_attempts(message), seconds_since(close_progress_at(message), current)
+            if not attempts or age is None or age >= CLOSE_TURN_RETRY_SECONDS:
+                waiting.append((attempts, message['created'], message))
+        if not waiting:
+            return None
+        message = min(waiting, key=lambda row: row[:2])[2]
+        blockers, reserved = self.delivery_blockers(), self.reserved_delivery_destinations()
+        if (self.close_turn_holder(message, current) is not None
+                or delivery_destination(message['route']) in blockers.keys() | reserved):
+            return None
+        args = {'close_id': message['close_request']['close_id']}
+        try:
+            self.check_delivery_claim(message, args, current=current, blockers=blockers, reserved=reserved)
+        except ValueError as error:
+            return {'held': message['id'], 'reason': str(error)}
+        return public_message(message)
+
+    def hold_close(self, args):
+        message = self.get(args['id'])
+        if message['state'] != 'pending' or 'close_request' not in message:
+            return {'held': False}
+        self.status(message, 'pending', (CLOSE_HELD_NOTE + args['reason'])[:400])
+        return {'held': True}
 
     def register_route(self, args):
         project, name = identifier(args['project']), identifier(args['name'])
@@ -1934,6 +2019,9 @@ class State:
         if 'close_request' in m:
             if args.get('close_id') != m['close_request']['close_id']:
                 raise ValueError('A close handoff cannot be delivered manually')
+            ahead = self.close_turn_holder(m, current) if self.close_turn_managed(m) else None
+            if ahead is not None:
+                raise ValueError(f"{CLOSE_TURN_WAIT} behind {ahead['id']}")
             self.check_close_operator(m)
         destination = delivery_destination(m['route'])
         if destination in reserved:
@@ -2203,6 +2291,8 @@ class State:
         close_id = target['closing']
         previous = self.close_message(close_id)
         if previous is not None:
+            if previous['state'] == 'pending' and close_attempts(previous):
+                self.status(previous, 'pending', CLOSE_AGAIN_NOTE)  # A new request starts a new count.
             return {'message': previous, 'created': False}
         operator = self.close_operator(prefer_native_for_direct='closing_native_scope' in target)
         if operator is None or operator != args['operator'] or same_codex_thread(target, operator['route']):
@@ -2226,11 +2316,17 @@ class State:
         if 'closing_reviewed_descendants' in target:
             reviewed = target['closing_reviewed_descendants']
             deferred = target['closing_cascade_deferred']
-            codex_archive.self_archive_scope(target, reviewed, deferred, native_scope)
-            self.check_native_routes(target, reviewed)
+            try:
+                codex_archive.self_archive_scope(target, reviewed, deferred, native_scope)
+                self.check_native_routes(target, reviewed)
+            except ValueError as error:
+                raise CloseScopeRefusal(str(error)) from None
             return {**request, 'native_scope': native_scope, 'cascade': {'reviewed': reviewed, 'deferred': deferred}}
         if native_scope is not None:
-            self.check_native_close(target, native_scope)
+            try:
+                self.check_native_close(target, native_scope)
+            except ValueError as error:
+                raise CloseScopeRefusal(str(error)) from None
             return {**request, 'native_scope': native_scope}
         return request
 
@@ -2238,7 +2334,15 @@ class State:
         message = self.get(args['id'])
         if 'close_request' not in message or message['route']['session'] != args['operator_session']:
             raise ValueError('This Codex chat is not the enrolled close operator for the request')
-        request = self.check_close_operator(message)
+        try:
+            request = self.check_close_operator(message)
+        except CloseScopeRefusal as error:
+            if message['state'] != 'submitted':
+                raise
+            # Nothing was archived. A refusal left as `submitted` was never sent again (#424).
+            message.pop('codex_queue_accepted', None)
+            self.status(message, 'pending', CLOSE_RELEASE_NOTE + str(error)[:300])
+            return {'released': True, 'id': message['id'], 'reason': str(error)}
         version = args.get('native_guard_version')
         if 'native_scope' in request and (type(version) is not int or version != CLOSE_OPERATOR_GUARD_VERSION):
             raise ValueError('Guarded Codex close requires an updated close-operator CLI. Closing route kept.')
@@ -2265,7 +2369,7 @@ class State:
             raise ValueError('Codex close request is not an open operator claim')
         # The queue acceptance belongs to the delivery being released; the resend records its own.
         message.pop('codex_queue_accepted', None)
-        self.status(message, 'pending', f'Close operator released the handoff without acting: {reason}')
+        self.status(message, 'pending', CLOSE_RELEASE_NOTE + reason)
         return {'released': True, 'id': message['id']}
 
     def closing_route(self, args):
@@ -2294,6 +2398,10 @@ class NativeCloseSubtreeProtected(ValueError):
     pass
 
 
+class CloseScopeRefusal(ValueError):
+    """The thread's saved state does not allow this archive now; the request itself is still valid."""
+
+
 CLOSE_CLAIM_NOTE = 'Enrolled Codex operator accepted the native archive handoff'
 HANDOFF_ARCHIVE_STEP = 'Archive the thread in Codex Desktop or have an enrolled operator claim the handoff'
 
@@ -2305,6 +2413,9 @@ def unsent_handoff(state, route):
         if 'closing_native_scope' not in route:
             return None  # An explicit handoff may have no operator: the owner archives by hand.
         missing = 'No archive request is on record for this close'
+    elif state.close_turn_eligible(message):
+        return (f"The archive request {message['id']} waits its turn in the close operator's line. Agent Bridge sends it "
+                'by itself. Rerun this command after the archive.')
     elif message['state'] == 'pending':
         missing = f"The archive request {message['id']} was not delivered to the close operator"
     else:
@@ -2946,12 +3057,30 @@ async def auto_delivery_loop(state, interval=DISPATCH_CHECK_INTERVAL):
             await auto_delivery(state, message)
 
 
-async def auto_delivery(state, message):
+async def close_turn_loop(state, interval=CLOSE_TURN_INTERVAL):
+    from delivery import push_codex
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            # Reads the native store only when a request waits and nothing is ahead of it.
+            message = state.next_close_handoff()
+            if message is None:
+                continue
+            if 'held' in message:
+                await state.action_async({'op': 'close-hold', 'id': message['held'], 'reason': message['reason']})
+                continue
+            await auto_delivery(state, message, push=lambda path, m, auto_instance: push_codex(
+                path, m, close_dispatch=True, guarded_close=True))
+        except (ValueError, OSError):
+            print(json.dumps({'event': 'close_turn_failed'}), file=sys.stderr, flush=True)
+
+
+async def auto_delivery(state, message, push=None):
     # Use the same delivery entry point as the CLI, with the broker instance and
     # eligibility checked atomically at claim. Do not hold the checkpoint lock over I/O.
     from delivery import push_if_peer
     worker = asyncio.create_task(asyncio.to_thread(
-        push_if_peer, state.socket_path, message, auto_instance=state.instance))
+        push or push_if_peer, state.socket_path, message, auto_instance=state.instance))
     try:
         await asyncio.shield(worker)
     except asyncio.CancelledError:
@@ -2992,6 +3121,7 @@ async def serve(path, max_messages=2048, state_dir=None, usage_interval=usage.DE
     retention_task = None
     dispatch_task = None
     auto_delivery_task = None
+    close_turn_task = None
     stopping = asyncio.Event()
     handlers = set()
     writers = set()
@@ -3010,6 +3140,7 @@ async def serve(path, max_messages=2048, state_dir=None, usage_interval=usage.DE
             retention_task = asyncio.create_task(retention_loop(state))
         dispatch_task = asyncio.create_task(dispatch_loop(state))
         auto_delivery_task = asyncio.create_task(auto_delivery_loop(state))
+        close_turn_task = asyncio.create_task(close_turn_loop(state))
         if codex_failure_interval:
             failure_observer = asyncio.create_task(
                 codex_failures.observe_codex_failures(state, codex_failure_interval, retry_policy))
@@ -3082,7 +3213,7 @@ async def serve(path, max_messages=2048, state_dir=None, usage_interval=usage.DE
         # handlers and abort transports first, including stalled readers/writers,
         # then drain any admitted operation before releasing either store lock.
         active = list(handlers) + [task for task in (failure_observer, agy_failure_observer, retention_task,
-                                                   dispatch_task, auto_delivery_task)
+                                                   dispatch_task, auto_delivery_task, close_turn_task)
                                    if task is not None]
         for writer in list(writers):
             writer.transport.abort()

@@ -193,7 +193,7 @@ With `prefer_native_for_direct` enabled, a terminal descendant whose exact Deskt
 
 After the operator removes the route, `close --finish` with the original close ID and session returns exit 0 and `already_finished: true` when the matching receipt is still `done` and the native archive is verified.
 
-If a close reports `operator_delivery: pending`, its archive request was not sent. Run the same `close` command again; `--finish` only verifies the archive (#401).
+If a direct close reports `operator_delivery: waiting`, another request is ahead of it in the operator chat. Agent Bridge sends it when its turn comes; do not run the close again (#424). If it reports `pending` with an `operator_error`, its archive request was not sent: run the same `close` command again. `--finish` only verifies the archive (#401).
 
 Use `archive-sweep --cwd-prefix /absolute/workspace` to preview Codex archive candidates and refusals. Apply only with `archive-sweep --apply --manifest FILE` after reviewing the private JSON. Codex close verifies the native archive (archive bit and rollout under `archived_sessions`) and never writes Codex state; the sweep verifies archive bits. Undo can also affect descendants. [Codex archive sweep](skill/agent-bridge/references/usage.md#codex-archive-sweep).
 

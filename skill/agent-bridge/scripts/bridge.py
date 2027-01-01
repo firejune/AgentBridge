@@ -1109,6 +1109,11 @@ def prepare_archive_handoff(args, address, route, *, expected_operator=None, nat
             result['operator_error'] = f'Codex close handoff delivery could not be confirmed. {error}'
         except (ValueError, OSError, KeyError, TypeError) as error:
             detail = str(error) if isinstance(error, (ValueError, OSError)) else type(error).__name__
+            if detail.startswith(broker.CLOSE_TURN_WAIT) and message is not None:
+                # Not an error: the broker sends it when its turn comes (#424).
+                result.update(operator_message_id=message['id'], operator_delivery='waiting',
+                              note=f'{detail}. Agent Bridge sends it by itself; do not run this close again.')
+                return result
             result['operator_error'] = f'Codex close handoff could not be dispatched. {detail}'
             if message is not None:
                 try:
@@ -1672,6 +1677,9 @@ def close_operator_command(args):
                               'operator_session':str(uuid.UUID(caller)),
                               'native_guard_version':broker.CLOSE_OPERATOR_GUARD_VERSION,
                               'cascade_guard_version':broker.CLOSE_OPERATOR_CASCADE_GUARD_VERSION})
+    if request.get('released'):
+        raise ValueError(f"{request['reason']} The claim was released and nothing was archived. Agent Bridge "
+                         'tries the request again later; do not archive this thread from here.')
     target = request['target']
     cascade = request.get('cascade')
     try:
