@@ -248,6 +248,51 @@ class CodexArchiveTests(unittest.TestCase):
         self.assertEqual(self.calls, [('thread/archive', root)])
         self.assertEqual((result['closed'], result['count']), (True, 1))
 
+    def test_close_ignores_processes_codex_did_not_start_in_a_shared_checkout(self):
+        # A thread opened in a shared main checkout shares its folder with other sessions (#422).
+        self.cwd.mkdir(parents=True)
+        root = self.add(1)
+        route = self.route(root)
+        cli, me = str(archive.codex_queue.CLI), archive.os.getpid()
+        tree = (f'{me} 1 /usr/bin/python3\n50 1 /Applications/Other App.app/Contents/MacOS/Other App\n'
+                f'51 50 /bin/zsh\n52 51 sleep\n60 1 /x/Desktop\n61 60 {cli}\n62 61 /bin/zsh\n63 62 bun\n'
+                f'70 51 {cli}\n71 51 codex\n80 999 /bin/zsh\n90 91 a\n91 90 b\n')
+        commands = {'70': f'70 {cli} app-server --stdio\n', '71': '71 codex resume\n'}
+
+        def ps(tree=tree):
+            def read(args, **kwargs):
+                if '-axww' in args:
+                    return tree
+                return ''.join(commands.get(pid, '') for pid in args[args.index('-p') + 1].split(','))
+            return patch.object(archive.codex_queue, 'checked_output', side_effect=read)
+
+        def at(*pids):
+            return [(pid, 'any', str(self.cwd / 'nested')) for pid in pids]
+
+        unrelated = at(51, 52, 70, 404)
+        self.holders.return_value = unrelated
+        with ps():  # The sweep still counts every process.
+            self.assertEqual({row['reason'] for row in self.plan()['refusals']}, {'running_process_cwd'})
+        self.register(route)
+        cases = (('a command below a Codex app-server', at(51, 63), tree),
+                 ('a Codex terminal session in the folder', at(71), tree),
+                 ('a parent missing from the listing', at(80), tree),
+                 ('a parent cycle', at(90), tree),
+                 ('a listing without the asking process', unrelated, tree.replace(f'{me} 1', '2 1', 1)),
+                 ('an empty listing', unrelated, ''))
+        for label, rows, listing in cases:
+            self.holders.return_value = rows
+            with self.subTest(label), ps(listing):
+                result = archive.close(route, self.routes, 1)
+                self.assertEqual(result['results'][0]['refusals'][0]['reason'], 'running_process_cwd')
+                self.assertEqual(self.calls, [])
+        # A process that starts between the first check and the recheck is judged by itself.
+        for late, calls in ((at(63), []), (at(52), [('thread/archive', root)])):
+            self.holders.side_effect = [unrelated, unrelated + late, unrelated + late]
+            with self.subTest(late=late), ps():
+                archive.close(route, self.routes, 1)
+                self.assertEqual(self.calls, calls)
+
     def test_close_finds_the_desktop_helpers_by_the_thread_lock_while_dot_holds_the_queue(self):
         # With ChatGPT Dot on the queue, only a thread-scoped owner check names the Desktop (#369).
         self.cwd.mkdir(parents=True)

@@ -182,12 +182,59 @@ def desktop_helpers(rows, thread=None):
     return helpers | workers
 
 
-def process_cwds(own=None, *, exempt_desktop=False, thread=None):
+def outside_codex(pids):
+    """PIDs that no Codex process started, or that have exited since lsof named them.
+
+    A thread opened in a shared checkout always shares its folder with other sessions, servers
+    and shells, and archiving touches neither the folder nor those processes (#422).
+    Counted as Codex: any `codex` process and everything below one. An app-server with no Codex
+    process above it is only a server someone started in that folder, so it does not count by itself.
+    Anything unverified stays out of the result: an unreadable listing or a broken parent chain.
+    """
+    read = codex_queue.probe_output
+    try:
+        listing = read(['/bin/ps', '-axww', '-o', 'pid=,ppid=,comm='])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return set()
+    table = {}
+    for fields in (line.split(None, 2) for line in listing.splitlines()):
+        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+            table[int(fields[0])] = (int(fields[1]), Path(fields[2].strip()).name)
+    # A complete listing names the process that asked for it.
+    if os.getpid() not in table:
+        return set()
+
+    def codex_above(pid):
+        seen = {pid}
+        while (pid := table[pid][0]) > 1:
+            if pid in seen or pid not in table:
+                return None
+            if table[pid][1] == 'codex':
+                return True
+            seen.add(pid)
+        return False
+
+    clear = {pid for pid in pids if pid not in table or codex_above(pid) is False}
+    named = sorted(pid for pid in clear if pid in table and table[pid][1] == 'codex')
+    if named:
+        servers = set()
+        for line in codex_queue.process_rows(read, list(map(str, named)), 'pid=,command='):
+            fields = line.split(None, 1)
+            if len(fields) == 2 and codex_queue.app_server_args(fields[1]) is not None:
+                servers.add(fields[0])
+        clear -= {pid for pid in named if str(pid) not in servers}
+    return clear
+
+
+def process_cwds(own=None, *, explicit_close=False, thread=None):
     rows = wt.open_files(skip=(os.getpid(),), cwd_only=True)
     if own is None:
-        own = desktop_helpers(rows, thread) if exempt_desktop else set()
+        own = desktop_helpers(rows, thread) if explicit_close else set()
     own = frozenset(own)
-    return own, {absolute_path(cwd) for pid, _, cwd in rows if pid not in own}
+    rows = [row for row in rows if row[0] not in own]
+    # Read on every check: in a shared folder, unrelated processes come and go between checks.
+    clear = outside_codex({pid for pid, _, _ in rows}) if explicit_close and rows else set()
+    return own, {absolute_path(cwd) for pid, _, cwd in rows if pid not in clear}
 
 
 def snapshot_routes(directory, *, require_store=False):
@@ -213,11 +260,11 @@ class Protections:
         for route in endpoints + [channel['route'] for channel in channels if channel['active']]:
             if route['transport'] == 'codex' and route != close_route:
                 self.protected.add(route['session'])
-        # An explicit close names the thread, so the helpers Desktop itself runs in that
-        # thread's folder do not make it "in use" (issue #175). The sweep exempts nothing.
-        # They are identified once, before the archive client starts: that client opens the
+        # An explicit close names the thread, so neither the helpers Desktop itself runs in that
+        # thread's folder (#175) nor processes Codex did not start (#422) make it "in use".
+        # The sweep exempts nothing. The helpers are identified once, before the archive client starts: that client opens the
         # queue store too, and Desktop is then no longer its only owner. Later checks reuse the set.
-        self.own, self.holders = process_cwds(own, exempt_desktop=close_route is not None,
+        self.own, self.holders = process_cwds(own, explicit_close=close_route is not None,
                                               thread=close_route['session'] if close_route else None)
         self.cutoff = None if close_route is not None else time.time() - MIN_AGE
         self.prefix = prefix
@@ -531,7 +578,7 @@ def native_handoff_scope(route):
 def check_native_operator_processes(route, expected_scope, *, cascade=None):
     """Recheck process CWDs in the claiming CLI, outside the broker's serialized mutations."""
     try:
-        _, holders = process_cwds(exempt_desktop=True, thread=route['session'])
+        _, holders = process_cwds(explicit_close=True, thread=route['session'])
     except NATIVE_ERRORS:
         raise ValueError('Codex native close could not verify process working directories. Closing route kept.') from None
     try:
@@ -544,7 +591,7 @@ def check_native_operator_processes(route, expected_scope, *, cascade=None):
                 route, cascade['reviewed'], cascade['deferred'], expected_scope)
         workspaces = {absolute_path(snapshot.rows[sid]['cwd']) for sid in descendants | {route['session']}}
         if any(holder.is_relative_to(cwd) for holder in holders for cwd in workspaces):
-            raise ValueError('A running process uses the Codex native close workspace')
+            raise ValueError('A running Codex process uses the Codex native close workspace')
     except ValueError as error:
         raise ValueError(f'{error}. Closing route kept.') from None
     except OSError:
@@ -791,7 +838,7 @@ def close(route, directory, timeout, *, prefer_native=None):
         else:
             note = 'Codex archive not verified: the archived rollout could not be proven. Closing route kept.'
     elif any(refusal.get('reason') == 'running_process_cwd' for refusal in final.get('refusals', ())):
-        note = 'A running process uses this Codex thread’s folder, so it was not archived. Closing route kept.'
+        note = 'A running Codex process uses this Codex thread’s folder, so it was not archived. Closing route kept.'
     elif final.get('reason') == 'desktop_holds_thread':
         note = 'Codex Desktop holds this thread; it was not archived and the route is kept.'
     elif final.get('status') == 'descendant_not_archived' and any(
