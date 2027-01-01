@@ -110,10 +110,18 @@ def model_catalog(client, remaining=None):
         seen.add(cursor)
 
 
-def require_model(client, model, remaining=None, missing=None):
-    if any(row.get('model') == model for row in model_catalog(client, remaining)):
+def require_model(client, model, remaining=None, missing=None, effort=None):
+    row = next((row for row in model_catalog(client, remaining) if row.get('model') == model), None)
+    if row is None:
+        raise CreationError(missing or 'Requested --model is not advertised by the installed Codex provider')
+    if effort is None:
         return
-    raise CreationError(missing or 'Requested --model is not advertised by the installed Codex provider')
+    levels = row.get('supportedReasoningEfforts')
+    levels = [item['reasoningEffort'] for item in (levels if isinstance(levels, list) else ())
+              if isinstance(item, dict) and isinstance(item.get('reasoningEffort'), str)]
+    if effort not in levels:
+        raise CreationError(f'Requested --effort is not advertised for {model}; '
+                            f'choose one of: {", ".join(levels) or "none advertised"}')
 
 
 def require_full_access_profile(client, cwd, remaining):
@@ -176,7 +184,7 @@ def open_result():
             'session': {'provider': 'codex', 'id': None, 'name': None, 'cwd': None,
                         'status': 'unknown', 'reported_status': 'unknown', 'runtime_observed': False,
                         'source': None, 'updated_at': None, 'observed_at': None, 'scope': 'saved-metadata'},
-            'owner': None, 'url': None, 'model': None, 'model_source': None,
+            'owner': None, 'url': None, 'model': None, 'model_source': None, 'effort': None,
             'adoption_mode': None, 'wake_turn_id': None,
             'desktop_app_version': None, 'desktop_app_build': None,
             'creator_settings': None, 'permission_settings': None, 'permission_settings_source': None,
@@ -277,7 +285,7 @@ class _Attempt:
 
 
 def create_thread(attempt, result, creator, folder, title, model, queue_wake, remaining,
-                  *, queue_wake_workspace_write=False):
+                  *, queue_wake_workspace_write=False, effort=None):
     """Start one persistent thread and require what the creator itself reports; returns its UUID."""
     import sessions
     params = {'cwd': str(folder), 'ephemeral': False, 'allowProviderModelFallback': False,
@@ -321,17 +329,22 @@ def create_thread(attempt, result, creator, folder, title, model, queue_wake, re
         attempt.stage = 'settings'
         creator.timeout = remaining()
         creator.call('thread/settings/update', {
-            'threadId': sid, 'permissions': profile, 'approvalPolicy': approval})
+            'threadId': sid, 'permissions': profile, 'approvalPolicy': approval,
+            **({} if effort is None else {'effort': effort})})
     return sid
 
 
-def adopt_by_wake(attempt, result, wake, sid, folder, model, timeout, *, queue_wake_workspace_write=False):
+def adopt_by_wake(attempt, result, wake, sid, folder, model, timeout, *, queue_wake_workspace_write=False, effort=None):
     """Wake the exact thread through the Desktop queue and record what that one turn showed."""
     route = {'session': sid, 'cwd': str(folder), 'transport': 'codex'}
     confirmed = codex_wake_open.adopt(wake, route, model, timeout)
     attempt.stage = 'model'
     if confirmed.get('model') != model:
         raise CreationError('Codex Desktop wake did not confirm the requested model')
+    attempt.stage = 'effort'
+    result['effort'] = confirmed.get('effort')
+    if effort is not None and result['effort'] != effort:
+        raise CreationError('Codex Desktop wake did not run with the requested --effort')
     attempt.stage = 'permissions'
     raw_permissions = confirmed.get('permission_settings')
     if not isinstance(raw_permissions, dict) or ('activePermissionProfile' not in raw_permissions
@@ -435,7 +448,8 @@ def adopt_by_owner(attempt, result, client, sid, model, deadline, poll):
 
 def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_factory=None,
                owner_factory=None, poll=0.5, policy=None, force_new=False, *,
-               allow_queue_wake=False, queue_wake_workspace_write=False, foreground=False):
+               allow_queue_wake=False, queue_wake_workspace_write=False, foreground=False,
+               effort=None):
     import sessions
     result = open_result()
     attempt = _Attempt()
@@ -447,7 +461,7 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
         folder = Path(cwd).expanduser().resolve()
         if not folder.is_dir():
             raise CreationError('Workspace directory does not exist')
-        for label, value in (('--title', title), ('--model', model)):
+        for label, value in (('--title', title), ('--model', model), ('--effort', effort)):
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise CreationError(f'{label} must be a nonempty string')
         model, source = resolve_model(model, policy=policy)
@@ -484,7 +498,7 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
                                         'inspect their exact IDs or pass --new intentionally')
             attempt.stage = 'preflight'
             require_full_access_profile(creator, folder, remaining)
-            require_model(creator, model, remaining, missing)
+            require_model(creator, model, remaining, missing, effort)
 
         with ExitStack() as scope:
             creator = scope.enter_context(factory(mode='saved', timeout=remaining(), experimental=True))
@@ -492,7 +506,9 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
             try:
                 # Probe before thread/start, which may persist a thread.
                 with owners(timeout=min(remaining(), 2)):
-                    pass
+                    if effort is not None:
+                        raise CreationError('--effort needs the Codex Desktop queue path, which this Desktop '
+                                            'does not use; no thread was created')
             except codex_live.EndpointUnavailable as error:
                 if not allow_queue_wake or not error.default_absent:
                     raise
@@ -509,7 +525,7 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
                 creator = scope.enter_context(factory(mode='saved', timeout=remaining(), experimental=True))
                 validate_creator(creator)
             sid = create_thread(attempt, result, creator, folder, title, model, wake is not None, remaining,
-                                queue_wake_workspace_write=queue_wake_workspace_write)
+                                queue_wake_workspace_write=queue_wake_workspace_write, effort=effort)
         # Close the creator before proving persistence and exact Desktop adoption.
         attempt.stage = 'persistence'
         with factory(mode='saved', timeout=remaining()) as reader:
@@ -519,7 +535,7 @@ def open_codex(cwd, title=None, model=None, timeout=180, opener=None, client_fac
         attempt.stage = 'adoption'
         if wake is not None:
             adopt_by_wake(attempt, result, wake, sid, folder, model, remaining(),
-                          queue_wake_workspace_write=queue_wake_workspace_write)
+                          queue_wake_workspace_write=queue_wake_workspace_write, effort=effort)
         elif opener is None:
             open_link(result['url'], remaining(), foreground=foreground)
         else:

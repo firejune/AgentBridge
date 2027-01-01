@@ -937,6 +937,76 @@ class NewCodexTests(unittest.TestCase):
                              [{'threadId': self.sid, 'permissions': ':workspace' if configured else ':danger-full-access',
                                'approvalPolicy': 'on-request' if configured else 'never'}])
 
+    def open_with_effort(self, effort, ran_with, levels=('medium', 'high')):
+        endpoint = codex_live.EndpointUnavailable
+        self.calls.clear()
+        self.catalog = [{'model': 'requested-model',
+                         'supportedReasoningEfforts': [{'reasoningEffort': level} for level in levels]}]
+        confirmed = {'model': 'requested-model', 'turn_id': str(uuid.uuid4()), 'effort': ran_with,
+                     'permission_settings': full_permissions()}
+        prepared = SimpleNamespace(app_version='1', app_build='2')
+        with patch.object(codex_live, 'Client', side_effect=endpoint(endpoint.DEFAULT, endpoint.MISSING)), \
+                patch.object(codex_wake_open, 'prepare', return_value=prepared), \
+                patch.object(codex_wake_open, 'adopt', return_value=confirmed):
+            return codex_new.open_codex(self.root, model='requested-model', client_factory=self.factory,
+                                        opener=self.urls.append, allow_queue_wake=True, effort=effort)
+
+    def saved_settings(self):
+        return [params for method, params, _ in self.calls if method == 'thread/settings/update']
+
+    def test_effort_is_saved_with_the_settings_and_confirmed_by_the_wake_turn(self):
+        self.assertEqual(self.open_with_effort('high', 'high')['effort'], 'high')
+        self.assertEqual([params['effort'] for params in self.saved_settings()], ['high'])
+        # Without the flag nothing is sent, and the result still reports what ran.
+        self.assertEqual(self.open_with_effort(None, 'medium')['effort'], 'medium')
+        self.assertNotIn('effort', self.saved_settings()[0])
+
+    def test_effort_the_wake_turn_did_not_use_fails_after_creation(self):
+        with self.assertRaisesRegex(codex_new.CreationError, 'did not run with the requested --effort') as failed:
+            self.open_with_effort('high', 'medium')
+        self.assertEqual(failed.exception.stage, 'effort')
+        self.assertTrue(failed.exception.created)
+        self.assertEqual(failed.exception.result['effort'], 'medium')
+
+    def test_unusable_effort_is_refused_before_creation(self):
+        for effort, levels, message in (('huge', ('medium', 'high'), 'choose one of: medium, high'),
+                                        ('high', (), 'none advertised'), (' ', ('high',), 'nonempty string')):
+            with self.subTest(effort=effort), self.assertRaisesRegex(codex_new.CreationError, message) as refused:
+                self.open_with_effort(effort, effort, levels)
+            self.assertFalse(refused.exception.created)
+            self.assertNotIn('thread/start', [method for method, _, _ in self.calls])
+
+    def test_effort_is_refused_when_the_desktop_uses_ipc(self):
+        self.catalog = [{'model': 'requested-model', 'supportedReasoningEfforts': [{'reasoningEffort': 'high'}]}]
+        with ModelDesktop(model='requested-model') as desktop, \
+                self.assertRaisesRegex(codex_new.CreationError, 'no thread was created') as refused:
+            self.open(desktop, model='requested-model', effort='high')
+        self.assertFalse(refused.exception.created)
+        self.assertNotIn('thread/start', [method for method, _, _ in self.calls])
+
+    def test_cli_passes_effort_only_to_a_new_codex_session(self):
+        created = codex_new.open_result()
+        created.update(created=True, adopted=True, stage='complete', effort='high')
+        created['session'].update(id=self.sid, cwd=self.root)
+        with patch.object(sessions, 'open_session', return_value=created) as opening, \
+                patch.object(broker, 'request', side_effect=empty_registration_rpc), \
+                patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(bridge.main(['open', '--provider', 'codex', '--cwd', self.root, '--state-dir', self.root,
+                                          '--effort', 'high']), 0)
+        self.assertEqual(opening.call_args.kwargs['effort'], 'high')
+        self.assertEqual(json.loads(out.getvalue())['effort'], 'high')
+        for command in (['open', '--provider', 'agy', '--cwd', self.root],
+                        ['register', 'w', '--project', 'p', '--transport', 'claude-peer', '--new', '--cwd', self.root],
+                        ['register', 'w', '--project', 'p', '--transport', 'codex', '--session', self.sid,
+                         '--cwd', self.root]):
+            with self.subTest(command=command[:4]), patch.object(sessions, 'open_session') as opening, \
+                    patch.object(broker, 'request') as rpc, \
+                    patch('sys.stdout', new_callable=io.StringIO) as out:
+                self.assertEqual(bridge.main([*command, '--state-dir', self.root, '--effort', 'high']), 1)
+                self.assertIn('--effort applies only to a new Codex session', json.loads(out.getvalue())['error'])
+            opening.assert_not_called()
+            rpc.assert_not_called()
+
     def test_queue_wake_policy_does_not_change_desktop_ipc(self):
         Path(self.root, 'policy.json').write_text(json.dumps({
             CODEX_DESKTOP_WAKE_PERMISSIONS: 'workspace-write'}))

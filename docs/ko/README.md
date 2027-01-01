@@ -140,7 +140,7 @@ Python CLI의 `sessions`는 기본적으로 세션별 모델 조회를 건너뛴
 # 단독 생성 또는 생성과 동시에 브로커 등록:
 python3 "$bridge_cli" open --provider agy --host ide --cwd /path/to/workspace --title "Worker"
 python3 "$bridge_cli" register codex-worker --project my-app --transport codex \
-  --new --cwd /path/to/workspace --title "Worker" --model gpt-6.3-astra
+  --new --cwd /path/to/workspace --title "Worker" --model gpt-6.3-astra --effort high
 
 # 작업이 끝난 워커 세션 닫기 및 라우트 해제 (보관하려면 --archive 추가):
 python3 "$bridge_cli" close agy-worker --project my-app --retro-file /absolute/retro.txt [--archive]

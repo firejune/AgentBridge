@@ -250,6 +250,7 @@ python3 "$bridge_cli" register codex-worker --project PROJECT --transport codex 
   키를 생략하면 새 큐 깨우기 스레드에 Full Access와 `never`를 저장한다. 이 기본 경로에서 확인된 깨우기 권한이 `readOnly` 또는 `workspaceWrite`와 `on-request`이면 `CODEX_DESKTOP_WAKE_RESTRICTED` 경고가 표시된다. IPC 인계에는 계속 Full Access와 `never`가 필요하다. 기존 스레드로 큐 알림을 보낼 때는 그 스레드의 설정을 그대로 사용한다.
 
 - **모델 선택**. 우선순위는 `--model` → `AGENT_BRIDGE_CODEX_MODEL` → `policy.json`의 `defaults.codex` → `gpt-6.3-astra`이다.
+- **추론 강도**. `--effort LEVEL`은 새 Codex 세션의 추론 강도를 정한다(예: `high`). 고른 모델이 지원하는 값이 아니면 아무것도 만들지 않는다. 결과의 `effort`는 깨우기 턴이 실제로 쓴 강도이고, 요청과 다르면 열기가 실패한다. 지정하지 않으면 Codex 설정을 따른다.
 - **중복 생성 방지**: `--title`이 있는 일반 `open --provider codex`는 보관되지 않은 저장 세션에서 동일한 제목과 정규화한 `cwd`를 검사해 일치 항목이 있으면 종료 코드 1·`stage: "duplicate"`(`existing_sessions`)로 거부한다. `open --new` 또는 `register --new`는 중복 검사를 건너뛴다.
 - **출력 JSON 필드**: `created`, `adopted`, `registered`, `uncertain`, `adoption_mode`, `wake_turn_id`, `stage`, `error`, `registration_error`, `warning`, `session`, `owner`, `url`, `model`, `model_source`, `creator_settings`, `permission_settings`, `permission_settings_source`, `settings_update`, `existing_sessions`를 고정 키로 반환한다. 실패하거나 `uncertain`인 생성을 자동 재시도하지 않는다. 대화는 만들어졌는데 그것을 가리키는 경로가 없으면 결과의 `recovery`가 정확한 대화와 그것을 묶는 명령 하나(`register NAME --project P --transport codex --session UUID --discover`)를 알려 준다. 요청한 이름이 이미 쓰이고 있으면 `route_conflict`가 그 경로의 transport·세션·작업 폴더를 알려 주고 아무것도 만들지 않는다. 브로커에 연결할 수 없으면 대화를 만들기 전에 그 사실을 알린다.
 
