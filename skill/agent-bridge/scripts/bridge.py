@@ -416,6 +416,9 @@ def new_session_policy(args, provider):
     return models.new_session_policy(args, provider, broker_state_dir(args))
 
 
+EFFORT_SCOPE = '--effort applies only to a new Codex session: open --provider codex, or register --new --transport codex'
+
+
 def open_codex_result(args):
     """Keep Codex creation, refusal and route recovery in one result envelope."""
     result = codex_new.open_result()
@@ -448,7 +451,7 @@ def open_codex_result(args):
         result = sessions.open_session('codex', cwd=args.cwd, title=title, model=args.model,
             timeout=timeout, host=args.host, ide=args.ide, force_new=args.new, allow_queue_wake=True,
             queue_wake_workspace_write=getattr(args, 'queue_wake_workspace_write', False),
-            codex_foreground=args.cmd == 'open')
+            codex_foreground=args.cmd == 'open', effort=args.effort)
     except RegistrationConflict as error:
         result.update(error=str(error), route_conflict=error.route)
     except broker.BrokerConnectError:
@@ -1236,6 +1239,7 @@ def add_session_commands(sub):
     p.add_argument('--new',action='store_true',help='Open a new Antigravity, Claude Code, or Codex session and register it')
     p.add_argument('--title')
     p.add_argument('--model', help=f'New-session model (Codex: flag > AGENT_BRIDGE_CODEX_MODEL > policy defaults.codex > {codex_new.DEFAULT_MODEL})')
+    p.add_argument('--effort', metavar='LEVEL', help='Codex: reasoning effort for the new session, one the chosen model advertises (default: Codex config)')
     p.add_argument('--timeout',type=float,help='Seconds to wait for desktop session creation (Codex: 300, others: 180)')
     p.add_argument('--host',choices=['desktop','ide'],default='desktop',help='Host for --new (claude-peer, agy): desktop app or IDE. Claude desktop needs Enter; Claude IDE, agy desktop and agy IDE do not')
     p.add_argument('--ide',choices=sorted(sessions.CLAUDE_IDES),help=f'IDE for --host ide (default {sessions.DEFAULT_IDE})')
@@ -1246,6 +1250,7 @@ def add_session_commands(sub):
     p.add_argument('--cwd',required=True)
     p.add_argument('--title')
     p.add_argument('--model', help=f'New-session model (Codex: flag > AGENT_BRIDGE_CODEX_MODEL > policy defaults.codex > {codex_new.DEFAULT_MODEL})')
+    p.add_argument('--effort', metavar='LEVEL', help='Codex: reasoning effort for the new session, one the chosen model advertises (default: Codex config)')
     p.add_argument('--timeout',type=float,help='Seconds to wait for desktop session creation (Codex: 300, others: 180)')
     p.add_argument('--host',choices=['desktop','ide'],default='desktop',help='Host (claude, agy): desktop app or IDE. Claude desktop needs Enter; Claude IDE, agy desktop and agy IDE do not')
     p.add_argument('--ide',choices=sorted(sessions.CLAUDE_IDES),help=f'IDE for --host ide (default {sessions.DEFAULT_IDE})')
@@ -1608,6 +1613,8 @@ def open_command(args):
         return open_codex_result(args)
     if args.register or args.project or args.new:
         raise ValueError('--register, --project and --new on open apply only to --provider codex')
+    if args.effort is not None:
+        raise ValueError(EFFORT_SCOPE)
     new_session_policy(args, args.provider)
     timeout = 180 if args.timeout is None else args.timeout
     result = sessions.open_session(args.provider,args.cwd,args.title,args.model,timeout,host=args.host,ide=args.ide)
@@ -1968,6 +1975,8 @@ def routes_command(args):
 def register_command(args):
     if args.transport == 'codex' and args.new:
         return open_codex_result(args)
+    if args.effort is not None:
+        raise ValueError(EFFORT_SCOPE)
     if args.new and args.transport in ('agy', 'claude-peer'):
         validate_new_registration(args)
         require_free_registration_name(args.socket, args.project, args.name)

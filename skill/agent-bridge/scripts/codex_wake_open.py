@@ -226,7 +226,7 @@ def _permissions(context, cwd):
 class _Attestation:
     def __init__(self, thread, cwd, model, proof):
         self.thread, self.cwd, self.model, self.proof = thread, cwd, model, proof
-        self.turn = self.permissions = None
+        self.turn = self.permissions = self.effort = None
         self.saw_input = self.saw_final = False
 
     def feed(self, record):
@@ -249,6 +249,7 @@ class _Attestation:
             if _turn_model(payload) != self.model:
                 raise WakeError('The Codex Desktop wake turn used a different model')
             self.permissions = _permissions(payload, self.cwd)
+            self.effort = _turn_text(payload, 'effort')
         elif event in ('model_reroute', 'error', 'turn_aborted'):
             raise WakeError(EVIDENCE_ERROR)
         elif event == 'item_completed':
@@ -272,7 +273,7 @@ class _Attestation:
             if (not self.saw_final or payload.get('turn_id') != self.turn
                     or payload.get('root_turn_id') != self.turn or payload.get('last_agent_message') != MARKER):
                 raise WakeError(EVIDENCE_ERROR)
-            return {'model': self.model, 'permission_settings': self.permissions, 'turn_id': self.turn}
+            return {'model': self.model, 'effort': self.effort, 'permission_settings': self.permissions, 'turn_id': self.turn}
         elif kind == 'response_item' and payload.get('type') not in (
                 'additional_tools', 'configuration_update', 'message', 'reasoning'):
             raise WakeError(EVIDENCE_ERROR)
@@ -290,9 +291,13 @@ def _identity(info):
     return info.st_dev, info.st_ino
 
 
+def _turn_text(context, key):
+    value = context.get(key)
+    return value if isinstance(value, str) and value.strip() and value.isprintable() else None
+
+
 def _turn_model(context):
-    model = context.get('model')
-    return model if isinstance(model, str) and model.strip() and model.isprintable() else None
+    return _turn_text(context, 'model')
 
 
 @contextmanager

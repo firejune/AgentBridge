@@ -146,7 +146,7 @@ The Python CLI lists sessions without per-session model reads by default. Add `s
 # Open without registering, or open + register in one command:
 python3 "$bridge_cli" open --provider agy --host ide --cwd /path/to/workspace --title "Worker"
 python3 "$bridge_cli" register codex-worker --project my-app --transport codex \
-  --new --cwd /path/to/workspace --title "Worker" --model gpt-6.3-astra
+  --new --cwd /path/to/workspace --title "Worker" --model gpt-6.3-astra --effort high
 
 # Close a finished worker session and remove its route (pass --archive to archive):
 python3 "$bridge_cli" close agy-worker --project my-app --retro-file /absolute/retro.txt [--archive]

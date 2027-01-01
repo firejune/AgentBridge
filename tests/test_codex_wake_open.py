@@ -94,7 +94,7 @@ class DesktopWakeAttestationTests(unittest.TestCase):
         startup[2]['payload'].update(workspace_permissions())
         result, = self.feed(startup)
         self.assertEqual(result, {
-            'turn_id': TURN, 'model': MODEL, 'permission_settings': {
+            'turn_id': TURN, 'model': MODEL, 'effort': None, 'permission_settings': {
                 'activePermissionProfile': {'id': ':workspace'},
                 'approvalPolicy': 'on-request',
                 'sandboxPolicy': {'type': 'workspaceWrite', 'networkAccess': False},
@@ -274,7 +274,7 @@ class DesktopWakeRolloutTests(unittest.TestCase):
         (thread, proof), = self.queued
         self.assertEqual(thread, THREAD)
         self.assertTrue(proof.startswith(codex_wake_open.PROMPT))
-        self.assertEqual(result, {'model': MODEL, 'turn_id': TURN, 'permission_settings': {
+        self.assertEqual(result, {'model': MODEL, 'effort': None, 'turn_id': TURN, 'permission_settings': {
             'activePermissionProfile': {'id': ':read-only'}, 'approvalPolicy': 'on-request',
             'sandboxPolicy': {'type': 'readOnly'}}})
         self.opener.assert_called_once()
@@ -283,6 +283,15 @@ class DesktopWakeRolloutTests(unittest.TestCase):
                           f'codex://threads/wake/{THREAD}'])
         # Before the turn the new thread may be unloaded; after it the Desktop must hold its lock (#371).
         self.assertEqual(self.owner_checks, [(THREAD, True), (THREAD, False)])
+
+    def test_the_effort_comes_from_the_wake_turn_context(self):
+        def turn(proof):
+            records = self.records(proof)
+            records[2]['payload']['effort'] = 'high'
+            self.append(records[1:])
+
+        self.desktop_turn = turn
+        self.assertEqual(codex_wake_open.adopt(self.desktop, self.route, MODEL, timeout=5)['effort'], 'high')
 
     def test_workspace_permissions_are_read_from_the_fresh_rollout(self):
         def workspace_turn(proof):
@@ -293,7 +302,7 @@ class DesktopWakeRolloutTests(unittest.TestCase):
 
         self.desktop_turn = workspace_turn
         result = codex_wake_open.adopt(self.desktop, self.route, MODEL, timeout=5)
-        self.assertEqual(result, {'model': MODEL, 'turn_id': TURN, 'permission_settings': {
+        self.assertEqual(result, {'model': MODEL, 'effort': None, 'turn_id': TURN, 'permission_settings': {
             'activePermissionProfile': {'id': ':workspace'}, 'approvalPolicy': 'on-request',
             'sandboxPolicy': {'type': 'workspaceWrite', 'networkAccess': False}}})
         self.assertEqual(len(self.queued), 1)
