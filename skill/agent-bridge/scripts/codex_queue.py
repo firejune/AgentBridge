@@ -179,10 +179,32 @@ def holder_command(executable, command):
 STDIO_ARGS = (['--listen', 'stdio://'], ['--listen=stdio://'])
 DOT_ROLE = 'ChatGPT Dot stdio app-server'
 CUA_ROLE = 'bundled node_repl browser/CUA stdio app-server'
+BRIDGE_ROLE = 'Agent Bridge stdio app-server'
+DESKTOP_ROLE = 'Desktop app-server'
+EXITED_ROLE = 'exited'
+# Entry points that start `codex app-server --stdio` for a short saved-state read (sessions.CodexClient).
+BRIDGE_SCRIPTS = {'bridge.py', 'mcp_server.py', 'wt.py', 'codex_stop_hook.py', 'deploy.py'}
+
+
+def bridge_command(command):
+    """Whether a process command line is Python running an Agent Bridge entry point."""
+    words = command.split()
+    if not words or not re.fullmatch(r'python[0-9.]*', os.path.basename(words[0]).lower()):
+        return False
+    for word in words[1:]:
+        if word in ('-c', '-m'):
+            return False
+        if not word.startswith('-'):
+            return os.path.basename(word) in BRIDGE_SCRIPTS
+    return False
 
 
 def holder_roles(pids, read):
-    """Return {pid: (role, parent, elapsed, command, executable)} for the given holder pids."""
+    """Return {pid: (role, parent, elapsed, command, executable)} for the given holder pids.
+
+    A pid missing from a process listing that names other holders has exited since lsof named it,
+    so it no longer holds the store (#420). An empty listing proves nothing.
+    """
     holders = {}
     for line in process_rows(read, pids, 'pid=,uid=,ppid=,etime=,command='):
         fields = line.split(None, 4)
@@ -195,6 +217,16 @@ def holder_roles(pids, read):
             fields = line.split(None, 2)
             if len(fields) == 3 and fields[0] in process_ids and fields[1] == str(os.getuid()):
                 executables[fields[0]] = fields[2]
+    # Only a plain `--stdio` server needs its parent's command line.
+    parents = sorted({row[1] for pid, row in holders.items() if row[0] == str(os.getuid())
+                      and executables.get(pid) == str(CLI) and app_server_args(row[3]) == ['--stdio']})
+    bridges = set()
+    if parents:
+        for line in process_rows(read, parents, 'pid=,uid=,command='):
+            fields = line.split(None, 2)
+            if (len(fields) == 3 and fields[0] in parents and fields[1] == str(os.getuid())
+                    and bridge_command(fields[2])):
+                bridges.add(fields[0])
     roles = {}
     for pid in pids:
         uid, parent, elapsed, command = holders.get(pid, ('', 'unknown', '', ''))
@@ -204,13 +236,18 @@ def holder_roles(pids, read):
             role = 'bundled app-server'
             if desktop_helper(executables.get(parent, '')) and not any(
                     arg == '--listen' or arg.startswith('--listen=') for arg in args):
-                role = 'Desktop app-server'
+                role = DESKTOP_ROLE
             elif executables.get(parent) == str(NODE_REPL) and args in STDIO_ARGS:
                 role = CUA_ROLE
             elif executables.get(parent) == str(SPOT) and args in STDIO_ARGS:
                 # Shares the Desktop's CODEX_HOME. It can share the queue store only with a
                 # thread whose writer lock the Desktop holds (#364, #366).
                 role = DOT_ROLE
+            elif args == ['--stdio'] and parent in bridges:
+                # Agent Bridge's own read of saved state; it exits within seconds (#420).
+                role = BRIDGE_ROLE
+        elif holders and pid not in holders or executables and uid == str(os.getuid()) and pid not in executables:
+            role = EXITED_ROLE
         roles[pid] = (role, parent, elapsed, command, executables.get(pid, ''))
     return roles
 
@@ -341,17 +378,18 @@ def thread_lock_refusal(queue, thread, owner_pid, read, *, unloaded_ok=False):
 def _shared_desktop_owner(pids, read):
     """The verified Desktop owner when every other holder is a known bundled stdio app-server.
 
-    Those are at most one ChatGPT Dot server and any number of browser/CUA servers a bundled
-    node_repl started. All run the Desktop's own CLI, so the writer-lock rule covers each (#366, #411).
+    Those are at most one ChatGPT Dot server, any number of browser/CUA servers a bundled node_repl
+    started, and any number Agent Bridge started to read saved state. All run the Desktop's own
+    CLI, so the writer-lock rule covers each (#366, #411, #420). Exited holders do not count.
     """
     if len(pids) < 2:
         return None, None
     roles = holder_roles(sorted(pids, key=int), read)
     found = [roles[pid][0] for pid in pids]
-    if (found.count('Desktop app-server') != 1 or found.count(DOT_ROLE) > 1
-            or not set(found) <= {'Desktop app-server', DOT_ROLE, CUA_ROLE}):
+    if (found.count(DESKTOP_ROLE) != 1 or found.count(DOT_ROLE) > 1
+            or not set(found) <= {DESKTOP_ROLE, DOT_ROLE, CUA_ROLE, BRIDGE_ROLE, EXITED_ROLE}):
         return None, roles
-    desktop, = (pid for pid in pids if roles[pid][0] == 'Desktop app-server')
+    desktop, = (pid for pid in pids if roles[pid][0] == DESKTOP_ROLE)
     return desktop_process_owner(desktop, read), roles
 
 
@@ -361,9 +399,9 @@ def desktop_queue_owner(queue, read=probe_output, *, explain=False, message_id='
 
     Multiple owners could load the same persistent UUID, so competing processes are refused
     instead of letting an enqueue choose the runtime. With `thread`, the exact ChatGPT Dot
-    server and bundled browser/CUA servers may also hold the store when the Desktop owner alone
-    holds that thread's writer lock in exclusive mode: Codex loads a thread only under that lock,
-    and only a loaded thread starts or claims its queued rows (#366, #411).
+    server, bundled browser/CUA servers and Agent Bridge's own short-lived servers may also hold
+    the store when the Desktop owner alone holds that thread's writer lock in exclusive mode: Codex loads a thread only under that lock,
+    and only a loaded thread starts or claims its queued rows (#366, #411, #420).
 
     With `unloaded_ok`, that set is also accepted while no process has loaded `thread`: its queued
     row waits until the wake link loads it in the Desktop (#413). It is accepted without `thread`
