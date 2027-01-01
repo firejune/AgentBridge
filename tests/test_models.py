@@ -38,11 +38,10 @@ class PolicyTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_seed_applies_only_without_a_file(self):
+    def test_nothing_is_denied_without_a_file(self):
         policy = models.load_policy(self.dir)
-        self.assertEqual((policy['exists'], policy['deny']), (False, {'codex': ['gpt-6-astra']}))
-        (self.dir / 'policy.json').write_text('{"deny": {}}')
-        self.assertEqual(models.load_policy(self.dir)['deny'], {})
+        self.assertEqual((policy['exists'], policy['deny']), (False, {}))
+        models.require_allowed(policy, 'codex', 'gpt-6.3-astra')
 
     def test_malformed_policy_is_an_error_not_an_empty_list(self):
         for text in ('{', '[]', '{"deny": {"codex": "gpt-6-astra"}}', '{"defaults": {"agy": ""}}',
@@ -52,10 +51,11 @@ class PolicyTest(unittest.TestCase):
                 models.load_policy(self.dir)
 
     def test_denylist_matches_any_name_ignoring_case(self):
+        (self.dir / 'policy.json').write_text('{"deny": {"codex": ["gpt-6-astra"]}}')
         policy = models.load_policy(self.dir)
         self.assertEqual(models.denied(policy, 'codex', 'x', 'GPT-6-Astra'), 'GPT-6-Astra')
         self.assertIsNone(models.denied(policy, 'agy', 'gpt-6-astra'))
-        with self.assertRaisesRegex(ValueError, 'denylist in the built-in seed'):
+        with self.assertRaisesRegex(ValueError, 'denylist in .*policy.json'):
             models.require_allowed(policy, 'codex', 'gpt-6-astra')
 
     def test_default_precedence(self):
@@ -111,6 +111,7 @@ class SessionModelCatalogTest(unittest.TestCase):
     def test_codex_public_list_is_bounded_and_explicit_uses_advertised_ids(self):
         rows = [{'model': f'model-{i}', 'displayName': 'x' * 257}
                 for i in range(models.SESSION_MODEL_LIMIT + 1)]
+        Path(self.state, 'policy.json').write_text('{"deny": {"codex": ["gpt-6-astra"]}}')
         rows += [{'model': 'gpt-6-astra'}, {'model': '/private/model'}]
         with patch.object(sessions, 'CodexClient') as factory:
             client = factory.return_value.__enter__.return_value
@@ -203,6 +204,7 @@ class NewSessionPolicyTest(unittest.TestCase):
         self.temp.cleanup()
 
     def test_codex_env_default_on_the_denylist_is_refused_before_creation(self):
+        Path(self.state, 'policy.json').write_text('{"deny": {"codex": ["gpt-6-astra"]}}')
         with patch.dict('os.environ', {'AGENT_BRIDGE_CODEX_MODEL': 'gpt-6-astra'}), \
                 patch.object(codex_new, 'open_codex') as opened:
             code, out = run(['open', '--provider', 'codex', '--cwd', self.state, '--state-dir', self.state])
@@ -211,6 +213,7 @@ class NewSessionPolicyTest(unittest.TestCase):
         opened.assert_not_called()
 
     def test_codex_new_model_on_the_denylist_is_refused_at_register(self):
+        Path(self.state, 'policy.json').write_text('{"deny": {"codex": ["gpt-6-astra"]}}')
         with patch.object(codex_new, 'open_codex') as opened:
             code, out = run(['register', 'w', '--project', 'p', '--transport', 'codex', '--new', '--cwd', self.state,
                              '--model', 'gpt-6-astra', '--state-dir', self.state])

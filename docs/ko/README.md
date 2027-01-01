@@ -140,7 +140,7 @@ Python CLI의 `sessions`는 기본적으로 세션별 모델 조회를 건너뛴
 # 단독 생성 또는 생성과 동시에 브로커 등록:
 python3 "$bridge_cli" open --provider agy --host ide --cwd /path/to/workspace --title "Worker"
 python3 "$bridge_cli" register codex-worker --project my-app --transport codex \
-  --new --cwd /path/to/workspace --title "Worker" --model gpt-6.2-sol
+  --new --cwd /path/to/workspace --title "Worker" --model gpt-6.3-astra
 
 # 작업이 끝난 워커 세션 닫기 및 라우트 해제 (보관하려면 --archive 추가):
 python3 "$bridge_cli" close agy-worker --project my-app --retro-file /absolute/retro.txt [--archive]
@@ -207,7 +207,7 @@ Antigravity (`agy`) 공급자 실패 관찰은 등록된 모든 `agy` 라우트�
 
 ### 2. 모델 조회·전환 및 정책 (`model`, `policy`)
 
-공급자 중립 인터페이스로 세션의 모델을 실시간 조회·전환하며, `<state-dir>/policy.json` 정책(기본 시드 거부 목록은 Codex의 `gpt-6-astra` 차단)을 강제한다.
+공급자 중립 인터페이스로 세션의 모델을 실시간 조회·전환하며, `<state-dir>/policy.json` 정책(소유자가 적기 전에는 거부하는 모델이 없음)을 강제한다.
 
 ```bash
 python3 "$bridge_cli" model NAME --project my-app              # 현재 모델 조회
