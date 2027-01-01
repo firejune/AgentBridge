@@ -992,7 +992,7 @@ class CloseCodexTests(unittest.TestCase):
         mid = receipt['operator_message_id']
         new_child = self.add_descendant()
         self.assertIn('unarchived descendant', self.operator(mid, self.operator_sid)[1]['error'])
-        # The refused request is sent again instead of staying `submitted` (#424).
+        # The same close sends a refused request again; it does not stay `submitted` (#424).
         self.assertEqual(self.server.call('show', id=mid)['state'], 'pending')
         self.remove_descendant(new_child)
         with mock.patch.object(codex_archive, 'executable', return_value=self.executable), \

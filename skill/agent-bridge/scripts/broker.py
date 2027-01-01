@@ -153,8 +153,8 @@ AUTO_DELIVERY_GRACE = 60
 # The broker keeps one close request at a time in the operator chat and sends the rest itself (#424).
 CLOSE_TURN_INTERVAL = 3
 CLOSE_TURN_STALL_SECONDS = 600  # without progress for this long, a request stops holding the line
-CLOSE_TURN_ATTEMPTS = 3
-CLOSE_TURN_RETRY_SECONDS = 120
+CLOSE_TURN_HOLDS = 3
+CLOSE_TURN_HOLD_SECONDS = 120
 CLOSE_TURN_WAIT = 'Close request waits its turn'
 CLOSE_RELEASE_NOTE = 'Close operator released the handoff without acting: '
 CLOSE_HELD_NOTE = 'Close request held before sending: '
@@ -168,16 +168,18 @@ def close_progress_at(message):
     return message['events'][-1]['at'] if message['events'] else message['created']
 
 
-def close_attempts(message):
-    """How often this close request was sent, or held before sending, since it was last asked for."""
-    count = 0
+def close_turn_history(message):
+    """Whether this close request was dispatched, and how often it was held, since it was last asked for."""
+    dispatched, holds = False, 0
     for event in message['events']:
         note = event.get('note') or ''
         if note == CLOSE_AGAIN_NOTE:
-            count = 0
-        elif event['state'] == 'dispatching' or note.startswith(CLOSE_HELD_NOTE):
-            count += 1
-    return count
+            dispatched, holds = False, 0
+        elif event['state'] == 'dispatching':
+            dispatched = True
+        elif note.startswith(CLOSE_HELD_NOTE):
+            holds += 1
+    return dispatched, holds
 
 
 def delivery_destination(route):
@@ -1712,8 +1714,11 @@ class State:
         return target is not None and 'closing_native_scope' in target
 
     def close_turn_eligible(self, message):
-        return (message['state'] == 'pending' and self.close_turn_managed(message)
-                and close_attempts(message) < CLOSE_TURN_ATTEMPTS)
+        """A dispatched request may have reached the operator, so only a new close command sends it again."""
+        if message['state'] != 'pending' or not self.close_turn_managed(message):
+            return False
+        dispatched, holds = close_turn_history(message)
+        return not dispatched and holds < CLOSE_TURN_HOLDS
 
     def next_close_handoff(self):
         """The next close request to send. One that cannot be sent now is noted and goes behind the others."""
@@ -1722,9 +1727,10 @@ class State:
         for message in self.messages.values():
             if not self.close_turn_eligible(message):
                 continue
-            attempts, age = close_attempts(message), seconds_since(close_progress_at(message), current)
-            if not attempts or age is None or age >= CLOSE_TURN_RETRY_SECONDS:
-                waiting.append((attempts, message['created'], message))
+            _, holds = close_turn_history(message)
+            age = seconds_since(close_progress_at(message), current)
+            if not holds or age is None or age >= CLOSE_TURN_HOLD_SECONDS:
+                waiting.append((holds, message['created'], message))
         if not waiting:
             return None
         message = min(waiting, key=lambda row: row[:2])[2]
@@ -2291,8 +2297,8 @@ class State:
         close_id = target['closing']
         previous = self.close_message(close_id)
         if previous is not None:
-            if previous['state'] == 'pending' and close_attempts(previous):
-                self.status(previous, 'pending', CLOSE_AGAIN_NOTE)  # A new request starts a new count.
+            if previous['state'] == 'pending' and any(close_turn_history(previous)):
+                self.status(previous, 'pending', CLOSE_AGAIN_NOTE)  # A person or tower asked for it again.
             return {'message': previous, 'created': False}
         operator = self.close_operator(prefer_native_for_direct='closing_native_scope' in target)
         if operator is None or operator != args['operator'] or same_codex_thread(target, operator['route']):
@@ -2339,7 +2345,7 @@ class State:
         except CloseScopeRefusal as error:
             if message['state'] != 'submitted':
                 raise
-            # Nothing was archived. A refusal left as `submitted` was never sent again (#424).
+            # Nothing was archived. Left as `submitted`, a repeated close would not send it (#424).
             message.pop('codex_queue_accepted', None)
             self.status(message, 'pending', CLOSE_RELEASE_NOTE + str(error)[:300])
             return {'released': True, 'id': message['id'], 'reason': str(error)}

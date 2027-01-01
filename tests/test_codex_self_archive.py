@@ -216,9 +216,9 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         await self.state.action_async({'op': 'close-hold', 'id': held['held'], 'reason': held['reason']})
         self.assertEqual(self.state.next_close_handoff()['id'], third['id'])
 
-        # Three attempts, two minutes apart, then it waits for a person to ask again.
+        # Never dispatched: held three times, two minutes apart, then it waits for a new close.
         for attempt in (2, 3):
-            self.assertEqual(broker.close_attempts(self.state.get(second['id'])), attempt - 1)
+            self.assertEqual(broker.close_turn_history(self.state.get(second['id'])), (False, attempt - 1))
             await self.state.action_async({'op': 'close-hold', 'id': second['id'], 'reason': 'x'})
         self.assertFalse(self.state.close_turn_eligible(self.state.get(second['id'])))
         self.assertIn('was not delivered', broker.unsent_handoff(self.state, self.state.endpoints['p', 'b']))
@@ -229,7 +229,7 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(again['created'])
         self.assertTrue(self.state.close_turn_eligible(self.state.get(second['id'])))
 
-    async def test_refused_operator_claim_returns_to_the_line(self):
+    async def test_refused_operator_claim_is_sent_again_only_when_asked(self):
         self.configure_operator_cascade()
         message, sid = await self.queue_operator_close('a')
         await self.claim_turn(message)
@@ -242,7 +242,15 @@ class QueuedSelfArchiveTests(unittest.IsolatedAsyncioTestCase):
         current = self.state.get(message['id'])
         self.assertEqual(current['state'], 'pending')
         self.assertTrue(current['note'].startswith(broker.CLOSE_RELEASE_NOTE))
-        self.assertIsNone(self.state.next_close_handoff())  # Not again at once.
+        # The notice was delivered once, so the broker never sends it again by itself.
+        late = broker.time.time() + 3600
+        with mock.patch.object(broker.time, 'time', return_value=late):
+            self.assertIsNone(self.state.next_close_handoff())
+        target = self.state.endpoints['p', 'a']
+        await self.state.action_async({
+            'op': 'close-dispatch', 'project': 'p', 'name': 'a', 'session': target['session'],
+            'close_id': target['closing'], 'operator': self.state.close_operator(prefer_native_for_direct=True)})
+        self.assertTrue(self.state.close_turn_eligible(self.state.get(message['id'])))
 
     async def test_close_turn_loop_sends_the_waiting_request(self):
         self.configure_operator_cascade()

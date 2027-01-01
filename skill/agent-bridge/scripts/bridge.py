@@ -1678,8 +1678,8 @@ def close_operator_command(args):
                               'native_guard_version':broker.CLOSE_OPERATOR_GUARD_VERSION,
                               'cascade_guard_version':broker.CLOSE_OPERATOR_CASCADE_GUARD_VERSION})
     if request.get('released'):
-        raise ValueError(f"{request['reason']} The claim was released and nothing was archived. Agent Bridge "
-                         'tries the request again later; do not archive this thread from here.')
+        raise ValueError(f"{request['reason']} The claim was released and nothing was archived. The next "
+                         'close --archive for this route sends the handoff again.')
     target = request['target']
     cascade = request.get('cascade')
     try:
