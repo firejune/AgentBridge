@@ -114,8 +114,8 @@ class Snapshot:
 
 
 def preview_snapshot(path, *, include_rollouts=False):
-    with codex_preview.private_store_copy(path) as copy:
-        return Snapshot(copy, include_rollouts=include_rollouts)
+    with codex_preview.readable_store(path) as readable:
+        return Snapshot(readable, include_rollouts=include_rollouts)
 
 
 DESKTOP_HELPER = codex_queue.APP / 'Contents/Resources/cua_node/bin/node_repl'
@@ -430,6 +430,10 @@ def self_archive_snapshot(route, reviewed, deferred, scope, *, allow_late_descen
     path = sweep_store()
     try:
         snapshot = preview_snapshot(path, include_rollouts=True)
+    except NATIVE_ERRORS as error:
+        detail = error if type(error) is ValueError else type(error).__name__
+        raise ValueError(f'Codex native close could not read the saved Codex state: {detail}') from None
+    try:
         root = route['session']
         descendants = snapshot.descendants(root)
         if (absolute_path(snapshot.rows[root]['cwd']) != absolute_path(route['cwd'])
@@ -503,8 +507,8 @@ def self_archive_readback(route):
 def check_descendant_queue(path, descendants):
     sid = descendants[0]
     try:
-        with codex_preview.private_store_copy(path) as copy:
-            with closing(sqlite3.connect(copy.as_uri() + '?mode=ro', uri=True,
+        with codex_preview.readable_store(path) as readable:
+            with closing(sqlite3.connect(readable.as_uri() + '?mode=ro', uri=True,
                                          timeout=codex_preview.LOCK_TIMEOUT)) as db:
                 db.execute('BEGIN')
                 for sid in descendants:

@@ -575,8 +575,8 @@ def check_route(route, *, message_id='MESSAGE_ID'):
 def check_saved_route(route, state):
     with queue_check('Codex Desktop queue could not verify the saved thread metadata.'):
         if route.get('closing_self_archive'):
-            with codex_preview.private_store_copy(state) as copy:
-                cwd, archived = codex_preview._saved_thread_row(route, path=copy)
+            with codex_preview.readable_store(state) as readable:
+                cwd, archived = codex_preview._saved_thread_row(route, path=readable)
         else:
             cwd, archived = codex_preview._saved_thread_row(route, path=state)
     with queue_check('Codex Desktop queue could not verify the saved and registered workspaces.'):

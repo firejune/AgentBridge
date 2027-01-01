@@ -177,7 +177,7 @@ Codex 종료는 스레드의 보관 비트와 `archived_sessions` 아래에 연�
 
 담당자가 라우트를 제거한 뒤 원래 종료 ID와 세션으로 `close --finish`를 실행하면, 일치하는 완료 기록이 `done`으로 남아 있고 네이티브 보관이 확인될 때 종료 코드 0과 `already_finished: true`를 반환한다.
 
-종료 결과가 `operator_delivery: pending`이면 보관 요청이 전달되지 않은 것이다. 같은 `close` 명령을 다시 실행한다. `--finish`는 보관 여부만 확인한다(#401).
+직접 종료 결과가 `operator_delivery: waiting`이면 담당자 채팅에 먼저 간 요청이 있다는 뜻이다. 차례가 되면 Agent Bridge가 보내므로 종료를 다시 실행하지 않는다(#424). `pending`과 `operator_error`가 나오면 보관 요청이 전달되지 않은 것이므로 같은 `close` 명령을 다시 실행한다. `--finish`는 보관 여부만 확인한다(#401).
 
 `archive-sweep --cwd-prefix /absolute/workspace`로 Codex 보관 후보와 거부 사유를 읽기 전용으로 확인한다. 비공개 JSON을 검토한 뒤 `archive-sweep --apply --manifest FILE`로 적용한다. Codex 종료는 네이티브 보관(보관 비트와 `archived_sessions`로 옮겨진 rollout)을 확인하며 Codex 상태에 쓰지 않는다. 일괄 보관은 보관 비트를 다시 읽어 확인한다. 되돌리기는 하위 스레드에도 영향을 줄 수 있다. [Codex 일괄 보관](usage.md#codex-일괄-보관).
 

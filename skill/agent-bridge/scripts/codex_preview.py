@@ -98,6 +98,25 @@ COPY_ATTEMPTS = 3
 
 
 @contextmanager
+def readable_store(path):
+    """A path to open read-only for one consistent read transaction.
+
+    While Codex has the store open, its WAL and shared-memory files exist, and SQLite reads a stable
+    snapshot beside the writer. Copying that store instead loses every race with a write (#424).
+    Without both files a read-only connection could create them, so the private copy is used.
+    """
+    require_owned_store(path)
+    try:
+        for suffix in ('-wal', '-shm'):
+            require_owned_store(path.with_name(path.name + suffix))
+    except FileNotFoundError:
+        with private_store_copy(path) as copy:
+            yield copy
+        return
+    yield path
+
+
+@contextmanager
 def private_store_copy(path):
     """Read a stable DB/WAL pair without opening SQLite under the native home."""
     require_owned_store(path)
