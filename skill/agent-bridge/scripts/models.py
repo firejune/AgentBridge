@@ -17,7 +17,7 @@ import sessions
 import codex_live
 import codex_new
 import codex_wake_open
-from new_session_policy import (CODEX_DESKTOP_WAKE_PERMISSIONS, POLICY_FILE, SEED_DENY, OpenLocked, default_model,
+from new_session_policy import (CODEX_DESKTOP_WAKE_PERMISSIONS, POLICY_FILE, OpenLocked, default_model,
                                 denied, env_name, load_policy, require_allowed, require_unlocked)
 
 PROVIDER = {'codex': 'codex', 'agy': 'agy', 'claude-peer': 'claude', 'claude': 'claude'}

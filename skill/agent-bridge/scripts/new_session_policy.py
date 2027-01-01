@@ -12,8 +12,7 @@ CODEX_SELF_ARCHIVE = 'codex_self_archive'
 OPEN_LOCKS = 'open_locks'
 LOCKABLE = {'claude/ide': 'Claude IDE'}
 # Seed from the owner's rule of 2026-10-23; applies only while no policy file exists.
-SEED_DENY = {'codex': ['gpt-6-astra']}
-DEFAULT_MODELS = {'codex': 'gpt-6.2-sol'}
+DEFAULT_MODELS = {'codex': 'gpt-6.3-astra'}
 
 
 class CodexDesktopWakePolicyError(ValueError):
@@ -37,7 +36,7 @@ def load_policy(state_dir):
     try:
         raw = path.read_text(encoding='utf-8')
     except FileNotFoundError:
-        return {'path': str(path), 'exists': False, 'defaults': {}, 'deny': SEED_DENY, 'command_post': {},
+        return {'path': str(path), 'exists': False, 'defaults': {}, 'deny': {}, 'command_post': {},
                 OPEN_LOCKS: []}
     try:
         data = json.loads(raw)
@@ -82,8 +81,7 @@ def denied(policy, provider, *names):
 def require_allowed(policy, provider, *names):
     hit = denied(policy, provider, *names)
     if hit:
-        where = policy['path'] if policy['exists'] else f"the built-in seed (no {policy['path']})"
-        raise ValueError(f'Model {hit!r} is on the {provider} denylist in {where}; '
+        raise ValueError(f'Model {hit!r} is on the {provider} denylist in {policy["path"]}; '
                          'only a person edits that list')
 
 

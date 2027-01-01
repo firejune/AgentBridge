@@ -31,6 +31,7 @@ class CodexModelsTest(unittest.TestCase):
         self.state = Path(self.temp.name)
         self.sid = str(uuid.uuid4())
         self.route = {'name': 'worker', 'project': 'demo', 'transport': 'codex', 'session': self.sid}
+        (self.state / 'policy.json').write_text(json.dumps({'deny': {'codex': [ASTRA]}}))
         self.policy = models.load_policy(self.state)
         self.catalog_calls = []
         # A missing stub is a failing test, never permission to launch a live CLI
@@ -258,11 +259,11 @@ class CodexModelsTest(unittest.TestCase):
             self.assertEqual(codex_new.resolve_model(model, env, policy), expected)
             self.assertEqual(models.default_model('codex', model, policy, env), expected)
             self.assertEqual(policy, before)
-        self.assertEqual(codex_new.resolve_model(None, {}, self.policy), ('gpt-6.2-sol', 'default'))
+        self.assertEqual(codex_new.resolve_model(None, {}, self.policy), ('gpt-6.3-astra', 'default'))
         with self.assertRaisesRegex(codex_new.CreationError, 'set but empty'):
             codex_new.resolve_model(None, {codex_new.MODEL_ENV: ' '}, policy)
 
-    def test_policy_edits_remain_human_controlled_not_merged_with_seed(self):
+    def test_policy_edits_remain_human_controlled(self):
         path = self.state / 'policy.json'
         text = json.dumps({'defaults': {'codex': ASTRA}, 'deny': {}})
         path.write_text(text)
@@ -270,13 +271,13 @@ class CodexModelsTest(unittest.TestCase):
         self.assertEqual(codex_new.resolve_model(None, {}, policy), (ASTRA, 'policy'))
         self.assertEqual(path.read_text(), text)
 
-    def test_new_cli_forwards_resolved_flag_env_policy_and_sol_with_source(self):
+    def test_new_cli_forwards_resolved_flag_env_policy_and_default_with_source(self):
         for registering in (False, True):
             for explicit, env_model, default, expected, source in (
                     ('flag-sol', 'env-sol', 'policy-sol', 'flag-sol', '--model'),
                     (None, 'env-sol', 'policy-sol', 'env-sol', codex_new.MODEL_ENV),
                     (None, None, 'policy-sol', 'policy-sol', 'policy'),
-                    (None, None, None, 'gpt-6.2-sol', 'default')):
+                    (None, None, None, 'gpt-6.3-astra', 'default')):
                 with self.subTest(register=registering, source=source):
                     (self.state / 'policy.json').write_text(json.dumps({
                         'defaults': {'codex': default} if default else {}, 'deny': {'codex': [ASTRA]}}))
@@ -317,7 +318,7 @@ class CodexModelsTest(unittest.TestCase):
             create.assert_not_called()
             broker.assert_not_called()
 
-    def test_alias_refuses_seed_and_custom_denylists_before_dispatch(self):
+    def test_alias_refuses_denied_models_before_dispatch(self):
         for model, contents in ((ASTRA, None), ('another-sol', {'deny': {'codex': ['another-sol']}})):
             if contents is not None:
                 (self.state / 'policy.json').write_text(json.dumps(contents))

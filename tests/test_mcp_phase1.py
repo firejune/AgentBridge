@@ -1547,7 +1547,7 @@ assert 'bridge' not in sys.modules
             sid = str(uuid.uuid4())
             workspace = {'cwd': str(root), 'agent_type': 'codex'}
             for env_model, policy_model, expected in (
-                    (None, None, 'gpt-6.2-sol'),
+                    (None, None, 'gpt-6.3-astra'),
                     (None, 'gpt-6.1-sol', 'gpt-6.1-sol'),
                     ('gpt-6.1-sol', 'owner-model', 'gpt-6.1-sol')):
                 with self.subTest(env=env_model, policy=policy_model):

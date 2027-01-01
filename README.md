@@ -146,7 +146,7 @@ The Python CLI lists sessions without per-session model reads by default. Add `s
 # Open without registering, or open + register in one command:
 python3 "$bridge_cli" open --provider agy --host ide --cwd /path/to/workspace --title "Worker"
 python3 "$bridge_cli" register codex-worker --project my-app --transport codex \
-  --new --cwd /path/to/workspace --title "Worker" --model gpt-6.2-sol
+  --new --cwd /path/to/workspace --title "Worker" --model gpt-6.3-astra
 
 # Close a finished worker session and remove its route (pass --archive to archive):
 python3 "$bridge_cli" close agy-worker --project my-app --retro-file /absolute/retro.txt [--archive]
@@ -225,7 +225,7 @@ Antigravity (`agy`) provider failure observation checks every registered `agy` r
 
 ### 2. Models & Policy (`model`, `policy`)
 
-Query or switch a registered session's model through a provider-neutral interface, governed by `<state-dir>/policy.json` (default seed denylist blocks `gpt-6-astra` for Codex):
+Query or switch a registered session's model through a provider-neutral interface, governed by `<state-dir>/policy.json` (no model is denied until the owner lists one):
 
 ```bash
 python3 "$bridge_cli" model NAME --project my-app              # Fresh model read
