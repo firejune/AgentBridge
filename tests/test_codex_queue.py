@@ -254,7 +254,7 @@ class QueueOwnerTests(unittest.TestCase):
                     self.assertIsNone(self.owner_with_lock(read, state)[0])
         recheck.assert_not_called()
 
-    BRIDGE = '/opt/python/Python /x/agent-bridge/scripts/bridge.py close naru --retro-file it\'s.txt'
+    BRIDGE = '/opt/python/Python /x/agent-bridge/scripts/bridge.py close codex-worker --retro-file it\'s.txt'
 
     def bridge_read(self, *commands, args='--stdio'):
         """The Desktop, ChatGPT Dot, and one app-server under each parent command line."""
